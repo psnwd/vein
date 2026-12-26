@@ -28,7 +28,7 @@ fn search(mut c: vein.Context) {
 ```
 
 - `c.bind_uri<Q>()` / `c.bind_header<Q>()` decode route parameters (`:id` -> field `id`) or
-  request headers into a `Q: http.Query` struct (Gin's `ShouldBindUri` / `ShouldBindHeader`).
+  request headers into a `Q: http.Query` struct.
   Header names are normalized to lowercase snake_case (`X-Api-Key` -> `x_api_key`); the first
   occurrence of each header is used. `should_bind_*` variants return `None` instead of aborting;
   `bind_*` variants answer `400` with `{"error":"invalid uri"}` / `{"error":"invalid header"}`.
@@ -133,7 +133,7 @@ fn create_user(mut c: vein.Context) {
 - `c.validate(value)` runs `Validate.validate()` and, when any rule fails, answers `400` with
   `{"error":"validation failed","fields":[{"field":"...","message":"..."}]}`, aborts the chain,
   and returns `false`; valid values return `true` untouched. `c.bind_validated<T>()` does
-  `c.bind<T>()` followed by validation (Gin's `Bind` + default validator); `value.validate()`
+  `c.bind<T>()` followed by validation; `value.validate()`
   returns `Vec<FieldError>` directly (the `FieldError { field, message }` shape).
 - The derived trait is `vein.Validate` (`fn validate(value: Self) -> Vec<FieldError>`), and
   custom types can implement `vein.FieldCheck` (`fc_required`, `fc_range`, `fc_len`) to control

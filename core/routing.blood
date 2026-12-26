@@ -436,7 +436,7 @@ pub fn Engine.url_with(e: Engine, name: str, params: [(str, str)]) -> Option<str
 // Mounting a sub-Engine
 // ---------------------------------------------------------------------------
 
-/// Mounts every route of `sub` under `prefix` (Gin's `r.Group` + route copy / Axum's `nest`).
+/// Mounts every route of `sub` under `prefix`.
 ///
 ///     let api = vein.new()
 ///     api.get("/users/:id", get_user)

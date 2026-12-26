@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>A Gin-style HTTP framework for <a href="https://github.com/anomalyco/blood">Blood</a>, built on <code>pkg/http</code>.</strong><br>
+  <strong>An HTTP framework for <a href="https://github.com/anomalyco/blood">Blood</a>, built on <code>pkg/http</code>.</strong><br>
   Small, direct routing with typed inputs, validation, sessions, templates, streaming, SSE, WebSockets, TLS and HTTP/2.
 </p>
 
@@ -26,7 +26,7 @@
   <a href="docs/llm-guide.md">LLM guide</a>
 </p>
 
-Vein keeps Gin's small, direct API: a router with `:params` and `*wildcards`, groups, middleware
+Vein keeps a small, direct API: a router with `:params` and `*wildcards`, groups, middleware
 chains, and a `Context` holding request data and response helpers. On top of that it adds the
 things a real service tends to need: typed extractors and validation, sessions and cookies,
 templates, streaming and SSE, WebSockets, built-in middleware, TLS and HTTP/2, and both
@@ -156,7 +156,6 @@ Full guides live in [`docs/`](docs/README.md):
 | [Testing](docs/testing.md) | In-memory clients, Exchange helpers, live server/SSE/WebSocket testkit |
 | [Cookbook](docs/cookbook.md) | Copy-paste recipes for common API tasks |
 | [Examples](docs/examples.md) | All example programs and benchmarks |
-| [Differences from Gin](docs/differences-from-gin.md) | API mapping and intentional differences |
 | [Brand and logo](docs/brand.md) | Master SVGs and PNGs, palette, clear space, favicons and app icons |
 
 ## Built for AI agents
@@ -199,6 +198,6 @@ blood lint               # style and lint advice
 blood bench -k context   # micro-benchmarks in bench/benchmarks.blood
 ```
 
-Deferred or externally blocked work (async handlers, socket-level request streaming, Tower-style
+Deferred or externally blocked work (async handlers, socket-level request streaming, generic composable
 layers, HTTP/3, and similar) is tracked in [`TODO_LATER.md`](TODO_LATER.md). Blood's TLS and
 crypto packages used by `pkg/http` and `pkg/tls` are early pre-alpha and unaudited.

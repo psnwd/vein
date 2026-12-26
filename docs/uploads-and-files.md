@@ -61,7 +61,7 @@ vein no longer copies whole parts but the initial socket read is still buffered 
 
 ## Serving files from handlers (`c.file`)
 
-`c.file(path)` (Gin's `c.File`) and `c.file_attachment(path, filename)` queue a file to be served
+`c.file(path)` and `c.file_attachment(path, filename)` queue a file to be served
 by the layer through `http.serve_file`: `HEAD`, `Range`, `ETag`/`If-None-Match`, content sniffing
 and `404` for a missing file all behave like static mounts, and headers/Content-Disposition set
 by the handler or middleware are kept. The layer needs `std.sys.Fs` (already required by

@@ -38,10 +38,10 @@ fn get_user(mut c: vein.Context) {
 | `c.string(code, text)` | `text/plain; charset=utf-8` |
 | `c.html(code, html)` | `text/html; charset=utf-8` |
 | `c.json(code, value)` / `c.json_ok(value)` | JSON via `std.Json` (`application/json; charset=utf-8`) |
-| `c.json_pretty(code, value)` | 2-space indented JSON (Gin's `IndentedJSON`) |
-| `c.json_ascii(code, value)` | JSON with every non-ASCII character as `\uXXXX` (Gin's `AsciiJSON`) |
-| `c.json_secure(code, value)` | `while(1);` followed by JSON (Gin's `SecureJSON`) |
-| `c.jsonp(code, callback, value)` | `callback(json);` as `application/javascript` (Gin's `JSONP`); invalid callbacks answer `400` |
+| `c.json_pretty(code, value)` | 2-space indented JSON |
+| `c.json_ascii(code, value)` | JSON with every non-ASCII character as `\uXXXX` |
+| `c.json_secure(code, value)` | `while(1);` followed by JSON |
+| `c.jsonp(code, callback, value)` | `callback(json);` as `application/javascript`; invalid callbacks answer `400` |
 | `c.xml(code, text)` / `c.yaml(code, text)` | raw body with `application/xml` / `application/x-yaml` content types |
 | `c.render_html(code, name, vars)` | registered HTML template (see below) with `{{ key }}` substitution |
 | `c.data(code, content_type, bytes)` | raw bytes with the given content type |
@@ -54,7 +54,7 @@ fn get_user(mut c: vein.Context) {
 | `c.abort_with_status(code)` | set status, clear the body/content type, and stop the chain |
 | `c.abort_with_json(code, value)` | JSON response and stop the chain |
 | `c.abort_with_error(code, msg)` | status + recorded error + stop the chain |
-| `c.file(path)` | queue serving a file from disk (Gin's `c.File`); remaining handlers skipped |
+| `c.file(path)` | queue serving a file from disk; remaining handlers skipped |
 | `c.file_attachment(path, filename)` | like `c.file` with `Content-Disposition: attachment; filename="..."` |
 
 ## Middleware flow
@@ -86,8 +86,7 @@ fn me(mut c: vein.Context) {
 - `c.set(key, value)` / `c.get(key)` / `c.must_get(key)` store per-request string keys;
   `c.set_u64(key, n)` / `c.get_u64(key)` are decimal-text convenience wrappers.
 - `c.log(line)` queues a line that the layer writes to stderr after the chain finishes.
-- `c.error(msg)` / `c.errors()` / `c.error_count()` record per-request errors (Gin's
-  `Context.Error` family).
+- `c.error(msg)` / `c.errors()` / `c.error_count()` record per-request errors for this request.
 
 ## Config
 

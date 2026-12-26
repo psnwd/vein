@@ -1,5 +1,5 @@
 /// MessagePack request binding (`application/msgpack`): decodes wire data with `pkg/msgpack`
-/// into a JSON value tree and then into any `T: std.Json` (Gin's `msgpack.go`).
+/// into a JSON value tree and then into any `T: std.Json`.
 namespace vein
 
 /// Converts a decoded MessagePack node to the JSON value tree. Binary and extension payloads

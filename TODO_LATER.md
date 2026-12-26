@@ -20,7 +20,7 @@ on the reactor, plus deadline/cancellation state owned by the connection.
 handlers incrementally yet.
 Needs: `pkg/http` spool/streaming body lane (and an incremental handler body API).
 
-## Tower-style generic layers
+## Generic composable layers
 Blood has no trait objects, and stored closures cannot capture state or declare `needs`.
 Middleware remains the `fn(mut Context)` chain plus `Engine` config structs; service-level
 extension uses Blood's `service` / `layer` mechanism (`VeinApp`, `VeinExchange`), and request
@@ -45,7 +45,7 @@ What vein now bridges from engine state (see `README.md`, `core/runtime.blood`):
 Still blocked: arbitrary per-request SQL queries, outbound HTTP, file I/O, mail/webhook clients
 and typed non-JSON state from handlers. Needs: `fn` values that carry an effect row or ambient
 services, capturing closures for handlers/routes, or an engine-managed typed service registry
-(Axum `State<T>`-like) reachable under Blood's effect system. Capturing closures would also let
+(a typed engine state registry) reachable under Blood's effect system. Capturing closures would also let
 handlers keep per-app state without JSON store slots, and would make the job worker expressible
 from a route rather than only from `main`.
 
@@ -73,7 +73,7 @@ not lower the io_uring core on Windows).
   path.
 - mTLS client-certificate identity / peer `ConnectInfo` (buffered `pkg/http` requests carry no
   peer address; `client_ip`/`real_client_ip` are header-derived).
-- Rocket-style route ranking/forwarding: vein delegates matching to `pkg/http`'s router (method
+- Route ranking and forwarding: vein delegates matching to `pkg/http`'s router (method
   + pattern), so explicit rank attributes / guard-forwarding to lower-ranked routes need router
   support outside this package.
 - Non-JSON typed managed state (Blood has no type erasure; `Engine.manage`/`Context.managed`

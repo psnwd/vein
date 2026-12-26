@@ -1,5 +1,5 @@
 /// TOML request binding (`application/toml`): parses a TOML document with `pkg/toml` and
-/// decodes its JSON projection into any `T: std.Json` (Gin's `toml.go`).
+/// decodes its JSON projection into any `T: std.Json`.
 namespace vein
 
 /// Parses a TOML document into JSON text (`toml` values keep document order; date-times become

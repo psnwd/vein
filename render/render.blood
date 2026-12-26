@@ -4,14 +4,14 @@
 namespace vein
 
 /// Writes `value` as JSON with status `code`, escaping every non-ASCII character as `\uXXXX`
-/// (surrogate pairs above U+FFFF), like Gin's `AsciiJSON`.
+/// (surrogate pairs above U+FFFF).
 pub fn Context.json_ascii<T: std.Json>(mut c: Context, code: u16, value: T) {
     let raw: str = std.json.encode(value)
     let body: str = json_ascii_escape(raw)
     set_body_text(mut c, code, "application/json; charset=utf-8", body)
 }
 
-/// Writes `while(1);` followed by `value` as JSON with status `code` (Gin's `SecureJSON`).
+/// Writes `while(1);` followed by `value` as JSON with status `code`.
 pub fn Context.json_secure<T: std.Json>(mut c: Context, code: u16, value: T) {
     let raw: str = std.json.encode(value)
     let body: str = "while(1);"
@@ -20,7 +20,7 @@ pub fn Context.json_secure<T: std.Json>(mut c: Context, code: u16, value: T) {
 }
 
 /// Writes `callback(json);` with status `code` and `application/javascript; charset=utf-8`
-/// (Gin's `JSONP`). `callback` must be a non-empty JavaScript identifier path made of
+/// `callback` must be a non-empty JavaScript identifier path made of
 /// `[A-Za-z0-9_$.]`; anything else answers `400` `{"error":"invalid callback"}` and aborts.
 pub fn Context.jsonp<T: std.Json>(mut c: Context, code: u16, callback: str, value: T) {
     if !valid_jsonp_callback(callback) {

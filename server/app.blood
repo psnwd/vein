@@ -101,7 +101,7 @@ pub layer VeinApp(move engine: Engine): http.App, CronControl needs { std.sys.St
         } else if mstatus == 405u16 && engine.method_not_allowed {
             unmatched_status = 405u16
             unmatched_allow = req.allow.clone()
-            // Engine-level middleware also wraps 405 replies (like Gin's allNoRoute chain), so
+            // Engine-level middleware also wraps 405 replies (including unmatched requests), so
             // things like CORS preflight and the logger see unmatched requests.
             for mw in engine.middleware { handlers.push(mw) }
             for h in engine.no_method_handlers { handlers.push(h) }

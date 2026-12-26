@@ -61,13 +61,11 @@ find things in the source. The short versions are:
 15. [Cookbook](cookbook.md): short recipes for JSON APIs with validation and state, auth, cookie
     sessions, uploads and downloads, streaming, static files and templates, shutdown and tuning,
     HTTPS, and testing handlers.
-16. [Differences from Gin](differences-from-gin.md): API mapping table and intentional
-    differences.
-17. [Brand and logo](brand.md): master SVGs and PNGs, palette, clear space, favicons and app
+16. [Brand and logo](brand.md): master SVGs and PNGs, palette, clear space, favicons and app
     icons.
-18. [LLM guide](llm-guide.md): practical guide for AI assistants, with recipes, gotchas and a
+17. [LLM guide](llm-guide.md): practical guide for AI assistants, with recipes, gotchas and a
     source file map.
-19. [Deferred work (TODO_LATER.md)](../TODO_LATER.md): items blocked outside this package
+18. [Deferred work (TODO_LATER.md)](../TODO_LATER.md): items blocked outside this package
     (async handlers, socket-level request streaming, generic layers, HTTP/3, and similar).
 
 ## Runnable examples

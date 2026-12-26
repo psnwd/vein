@@ -1,4 +1,4 @@
-/// Route pattern helpers: Gin-style patterns (`/users/:id`, `/files/*filepath`) are translated
+/// Route pattern helpers: patterns (`/users/:id`, `/files/*filepath`) are translated
 /// to `pkg/http` router patterns (`/users/{id}`, `/files/*filepath`) at registration time.
 namespace vein
 
@@ -22,7 +22,7 @@ priv fn param_segment(seg: str) -> Option<(str, str)> {
     .Some((name, c))
 }
 
-/// Parameter names (`:id`, `:id<int>`, `*filepath`) of a Gin-style route pattern, in capture order.
+/// Parameter names (`:id`, `:id<int>`, `*filepath`) of a route pattern, in capture order.
 priv fn parse_param_names(pattern: str) -> Vec<str> {
     let names: Vec<str> = []
     for seg in pattern.split("/") {
@@ -49,9 +49,9 @@ priv fn parse_param_constraints(pattern: str) -> Vec<(str, str)> {
     out
 }
 
-/// Rewrites Gin-style patterns into `pkg/http` router patterns. Every `:name` becomes `{pN}`
+/// Rewrites route patterns into `pkg/http` router patterns. Every `:name` becomes `{pN}`
 /// and every `*name` becomes `*pN` (N = capture index): `pkg/http`'s router requires parameters
-/// in the same trie slot to share a name, while Gin lets two routes name the same slot
+/// in the same trie slot to share a name, while Vein allows two routes to name the same slot
 /// differently (`/users/:id` and `/users/:uid/posts/:pid`). Positional names keep both legal;
 /// vein resolves the user-facing names from the original pattern (`parse_param_names`).
 priv fn to_router_pattern(pattern: str) -> str {
@@ -77,9 +77,8 @@ priv fn to_router_pattern(pattern: str) -> str {
     out
 }
 
-/// Joins a group prefix and a relative route path like Go's `path.Join` (used by Gin's
-/// `RouterGroup.calculateAbsolutePath`): duplicate slashes and `.` segments are dropped, and a
-/// trailing slash on the relative path is preserved.
+/// Joins a group prefix and a relative route path: duplicate slashes and `.` segments are
+/// dropped, and a trailing slash on the relative path is preserved.
 priv fn join_paths(prefix: str, rel: str) -> str {
     let raw: str = ""
     if prefix.len() > 0 {

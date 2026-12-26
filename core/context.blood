@@ -223,7 +223,7 @@ pub fn Context.header(c: Context, name: str) -> Option<str> {
     c.req.header(name)
 }
 
-/// Value of request header `name`, or `""` when absent (Gin's `Context.GetHeader`).
+/// Value of request header `name`, or `""` when absent.
 pub fn Context.get_header(c: Context, name: str) -> str {
     c.req.header(name) ?? ""
 }
@@ -319,8 +319,7 @@ pub fn Context.json_ok<T: std.Json>(mut c: Context, value: T) {
     c.json(200u16, value)
 }
 
-/// Writes `value` as pretty-printed (2-space indented) JSON with status `code` (Gin's
-/// `IndentedJSON`). Falls back to compact JSON if formatting fails.
+/// Writes `value` as pretty-printed (2-space indented) JSON with status `code`. Falls back to compact JSON if formatting fails.
 pub fn Context.json_pretty<T: std.Json>(mut c: Context, code: u16, value: T) {
     let raw: str = std.json.encode(value)
     let pretty: str = ""
@@ -359,7 +358,7 @@ pub fn Context.redirect(mut c: Context, code: u16, location: str) {
     c.body.clear()
 }
 
-/// Queues the file at `path` to be sent as the response (Gin's `c.File`). The `VeinApp` layer
+/// Queues the file at `path` to be sent as the response. The `VeinApp` layer
 /// serves it through `http.serve_file` after the handler chain returns (so `HEAD`, `Range`, and
 /// conditional requests work) and remaining handlers are skipped; headers the handler set are
 /// kept. The response is `404` when the file is missing and `405` for methods other than
@@ -369,8 +368,7 @@ pub fn Context.file(mut c: Context, path: str) {
     c.abort()
 }
 
-/// Like `Context.file`, with `Content-Disposition: attachment; filename="<filename>"` (Gin's
-/// `c.FileAttachment`). Double quotes, backslashes and newlines in `filename` become `_`.
+/// Like `Context.file`, with `Content-Disposition: attachment; filename="<filename>"`. Double quotes, backslashes and newlines in `filename` become `_`.
 pub fn Context.file_attachment(mut c: Context, path: str, filename: str) {
     let safe: str = sanitize_filename(filename)
     let disp: str = "attachment; filename=\"$safe\""
@@ -703,7 +701,7 @@ pub fn Context.bind_form<Q: http.Query>(mut c: Context) -> Option<Q> {
 }
 
 /// Decodes the route parameters into `Q` (`@derive(http.Query)`) without touching the response
-/// (Gin's `ShouldBindUri`): parameter names are matched to `Q`'s fields like query keys.
+///: parameter names are matched to `Q`'s fields like query keys.
 pub fn Context.should_bind_uri<Q: http.Query>(c: Context) -> Option<Q> {
     let pairs: Vec<(str, str)> = []
     for pair in c.params {
@@ -728,8 +726,7 @@ pub fn Context.bind_uri<Q: http.Query>(mut c: Context) -> Option<Q> {
     }
 }
 
-/// Decodes request headers into `Q` (`@derive(http.Query)`) without touching the response (Gin's
-/// `ShouldBindHeader`). Header names are normalized to lowercase snake_case (`X-Request-Id` ->
+/// Decodes request headers into `Q` (`@derive(http.Query)`) without touching the response. Header names are normalized to lowercase snake_case (`X-Request-Id` ->
 /// `x_request_id`); the first occurrence of each header is used.
 pub fn Context.should_bind_header<Q: http.Query>(c: Context) -> Option<Q> {
     let raw: [u8] = c.req.rx.view_span(c.req.head.headers)
@@ -786,7 +783,7 @@ pub fn Context.log(mut c: Context, line: str) {
     c.logs.push(line.clone())
 }
 
-/// Records an error message for this request (Gin's `Context.Error`).
+/// Records an error message for this request.
 pub fn Context.error(mut c: Context, msg: str) {
     c.errs.push(msg.clone())
 }

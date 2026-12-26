@@ -32,9 +32,9 @@ e.group("/api") { mut g =>
   only to routes registered inside it.
 - **Middleware order:** a route's chain is the engine middleware stack at registration time,
   followed by any `handle` chain, followed by the handler. Middleware added after a route was
-  registered does not apply to it (same as Gin).
+  registered does not apply to it.
 - **404 / 405:** an unknown path answers `404` with `404 page not found`; a known path under
-  another method answers `404` by default (like Gin). Call
+  another method answers `404` by default. Call
   `e.set_handle_method_not_allowed(true)` to answer `405` with `Allow` and
   `405 method not allowed`. Replace the bodies with `e.no_route(h)` / `e.no_method(h)` (the
   default response is set first, so handlers override it by writing their own response).
@@ -44,7 +44,7 @@ e.group("/api") { mut g =>
 - **Trailing-slash redirects:** `e.set_redirect_trailing_slash(true)` makes a missed path that
   matches with the trailing slash toggled redirect (`301` for `GET`, `307` otherwise, query kept).
   Off by default.
-- **Fixed-path redirects:** `e.set_redirect_fixed_path(true)` (Gin's `RedirectFixedPath`) also
+- **Fixed-path redirects:** `e.set_redirect_fixed_path(true)` also
   tries the cleaned path (repeated slashes collapsed, `.`/`..` segments resolved) and its
   trailing-slash toggle, e.g. `//users//42` -> `/users/42`, `/a/../users/42` -> `/users/42`.
 - **Static files:** `e.static_dir("/assets", "./public")` serves a directory under a URL prefix

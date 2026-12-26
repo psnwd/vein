@@ -4,7 +4,7 @@
   `std.perf.now_ns` and logs `[vein] METHOD PATH -> STATUS (Nus)` through the layer's stderr
   flush.
 - `e.basic_auth(user, password)`: adds HTTP Basic auth to the current (group-scoped) middleware
-  stack. Accepted requests get the username in `c.must_get("user")` (Gin's `AuthUserKey`);
+  stack. Accepted requests get the username in `c.must_get("user")`;
   failures answer `401` with `WWW-Authenticate: Basic realm="Authorization Required"`.
 - `e.cors(allow_origins)`: CORS middleware. `allow_origins` is a comma-separated list of allowed
   origins or `"*"`. Allowed `Origin` requests get `Access-Control-Allow-Origin` (and

@@ -5,7 +5,7 @@ description: Build, extend, debug or review Blood HTTP services that use the Vei
 
 # Vein web framework skill
 
-Vein is a Gin-style HTTP framework for Blood, built on `pkg/http`. This skill gives an agent
+Vein is an HTTP framework for Blood, built on `pkg/http`. This skill gives an agent
 the working knowledge needed to write or change Vein code without reading every guide first.
 
 ## First steps in a Vein project

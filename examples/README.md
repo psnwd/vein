@@ -17,7 +17,7 @@ Most servers listen on `:8080`; set `PORT=:9000` (or `127.0.0.1:9000`) to overri
 | Folder | Program | Tests | What it teaches |
 |---|---|---|---|
 | `hello/` | `vein.examples.hello.main` | `tests.blood` | Minimal engine, JSON/text responses, path params, custom 404, signal-driven graceful drain |
-| `todo/` | `vein.examples.todo.main` | `tests.blood` | Gin-style CRUD on the shared store, manual validation, groups |
+| `todo/` | `vein.examples.todo.main` | `tests.blood` | REST CRUD on the shared store, manual validation, groups |
 | `notes_api/` | `vein.examples.notes_api.main` | `tests.blood` | **Complete API pattern**: typed extractors, validation/rejections, catchers, lifecycle + typed state, auth middleware, content negotiation, observability stack |
 | `templates/` | `vein.examples.templates.main` | `tests.blood` | Layout + partial + loop/conditional templates, HTML escaping, static CSS under `/assets` |
 | `auth/` | `vein.examples.auth.main` | `tests.blood` | Basic-auth group, Bearer middleware, API-key middleware, login |

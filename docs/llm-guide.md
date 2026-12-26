@@ -8,7 +8,7 @@ short on purpose: read this first, then open the specific guide you need from
 
 ## The 60 second version
 
-Vein is a Gin-style HTTP framework for Blood, built on `pkg/http`. One package, namespace `vein`.
+Vein is an HTTP framework for Blood, built on `pkg/http`. One package, namespace `vein`.
 You build an `Engine`, register routes and middleware, and serve it.
 
 ```blood
@@ -243,7 +243,7 @@ See [testing.md](testing.md) and `server/testkit.blood`.
 - **`client_ip` is derived from headers.** Peer address (`ConnectInfo`) and mTLS identity are
   not exposed by the buffered `pkg/http` requests.
 - **Blocked features are listed in `TODO_LATER.md`.** That covers async resumable handlers,
-  socket-level request streaming, generic Tower-style layers, HTTP/3, mTLS peer info and route
+  socket-level request streaming, generic composable layers, HTTP/3, mTLS peer info and route
   ranking/forwarding.
 
 ## Where to look in the code

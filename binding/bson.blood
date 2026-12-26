@@ -1,4 +1,4 @@
-/// BSON binding and rendering (`application/bson`, Gin's `bson.go`): decodes BSON documents
+/// BSON binding and rendering (`application/bson`): decodes BSON documents
 /// into a JSON value tree for `T: std.Json` and encodes `T: std.Json` values as BSON documents.
 namespace vein
 

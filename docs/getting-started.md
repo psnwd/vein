@@ -2,8 +2,8 @@
 
 ## Project layout
 
-Vein uses the module layout of Gin, Axum, and Rocket adapted to Blood's package model: one
-package (`vein`, namespace `vein`) with internal subfolders grouped by concern. Internal
+Vein uses a modular layout adapted to Blood's package model: one package (`vein`, namespace
+`vein`) with internal subfolders grouped by concern. Internal
 subfolders keep the parent namespace, so public names stay `vein.<name>` and installs do not
 change. `examples/` is a separate workspace package (`vein.examples`), the Blood equivalent of
 a top-level `examples/` directory.
@@ -11,7 +11,7 @@ a top-level `examples/` directory.
 ```text
 vein/
 ├── package.blood                  manifest + batches (batch globs are relative to the repo-root workspace: `vein/core/*.blood`, ...)
-├── core/                          request pipeline (Gin root / Axum routing+extract / Rocket route+request+response)
+├── core/                          request pipeline: routing, context, extractors and engine primitives
 │   ├── engine.blood               Engine: routes, groups, middleware chain, static mounts, 404/405 handlers,
 │   │                              trailing-slash / fixed-path redirects, config, shared state store
 │   ├── context.blood              Context: request accessors, response helpers, next/abort, keys, state slots,
@@ -28,9 +28,9 @@ vein/
 │   ├──                            ws_broadcast, Engine.job_queue / Context.enqueue_job, Context.publish_event
 │   ├── http_extra.blood           ETag / If-None-Match / If-Match / 304, Idempotency-Key replay, Context.json_text
 │   ├── session.blood, cookies.blood, telemetry.blood   sessions, cookies, metrics/tracing telemetry
-│   └── pattern.blood              Gin-style pattern parsing (:name, *name), group path joining, path cleaning,
+│   └── pattern.blood              route pattern parsing (:name, *name), group path joining, path cleaning,
 │                                  file path splitting
-├── middleware/                    built-in middleware (like Gin's auth.go/logger.go and Axum's middleware/)
+├── middleware/                    built-in middleware (logging, auth, CORS, limits, observability)
 │   ├── logger.blood               logger (access log via Context.log)
 │   ├── structured_logger.blood    Engine.structured_logger, JSON AccessLogRecord access log
 │   ├── basic_auth.blood           Engine.basic_auth, require_basic_auth, Base64 helpers
@@ -44,17 +44,17 @@ vein/
 │   ├── observability.blood        Engine.metrics (pkg/metrics), Engine.tracing (pkg/otel)
 │   ├── request_id.blood           Engine.request_id, request_id_guard
 │   └── secure_headers.blood       Engine.secure_headers, secure_headers_guard
-├── binding/                       request binding (like gin/binding)
+├── binding/                       request binding
 │   ├── binding.blood              content-type dispatch (bind / should_bind) + XML / YAML / multipart struct binding
 │   ├── multipart.blood            FormPart, multipart/form-data parsing, form_file/form_files/multipart_value, save_uploaded_file
 │   ├── plain.blood, toml.blood, msgpack.blood, protobuf.blood, bson.blood
 │   │                              text/plain, TOML, MessagePack, protobuf wire, BSON binding (+ BSON renderer)
 │   ├── form_mapping.blood         @derive(vein.Form): rich form/query/multipart/uri/header mapping, files, nested structs
 │   └── validate.blood             @derive(vein.Validate): required/min/max/min_len/max_len + Context.validate/bind_validated
-├── render/                        response rendering (like gin/render)
+├── render/                        response rendering
 │   └── render.blood               json_ascii, json_secure, jsonp, xml, yaml, Engine.template + render_html,
 │                                  html_escape
-├── server/                        serving layers + test clients (like axum serve / Rocket server)
+├── server/                        serving layers + test clients
 │   ├── app.blood                  VeinApp (http.App layer), Engine.run, vein.Error, request/request_json/get/post_json
 │   ├── exchange.blood             VeinExchange (http.Exchange layer: SSE, chunked streams, WebSocket upgrades),
 │   │                              Engine.run_exchange*, vein.publish, xrequest/xrequest_json/xget/xpost_json
@@ -62,7 +62,7 @@ vein/
 │   │                              ConfigOptions + Engine.load_config_toml / load_config_file (TOML + profiles)
 │   ├── transport.blood            Engine.run_tls*, Engine.run_unix*, Engine.run_h2 (h2c HTTP/2) + helpers
 │   └── testkit.blood              live test helpers: live_serve/live_serve_exchange/live_serve_h2, live_* HTTP, sse_*, ws_* clients
-├── websocket/                     WebSocket support (like axum extract/ws)
+├── websocket/                     WebSocket support
 │   ├── conn.blood                 WsConn/WsEvent handler API, handshake head, RFC 6455 frame codec, blocking loop
 │   └── driver.blood               non-blocking driver used by serve_exchange_poll (one poller, concurrent sessions)
 ├── tests/                         in-memory tests + live loopback server tests (with examples/todo/tests.blood)

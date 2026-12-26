@@ -1,6 +1,6 @@
 # Vein
 
-> Vein is a Gin-style HTTP web framework for Blood, built on pkg/http. It gives Blood projects routing, middleware, typed extraction and binding, validation, sessions, templates, streaming, SSE, WebSockets, graceful shutdown, TLS and HTTP/2, plus in-memory and live test helpers.
+> Vein is an HTTP web framework for Blood, built on pkg/http. It gives Blood projects routing, middleware, typed extraction and binding, validation, sessions, templates, streaming, SSE, WebSockets, graceful shutdown, TLS and HTTP/2, plus in-memory and live test helpers.
 
 Use this file as a compact map of the repository. For a single starting point suited to LLMs, read `docs/llm-guide.md`. For an installable agent skill, read `skills/vein/SKILL.md`.
 
@@ -33,7 +33,6 @@ Use this file as a compact map of the repository. For a single starting point su
 - [Quick reference](skills/vein/references/quick-reference.md): public API grouped by area
 - [Troubleshooting](skills/vein/references/troubleshooting.md): common compiler and runtime problems
 - [Examples](examples/README.md): runnable Blood programs and walkthroughs
-- [Differences from Gin](docs/differences-from-gin.md): API mapping and intentional differences
 - [Brand and logo](docs/brand.md): logo files, palette and usage
 - [Documentation index](docs/README.md): all guides in reading order
 - [Agent notes](AGENTS.md): short instructions for coding agents working in this repository

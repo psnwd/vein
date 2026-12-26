@@ -15,7 +15,7 @@ pub struct FormPart {
 }
 
 /// Queues upload `file` to be written to `dest_path` by the `VeinApp` layer after the handler
-/// chain finishes (Gin's `c.SaveUploadedFile`). Several calls queue several writes. If any write
+/// chain finishes. Several calls queue several writes. If any write
 /// fails, the layer replaces the response with `500` and `failed to save uploaded file`.
 ///
 ///     let .Some(file) = c.form_file("avatar") else { c.string(400, "avatar required"); return }

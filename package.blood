@@ -1,4 +1,4 @@
-/// `vein`: a Gin-style web framework for Blood, built on Blood's `pkg/http`.
+/// `vein`: an HTTP web framework for Blood, built on Blood's `pkg/http`.
 ///
 /// An `Engine` collects routes (`get`, `post`, `put`, `patch`, `delete`, `options`, `head`,
 /// `any`) and middleware (`use`). Handlers receive a `Context` that exposes request data

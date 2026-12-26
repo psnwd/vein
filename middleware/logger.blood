@@ -1,7 +1,7 @@
-/// Access-logger middleware (Gin's `Logger`).
+/// Access-logger middleware.
 namespace vein
 
-/// Access-logger middleware (Gin's `Logger`): measures the handler chain and records
+/// Access-logger middleware: measures the handler chain and records
 /// `[vein] METHOD PATH -> STATUS (Nus)` through `Context.log`. The `VeinApp` layer writes the
 /// recorded lines to stderr after the chain finishes.
 pub fn logger(mut c: Context) {

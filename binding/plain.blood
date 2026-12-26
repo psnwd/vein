@@ -1,4 +1,4 @@
-/// Plain-text request binding (`text/plain`): raw UTF-8 body as `str` (Gin's `plain.go`).
+/// Plain-text request binding (`text/plain`): raw UTF-8 body as `str`.
 namespace vein
 
 /// Decodes a `text/plain` body into a string without touching the response; `None` when the
@@ -10,8 +10,7 @@ pub fn Context.should_bind_plain(c: Context) -> Option<str> {
 }
 
 /// Reads the body as UTF-8 text regardless of `Content-Type`; `None` when it is not valid UTF-8.
-/// Unlike `bind_plain`, this is the explicit-binding equivalent of Gin's `ShouldBindWith(...,
-/// binding.Plain)` (which ignores the request's content type).
+/// Unlike `bind_plain`, this ignores the request's content type.
 pub fn Context.should_bind_plain_text(c: Context) -> Option<str> {
     plain_text(c.raw_data())
 }

@@ -1,4 +1,4 @@
-/// The `Engine`: a Gin-style router with groups, middleware chains, 404/405 handlers, and the
+/// The `Engine`: a router with groups, middleware chains, 404/405 handlers, and the
 /// shared JSON-backed application state store.
 namespace vein
 
@@ -20,7 +20,7 @@ pub struct Store {
 /// One registered route.
 pub struct Route {
     pub method: http.Method,
-    /// Gin-style pattern, e.g. `"/users/:id"`.
+    /// Route pattern, e.g. `"/users/:id"`.
     pub path: str,
     /// Pattern translated for `pkg/http`'s router, e.g. `"/users/{id}"`.
     pub router_path: str,
@@ -152,8 +152,8 @@ pub fn new() -> Engine {
 }
 
 /// Creates an engine with the access logger middleware installed (`vein.logger`).
-/// (Blood has no recoverable panics, so Gin's `Recovery` middleware has no vein counterpart;
-/// invalid request data is answered with `4xx` responses by the helpers instead of trapping.)
+/// (Blood has no recoverable panics, so no recovery middleware is provided; invalid request
+/// data is answered with `4xx` responses by the helpers instead of trapping.)
 pub fn Engine.default() -> Engine {
     let e: Engine = Engine.new()
     e.use(logger)
@@ -359,20 +359,20 @@ pub fn Engine.no_method(mut e: Engine, h: fn(mut Context) -> ()) {
 }
 
 /// When `true`, a request whose path matches a route under another method is answered `405`
-/// (with `Allow`) instead of `404`. Off by default, like Gin.
+/// (with `Allow`) instead of `404`. Off by default.
 pub fn Engine.set_handle_method_not_allowed(mut e: Engine, on: bool) {
     e.method_not_allowed = on
 }
 
 /// When `true`, a request that misses every route but would match with a trailing slash toggled
 /// (`/users` vs `/users/`) is redirected there (`301` for `GET`, `307` otherwise), keeping the
-/// query string. Off by default (route matching stays literal); Gin has the same option on by
-/// default. Enable it with `set_redirect_trailing_slash(true)`.
+/// query string. Off by default (route matching stays literal). Enable it with
+/// `set_redirect_trailing_slash(true)`.
 pub fn Engine.set_redirect_trailing_slash(mut e: Engine, on: bool) {
     e.redirect_trailing_slash = on
 }
 
-/// When `true` (Gin's `RedirectFixedPath`), a missed path is redirected to the closest route it
+/// When `true`, a missed path is redirected to the closest route it
 /// would match after cleaning: collapsing repeated slashes and removing `.`/`..` segments, plus
 /// toggling a trailing slash. Redirects are `301` for `GET` and `307` otherwise, with the query
 /// string kept. Off by default.
@@ -385,7 +385,7 @@ pub fn Engine.set_redirect_fixed_path(mut e: Engine, on: bool) {
 priv fn static_noop(mut _c: Context) {
 }
 
-/// Serves files from directory `dir` under `url_prefix` (Gin's `Static` / `StaticFS`).
+/// Serves files from directory `dir` under `url_prefix`.
 /// Registers `GET /<prefix>/*filepath` (HEAD falls back to GET) with the current middleware
 /// stack; the final handler is replaced by the static file responder, so middleware (auth,
 /// logger, CORS, ...) still runs and may abort before the file is sent.
@@ -434,7 +434,7 @@ pub fn Engine.static_dir(mut e: Engine, url_prefix: str, dir: str) {
     }
 }
 
-/// Serves one file `file_path` at `url_path` (Gin's `StaticFile`). The path is split into its
+/// Serves one file `file_path` at `url_path`. The path is split into its
 /// parent directory (the static root) and file name at registration time. Middleware runs as for
 /// `static_dir`.
 pub fn Engine.static_file(mut e: Engine, url_path: str, file_path: str) {

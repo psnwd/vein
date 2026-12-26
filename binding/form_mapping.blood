@@ -1,4 +1,4 @@
-/// Rich form mapping (Gin's `form_mapping.go` + `multipart_form_mapping.go`):
+/// Rich form mapping:
 /// `@derive(vein.Form)` maps query / urlencoded / multipart text fields and uploaded files into
 /// a struct, with typed converters (`FormValue`), `Option<T>` / `Vec<T>`, field defaults,
 /// nested structs (`prefix.field`, or `flat`), `std.time.Duration` / `std.time.Timestamp`
