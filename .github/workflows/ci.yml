@@ -17,8 +17,12 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Set up Blood
         uses: anomalyco/blood/.github/actions/setup-blood@v0.0.23
         with:
@@ -26,10 +30,33 @@ jobs:
       - name: Fetch locked packages
         run: blood pkg fetch
       - run: blood check
-      - run: blood test
+      - name: Run tests
+        id: tests
+        run: |
+          set -euo pipefail
+          blood test --json > "$RUNNER_TEMP/blood-test.json"
+          python3 .github/scripts/test-summary.py "$RUNNER_TEMP/blood-test.json"
       - run: blood lint
       - name: Bench smoke
         run: blood bench -k context
+      - name: Update README test count
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          PASSED: ${{ steps.tests.outputs.passed }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/update-test-badge.py "$PASSED" README.md
+          if git diff --quiet -- README.md; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "Update README test count to ${PASSED} [skip ci]"
+          if ! git push origin "HEAD:${GITHUB_REF_NAME}"; then
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
 
   package:
     name: consume as a Git package
