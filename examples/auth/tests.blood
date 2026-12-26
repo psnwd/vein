@@ -1,0 +1,41 @@
+namespace vein.examples.auth.tests
+
+test "auth example: public, login, bearer, API key and Basic auth" {
+    let e = vein.examples.auth.app()
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/public").status == 200
+
+        // Login trades credentials for a token; wrong credentials answer 401.
+        let bad_login = vein.post_json("/login", r#"{"username":"ada","password":"wrong"}"#)
+        assert bad_login.status == 401
+        let login = vein.post_json("/login", r#"{"username":"ada","password":"lovelace"}"#)
+        assert login.status == 200
+        assert login.text() == r#"{"token":"token-ada"}"#
+
+        // Bearer middleware (per-route chain).
+        let no_token = vein.get("/me")
+        assert no_token.status == 401
+        assert no_token.text() == r#"{"error":"bearer token required"}"#
+        let me = vein.request("GET", "/me", headers: "Authorization: Bearer token-ada")
+        assert me.status == 200
+        assert me.text() == r#"{"user":"ada"}"#
+        let bad_token = vein.request("GET", "/me", headers: "Authorization: Bearer nope")
+        assert bad_token.status == 401
+
+        // Basic-auth group.
+        let no_basic = vein.get("/admin/stats")
+        assert no_basic.status == 401
+        assert no_basic.header("WWW-Authenticate") == .Some("Basic realm=\"Authorization Required\"")
+        let basic = vein.request("GET", "/admin/stats", headers: "Authorization: Basic YWRtaW46czNjcmV0")
+        assert basic.status == 200
+        assert basic.text() == r#"{"user":"admin"}"#
+
+        // API-key middleware.
+        let no_key = vein.get("/secret")
+        assert no_key.status == 401
+        let with_key = vein.request("GET", "/secret", headers: "X-Api-Key: key-42")
+        assert with_key.status == 200
+        assert with_key.text() == "secret payload for service\n"
+    }
+}
+

@@ -1,0 +1,818 @@
+/// HTML templates: registration (`Engine.template`), layouts (`Engine.template_layout`),
+/// loading from a directory or glob (`Engine.load_templates`, `Engine.load_template_glob`),
+/// optional reload from disk (`Engine.enable_template_reload`, `Engine.reload_templates`), and
+/// a small mustache-style renderer with HTML-escaped variables, raw output, conditionals,
+/// loops and partials.
+///
+/// Syntax:
+/// - `{{ key }}` - HTML-escaped value (dotted paths such as `{{ user.name }}`; missing -> empty)
+/// - `{{{ key }}}` - raw, unescaped value (use for trusted HTML)
+/// - `{{#if key}}...{{else}}...{{/if}}` and `{{#unless key}}...{{/unless}}`
+/// - `{{#each items}}...{{/each}}` - `{{this}}`, item fields, `{{@index}}`, `{{@first}}`,
+///   `{{@last}}`; outer variables stay visible
+/// - `{{> partial}}` - include another registered template with the current context
+/// - `{{! comment }}`
+namespace vein
+
+/// Config-key prefix for HTML templates registered with `Engine.template`.
+priv const TEMPLATE_PREFIX: str = "vein.tmpl."
+/// Config-key prefix for template file paths (`Engine.load_templates` / `load_template_glob`).
+priv const TMPL_PATH_PREFIX: str = "vein.tmpl.path."
+/// Config-key prefix for template layout associations (`Engine.template_layout`).
+priv const TMPL_LAYOUT_PREFIX: str = "vein.tmpl.layout."
+/// Config key enabling per-request reload from disk (`Engine.enable_template_reload`).
+priv const TMPL_RELOAD_KEY: str = "vein.tmpl.reload"
+/// Shared-store prefix holding auto-reloaded template sources (overrides route config snapshots).
+priv const TMPL_OVERRIDE_PREFIX: str = "v.tmpl."
+
+/// A value in a template context: scalars, lists and string-keyed maps.
+pub enum TemplateValue {
+    Null,
+    Str(str),
+    Bool(bool),
+    Num(i64),
+    List(Vec<TemplateValue>),
+    Map(Vec<(str, TemplateValue)>),
+}
+
+/// Creates an object value from string `key`/`value` pairs.
+pub fn TemplateValue.object(fields: Vec<(str, str)>) -> TemplateValue {
+    let out: Vec<(str, TemplateValue)> = []
+    for pair in fields {
+        out.push((pair.0.clone(), TemplateValue.Str(pair.1.clone())))
+    }
+    TemplateValue.Map(move out)
+}
+
+/// Creates a list value from string items.
+pub fn TemplateValue.strings(items: Vec<str>) -> TemplateValue {
+    let out: Vec<TemplateValue> = []
+    for s in items { out.push(TemplateValue.Str(s.clone())) }
+    TemplateValue.List(move out)
+}
+
+/// Template context: an ordered map of names to `TemplateValue`s. Build it with `new` and the
+/// `text` / `number` / `flag` / `list` setters, then pass it to `Context.render_template`:
+///
+///     let d = vein.TemplateData.new()
+///     d.text("title", "Todos")
+///     d.list("items", [vein.TemplateValue.object([("name", "Ship it")])])
+///     c.render_template(200u16, "todos", d)
+pub struct TemplateData {
+    priv fields: Vec<(str, TemplateValue)>,
+    /// Keys that were overwritten with a value of a different kind (for example a flag first,
+    /// then a message); `render_template` refuses to render such data.
+    priv conflicts: Vec<str> = [],
+}
+
+/// Creates an empty template context.
+pub fn TemplateData.new() -> TemplateData {
+    TemplateData { fields: [] }
+}
+
+priv fn tmpl_value_kind(v: TemplateValue) -> u8 {
+    match v {
+        .Null => 0u8,
+        .Str(_) => 1u8,
+        .Bool(_) => 2u8,
+        .Num(_) => 3u8,
+        .List(_) => 4u8,
+        .Map(_) => 5u8,
+    }
+}
+
+/// Keys that were assigned values of two different kinds (flag vs text, list vs text, ...).
+/// `Context.render_template` answers `500` with a `template error: conflicting template data`
+/// message when this is non-empty.
+pub fn TemplateData.conflicts(d: TemplateData) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in d.conflicts { out.push(k.clone()) }
+    out
+}
+
+/// Copies a `Map<str, str>` into a template context (all values as strings).
+pub fn TemplateData.from_map(vars: Map<str, str>) -> TemplateData {
+    let d: TemplateData = TemplateData.new()
+    for k in vars.keys_view() {
+        match vars.get_view(k.clone()) {
+            .Some(v) => { d.text(k.clone(), v.to_owned()) },
+            .None => {},
+        }
+    }
+    d
+}
+
+/// Converts this context into a `TemplateValue.Map` (for nesting inside another context).
+pub fn TemplateData.to_value(d: TemplateData) -> TemplateValue {
+    TemplateValue.Map(d.fields.clone())
+}
+
+/// Sets `key` to any `TemplateValue`. Replacing an earlier value with one of the same kind is
+/// allowed; replacing it with a different kind (for example a `Bool` flag with a `Str` message on
+/// the same key) is recorded as a conflict and reported by `Context.render_template`.
+pub fn TemplateData.set(mut d: TemplateData, key: str, value: TemplateValue) {
+    for i in 0..d.fields.len() {
+        if d.fields[i].0 == key {
+            if tmpl_value_kind(d.fields[i].1) != tmpl_value_kind(value) {
+                if !d.conflicts.contains(key) { d.conflicts.push(key.clone()) }
+            }
+            d.fields[i].1 = value.clone()
+            return
+        }
+    }
+    d.fields.push((key.clone(), value.clone()))
+}
+
+/// Sets string value `key = value`.
+pub fn TemplateData.text(mut d: TemplateData, key: str, value: str) {
+    d.set(key, TemplateValue.Str(value.clone()))
+}
+
+/// Sets integer value `key = value`.
+pub fn TemplateData.number(mut d: TemplateData, key: str, value: i64) {
+    d.set(key, TemplateValue.Num(value))
+}
+
+/// Sets boolean value `key = value`.
+pub fn TemplateData.flag(mut d: TemplateData, key: str, value: bool) {
+    d.set(key, TemplateValue.Bool(value))
+}
+
+/// Sets list value `key = items`.
+pub fn TemplateData.list(mut d: TemplateData, key: str, items: Vec<TemplateValue>) {
+    d.set(key, TemplateValue.List(items.clone()))
+}
+
+/// Sets `key` to a list of objects built from string pair rows.
+pub fn TemplateData.rows(mut d: TemplateData, key: str, rows: Vec<Vec<(str, str)>>) {
+    let items: Vec<TemplateValue> = []
+    for row in rows { items.push(TemplateValue.object(row)) }
+    d.set(key, TemplateValue.List(move items))
+}
+
+// ---------------------------------------------------------------------------
+// Template registration, loading and reload
+// ---------------------------------------------------------------------------
+
+/// Registers HTML template `name` on the engine (stored as route config, so the template map is
+/// snapshotted per route like `set_config`). Render it with `Context.render_html` or
+/// `Context.render_template`.
+///
+///     e.template("index", "<h1>Hello {{ name }}</h1>")
+pub fn Engine.template(mut e: Engine, name: str, html: str) {
+    let key: str = "$TEMPLATE_PREFIX$name"
+    e.set_config(key, html)
+}
+
+/// Makes template `name` render inside template `layout`: the rendered `name` output is placed
+/// in the layout's `body` variable (use `{{{ body }}}` in the layout) and the layout is rendered
+/// with the same data.
+///
+///     e.template_layout("home", "base")
+pub fn Engine.template_layout(mut e: Engine, name: str, layout: str) {
+    let key: str = "$TMPL_LAYOUT_PREFIX$name"
+    e.set_config(key, layout)
+}
+
+/// Reads a template file, returning `None` when it is missing or not UTF-8.
+priv fn tmpl_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    res
+}
+
+/// Whether `name` ends in a template extension (`.html`, `.htm`, `.tmpl`, case-insensitive).
+priv fn tmpl_is_template_file(name: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(name)
+    lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".tmpl")
+}
+
+/// Strips a trailing `.ext` (after the last `/`) from a template file name.
+priv fn tmpl_strip_ext(name: str) -> str {
+    let cut: u64 = match try name.find(".") {
+        .Ok(v) => v,
+        .Err(_) => return name.clone(),
+    }
+    name[..cut].clone()
+}
+
+priv fn tmpl_join_path(dir: str, name: str) -> str {
+    if dir.len() == 0u64 || dir == "." { return name.clone() }
+    if dir.ends_with("/") { return "$dir$name" }
+    "$dir/$name"
+}
+
+/// Registers template file `path` under `name` (source + path for reload).
+priv fn tmpl_register_file(mut e: Engine, name: str, path: str) needs { std.sys.Fs } {
+    match tmpl_read_text(path) {
+        .Some(text) => {
+            e.set_config("$TEMPLATE_PREFIX$name", text)
+            e.set_config("$TMPL_PATH_PREFIX$name", path)
+        },
+        .None => {},
+    }
+}
+
+priv fn tmpl_load_dir(mut e: Engine, root: str, dir: str, rel: str, recursive: bool) needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(entries) = entries_opt else { return }
+    for ent in entries {
+        if ent.hidden { continue }
+        let name: str = ent.name.clone()
+        let full: str = tmpl_join_path(dir, name)
+        let relp: str = if rel.len() == 0u64 { name.clone() } else { "$rel/$name" }
+        if ent.kind is .Dir {
+            if recursive {
+                tmpl_load_dir(mut e, root, full, relp, true)
+            }
+        } else if ent.kind is .File && tmpl_is_template_file(name) {
+            tmpl_register_file(mut e, tmpl_strip_ext(relp), full)
+        }
+    }
+}
+
+/// Loads every template file under `dir` recursively. `.html`, `.htm` and `.tmpl` files are
+/// registered with their relative path minus extension as the template name: `dir/index.html`
+/// -> `index`, `dir/users/list.html` -> `users/list`. Hidden entries are skipped; unreadable
+/// files are ignored.
+///
+///     e.load_templates("templates")   // needs the std.sys.Fs capability (std.sys.Host)
+pub fn Engine.load_templates(mut e: Engine, dir: str) needs { std.sys.Fs } {
+    tmpl_load_dir(mut e, dir, dir, "", true)
+}
+
+priv fn tmpl_glob_match(pat: str, text: str) -> bool {
+    let p: u64 = 0u64
+    let t: u64 = 0u64
+    let star_p: u64 = 0u64
+    let star_t: u64 = 0u64
+    let has_star: bool = false
+    while t < text.len() {
+        if p < pat.len() && (pat.byte(p) == '?' || pat.byte(p) == text.byte(t)) {
+            p += 1u64
+            t += 1u64
+        } else if p < pat.len() && pat.byte(p) == '*' {
+            has_star = true
+            star_p = p
+            star_t = t
+            p += 1u64
+        } else if has_star {
+            p = star_p + 1u64
+            star_t += 1u64
+            t = star_t
+        } else {
+            return false
+        }
+    }
+    while p < pat.len() && pat.byte(p) == '*' { p += 1u64 }
+    p == pat.len()
+}
+
+priv fn tmpl_last_slash(s: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '/' { found = .Some(i) }
+    }
+    found
+}
+
+priv fn tmpl_load_glob_dir(mut e: Engine, dir: str, rel: str, file_pat: str, recursive: bool) needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(entries) = entries_opt else { return }
+    for ent in entries {
+        if ent.hidden { continue }
+        let name: str = ent.name.clone()
+        let full: str = tmpl_join_path(dir, name)
+        let relp: str = if rel.len() == 0u64 { name.clone() } else { "$rel/$name" }
+        if ent.kind is .Dir {
+            if recursive {
+                tmpl_load_glob_dir(mut e, full, relp, file_pat, true)
+            }
+        } else if ent.kind is .File && tmpl_is_template_file(name) && tmpl_glob_match(file_pat, name) {
+            tmpl_register_file(mut e, tmpl_strip_ext(relp), full)
+        }
+    }
+}
+
+/// Loads templates matching a glob pattern with `*` and `?` wildcards in the file name:
+///
+/// - `templates/*.html` - every `.html` file directly in `templates`
+/// - `templates/page_*.html` - matching file names directly in `templates`
+/// - `templates/**/*.html` - every `.html` template recursively under `templates`
+///
+/// A pattern without `/` is resolved in the current directory. Template names are relative to
+/// the pattern's directory, minus the extension (`templates/admin/list.html` -> `admin/list`).
+pub fn Engine.load_template_glob(mut e: Engine, pattern: str) needs { std.sys.Fs } {
+    let file_pat: str = ""
+    let dir_part: str = "."
+    let recursive: bool = false
+    match tmpl_last_slash(pattern) {
+        .Some(at) => {
+            file_pat = pattern[at + 1u64..].clone()
+            let prefix: str = pattern[..at].clone()
+            if prefix == "**" {
+                dir_part = "."
+                recursive = true
+            } else if prefix.ends_with("/**") {
+                dir_part = prefix[..prefix.len() - 3u64].clone()
+                if dir_part.len() == 0u64 { dir_part = "/" }
+                recursive = true
+            } else {
+                dir_part = prefix
+            }
+        },
+        .None => { file_pat = pattern.clone() },
+    }
+    if file_pat.len() == 0u64 { return }
+    tmpl_load_glob_dir(mut e, dir_part, "", file_pat, recursive)
+}
+
+/// Re-reads every file template registered with `load_templates` / `load_template_glob` from
+/// disk and updates the engine's template config (used by `Engine.run*` picks up changes on
+/// the next registered route; enable `Engine.enable_template_reload` to refresh already
+/// registered routes automatically).
+pub fn Engine.reload_templates(mut e: Engine) needs { std.sys.Fs } {
+    let keys: Vec<str> = []
+    for key in e.cfg.keys_view() {
+        if key.starts_with(TMPL_PATH_PREFIX) { keys.push(key.clone()) }
+    }
+    for key in keys {
+        let name: str = key[TMPL_PATH_PREFIX.len()..].clone()
+        let path_opt: Option<str> = e.cfg.get_cloned(key.clone())
+        match path_opt {
+            .Some(path) => match tmpl_read_text(path) {
+                .Some(text) => { e.cfg.insert("$TEMPLATE_PREFIX$name".clone(), text) },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+}
+
+/// When `on` is true, the `VeinApp` / `VeinExchange` layers re-read file-backed templates at the
+/// start of every request (development auto-reload). Call it before registering routes so that
+/// routes registered afterwards pick up the flag; templates loaded from disk or declared with
+/// `Engine.template` are then read from disk on each request until the file disappears.
+pub fn Engine.enable_template_reload(mut e: Engine, on: bool) {
+    e.set_config(TMPL_RELOAD_KEY, if on { "1" } else { "0" })
+}
+
+/// Layer hook: when auto-reload is enabled, refreshes file-backed templates into the engine's
+/// shared store (which overrides the route config snapshot at render time).
+pub fn template_reload_if_enabled(e: Engine) needs { std.sys.Fs } {
+    let enabled: bool = match e.cfg.get_view(TMPL_RELOAD_KEY) {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    if !enabled { return }
+    let keys: Vec<str> = []
+    for key in e.cfg.keys_view() {
+        if key.starts_with(TMPL_PATH_PREFIX) { keys.push(key.clone()) }
+    }
+    for key in keys {
+        let name: str = key[TMPL_PATH_PREFIX.len()..].clone()
+        match e.cfg.get_cloned(key) {
+            .Some(path) => match tmpl_read_text(path) {
+                .Some(text) => {
+                    let store_key: str = "$TMPL_OVERRIDE_PREFIX$name"
+                    std.sync.Shared.with_mutex<Store, ()>(e.store, |mut s: Store| -> () {
+                        s.slots.insert(store_key.clone(), text.clone())
+        s.dirty = true
+                    })
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Template AST and parser
+// ---------------------------------------------------------------------------
+
+priv enum TTok {
+    Text(str),
+    Var(str),
+    Raw(str),
+    If(str),
+    Unless(str),
+    Each(str),
+    Else,
+    EndIf,
+    EndUnless,
+    EndEach,
+    Partial(str),
+}
+
+priv enum TNode {
+    Text(str),
+    Var(str),
+    Raw(str),
+    If { name: str, negate: bool, then_body: Vec<TNode>, else_body: Vec<TNode> },
+    Each { name: str, body: Vec<TNode> },
+    Partial { name: str },
+}
+
+priv fn tmpl_tokenize(src: str) -> Vec<TTok> {
+    let out: Vec<TTok> = []
+    let n: u64 = src.len()
+    let at: u64 = 0u64
+    loop {
+        if at >= n { break }
+        let open_opt: Option<u64> = try {
+            .Some(src.find_from("{{", at)?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        let .Some(open) = open_opt else {
+            out.push(TTok.Text(src[at..n].clone()))
+            break
+        }
+        if open > at { out.push(TTok.Text(src[at..open].clone())) }
+        // Raw triple-brace tag.
+        if open + 2u64 < n && src.byte(open + 2u64) == '{' {
+            let close_opt: Option<u64> = try {
+                .Some(src[open + 3u64..].find("}}}")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            let .Some(rel) = close_opt else {
+                out.push(TTok.Text(src[open..n].clone()))
+                break
+            }
+            let inner: str = src[open + 3u64..open + 3u64 + rel].trim().clone()
+            out.push(TTok.Raw(inner))
+            at = open + 3u64 + rel + 3u64
+            continue
+        }
+        let close_opt: Option<u64> = try {
+            .Some(src[open + 2u64..].find("}}")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        let .Some(rel) = close_opt else {
+            out.push(TTok.Text(src[open..n].clone()))
+            break
+        }
+        let inner: str = src[open + 2u64..open + 2u64 + rel].trim().clone()
+        at = open + 2u64 + rel + 2u64
+        if inner.len() == 0u64 || inner.starts_with("!") {
+            continue
+        }
+        if inner.starts_with("#if ") {
+            out.push(TTok.If(inner[4u64..].trim().clone()))
+        } else if inner.starts_with("#unless ") {
+            out.push(TTok.Unless(inner[8u64..].trim().clone()))
+        } else if inner.starts_with("#each ") {
+            out.push(TTok.Each(inner[6u64..].trim().clone()))
+        } else if inner == "else" {
+            out.push(TTok.Else)
+        } else if inner == "/if" {
+            out.push(TTok.EndIf)
+        } else if inner == "/unless" {
+            out.push(TTok.EndUnless)
+        } else if inner == "/each" {
+            out.push(TTok.EndEach)
+        } else if inner.starts_with(">") {
+            out.push(TTok.Partial(inner[1u64..].trim().clone()))
+        } else {
+            out.push(TTok.Var(inner))
+        }
+    }
+    out
+}
+
+/// Stop-code bits: Else=1, EndIf=2, EndUnless=4, EndEach=8. Returns `(nodes, actual_stop)`.
+priv fn tmpl_parse_nodes(toks: [TTok], mut idx: u64, allowed: u8) -> Option<(Vec<TNode>, u8)> {
+    let nodes: Vec<TNode> = []
+    while idx < toks.len() {
+        let tk: TTok = toks[idx].clone()
+        match tk {
+            .Text(s) => {
+                nodes.push(TNode.Text(s))
+                idx += 1u64
+            },
+            .Var(s) => {
+                nodes.push(TNode.Var(s))
+                idx += 1u64
+            },
+            .Raw(s) => {
+                nodes.push(TNode.Raw(s))
+                idx += 1u64
+            },
+            .Partial(s) => {
+                nodes.push(TNode.Partial { name: s })
+                idx += 1u64
+            },
+            .If(name) => {
+                idx += 1u64
+                let .Some(first) = tmpl_parse_nodes(toks, mut idx, 3u8) else { return .None }
+                let (then_nodes, stop1): (Vec<TNode>, u8) = first
+                let else_nodes: Vec<TNode> = []
+                if stop1 == 1u8 {
+                    idx += 1u64
+                    let .Some(second) = tmpl_parse_nodes(toks, mut idx, 2u8) else { return .None }
+                    let (en, stop2): (Vec<TNode>, u8) = second
+                    if stop2 != 2u8 { return .None }
+                    idx += 1u64
+                    else_nodes = en
+                } else if stop1 == 2u8 {
+                    idx += 1u64
+                } else {
+                    return .None
+                }
+                nodes.push(TNode.If { name, negate: false, then_body: then_nodes, else_body: else_nodes })
+            },
+            .Unless(name) => {
+                idx += 1u64
+                let .Some(body) = tmpl_parse_nodes(toks, mut idx, 4u8) else { return .None }
+                let (bn, stop): (Vec<TNode>, u8) = body
+                if stop != 4u8 { return .None }
+                idx += 1u64
+                nodes.push(TNode.If { name, negate: true, then_body: bn, else_body: [] })
+            },
+            .Each(name) => {
+                idx += 1u64
+                let .Some(body) = tmpl_parse_nodes(toks, mut idx, 8u8) else { return .None }
+                let (bn, stop): (Vec<TNode>, u8) = body
+                if stop != 8u8 { return .None }
+                idx += 1u64
+                nodes.push(TNode.Each { name, body: bn })
+            },
+            .Else => {
+                if (allowed & 1u8) == 0u8 { return .None }
+                return .Some((nodes, 1u8))
+            },
+            .EndIf => {
+                if (allowed & 2u8) == 0u8 { return .None }
+                return .Some((nodes, 2u8))
+            },
+            .EndUnless => {
+                if (allowed & 4u8) == 0u8 { return .None }
+                return .Some((nodes, 4u8))
+            },
+            .EndEach => {
+                if (allowed & 8u8) == 0u8 { return .None }
+                return .Some((nodes, 8u8))
+            },
+        }
+    }
+    if allowed != 0u8 { return .None }
+    .Some((nodes, 0u8))
+}
+
+// ---------------------------------------------------------------------------
+// Template evaluation
+// ---------------------------------------------------------------------------
+
+/// Resolves a dotted path (`a.b.c`) inside one scope value.
+priv fn tmpl_resolve(scope: TemplateValue, parts: Vec<str>) -> Option<TemplateValue> {
+    let cur: TemplateValue = scope.clone()
+    for part in parts {
+        match cur.clone() {
+            .Map(fields) => {
+                let found: Option<TemplateValue> = .None
+                for pair in fields {
+                    if pair.0 == part { found = .Some(pair.1.clone()) }
+                }
+                let .Some(next) = found else { return .None }
+                cur = next
+            },
+            _ => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+/// Looks a name up from the innermost scope outwards.
+priv fn tmpl_lookup(scopes: [TemplateValue], name: str) -> Option<TemplateValue> {
+    if name.len() == 0u64 { return .None }
+    let parts: Vec<str> = []
+    for p in name.split(".") { parts.push(p.clone()) }
+    let n: u64 = scopes.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let found: Option<TemplateValue> = tmpl_resolve(scopes[i].clone(), parts)
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+priv fn tmpl_truthy(v: TemplateValue) -> bool {
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        .Num(n) => n != 0i64,
+        .Str(s) => s.len() > 0u64,
+        .List(items) => items.len() > 0u64,
+        .Map(fields) => fields.len() > 0u64,
+    }
+}
+
+priv fn tmpl_text(v: TemplateValue) -> str {
+    match v {
+        .Null => "",
+        .Str(s) => s.clone(),
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => {
+            let out: str = ""
+            out.push_i64(n)
+            out
+        },
+        .List(_) | .Map(_) => "",
+    }
+}
+
+/// Template source for `name`: the reloaded override in the shared store, else the route's
+/// config snapshot.
+priv fn tmpl_source(c: Context, name: str) -> Option<str> {
+    let store_key: str = "$TMPL_OVERRIDE_PREFIX$name"
+    let from_store: Option<str> = std.sync.Shared.with_mutex<Store, Option<str>>(c.store, |mut s: Store| -> Option<str> {
+        match s.slots.get_view(store_key) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        }
+    })
+    match from_store {
+        .Some(t) => .Some(t),
+        .None => cfg_get(c, "$TEMPLATE_PREFIX$name"),
+    }
+}
+
+/// Render failure kinds for `template_render_chain`.
+priv enum TmplResult {
+    Found(str),
+    NotFound(str),
+    Failed(str),
+}
+
+priv fn tmpl_render_nodes(nodes: [TNode], mut scopes: Vec<TemplateValue>, mut out: str, c: Context, depth: u64) -> bool {
+    if depth > 32u64 { return false }
+    for node in nodes {
+        match node {
+            .Text(s) => out.push(s),
+            .Var(name) => match tmpl_lookup(scopes, name) {
+                .Some(v) => out.push(html_escape(tmpl_text(v))),
+                .None => {},
+            },
+            .Raw(name) => match tmpl_lookup(scopes, name) {
+                .Some(v) => out.push(tmpl_text(v)),
+                .None => {},
+            },
+            .If { name, negate, then_body, else_body } => {
+                let truth: bool = match tmpl_lookup(scopes, name) {
+                    .Some(v) => tmpl_truthy(v),
+                    .None => false,
+                }
+                let take_then: bool = if negate { !truth } else { truth }
+                let body: Vec<TNode> = if take_then { then_body.clone() } else { else_body.clone() }
+                if !tmpl_render_nodes(body, mut scopes, mut out, c, depth) { return false }
+            },
+            .Each { name, body } => {
+                let list_opt: Option<Vec<TemplateValue>> = match tmpl_lookup(scopes, name) {
+                    .Some(TemplateValue.List(items)) => .Some(items),
+                    _ => .None,
+                }
+                let .Some(items) = list_opt else { continue }
+                let count: u64 = items.len()
+                let body_nodes: Vec<TNode> = body.clone()
+                for idx in 0..count {
+                    let item: TemplateValue = items[idx].clone()
+                    let fields: Vec<(str, TemplateValue)> = []
+                    match item.clone() {
+                        .Map(pairs) => {
+                            for pair in pairs { fields.push((pair.0.clone(), pair.1.clone())) }
+                        },
+                        _ => {},
+                    }
+                    fields.push(("this", item.clone()))
+                    fields.push(("@index", TemplateValue.Num(idx.to_i64())))
+                    fields.push(("@first", TemplateValue.Bool(idx == 0u64)))
+                    fields.push(("@last", TemplateValue.Bool(idx + 1u64 == count)))
+                    scopes.push(TemplateValue.Map(move fields))
+                    let ok: bool = tmpl_render_nodes(body_nodes, mut scopes, mut out, c, depth + 1u64)
+                    let _ = scopes.pop() ?? TemplateValue.Null
+                    if !ok { return false }
+                }
+            },
+            .Partial { name } => {
+                let part_opt: Option<str> = tmpl_source(c, name)
+                let .Some(src) = part_opt else { return false }
+                let toks: Vec<TTok> = tmpl_tokenize(src)
+                let idx: u64 = 0u64
+                let parsed: Option<(Vec<TNode>, u8)> = tmpl_parse_nodes(toks, mut idx, 0u8)
+                let .Some(part) = parsed else { return false }
+                if !tmpl_render_nodes(part.0, mut scopes, mut out, c, depth + 1u64) { return false }
+            },
+        }
+    }
+    true
+}
+
+/// Renders registered template `name` with `source` and root `value`; returns the output or `None`
+/// on a parse/render error.
+priv fn tmpl_render_source(src: str, root: TemplateValue, c: Context) -> Option<str> {
+    let toks: Vec<TTok> = tmpl_tokenize(src)
+    let idx: u64 = 0u64
+    let parsed: Option<(Vec<TNode>, u8)> = tmpl_parse_nodes(toks, mut idx, 0u8)
+    let .Some(p) = parsed else { return .None }
+    let scopes: Vec<TemplateValue> = []
+    scopes.push(root.clone())
+    let out: str = ""
+    if !tmpl_render_nodes(p.0, mut scopes, mut out, c, 0u64) { return .None }
+    .Some(out)
+}
+
+priv fn tmpl_set_body(root: TemplateValue, body: str) -> TemplateValue {
+    match root {
+        .Map(fields) => {
+            let out: Vec<(str, TemplateValue)> = []
+            let replaced: bool = false
+            for pair in fields {
+                if pair.0 == "body" {
+                    out.push(("body", TemplateValue.Str(body.clone())))
+                    replaced = true
+                } else {
+                    out.push((pair.0.clone(), pair.1.clone()))
+                }
+            }
+            if !replaced { out.push(("body", TemplateValue.Str(body.clone()))) }
+            TemplateValue.Map(move out)
+        },
+        other => {
+            let fields: Vec<(str, TemplateValue)> = []
+            fields.push(("body", TemplateValue.Str(body.clone())))
+            fields.push(("this", other.clone()))
+            TemplateValue.Map(move fields)
+        },
+    }
+}
+
+/// Renders template `name` with layout associations applied (layouts wrap the named template,
+/// receiving its output as `body`).
+priv fn tmpl_render_chain(c: Context, name: str, root: TemplateValue, depth: u64) -> TmplResult {
+    if depth > 8u64 { return TmplResult.Failed("template layout nesting too deep") }
+    let src_opt: Option<str> = tmpl_source(c, name)
+    let .Some(src_view) = src_opt else { return TmplResult.NotFound(name.clone()) }
+    let src: str = src_view.clone()
+    let rendered_opt: Option<str> = tmpl_render_source(src, root, c)
+    let .Some(rendered_view) = rendered_opt else { return TmplResult.Failed("template error in $name") }
+    let rendered: str = rendered_view.clone()
+    let layout_opt: Option<str> = cfg_get(c, "$TMPL_LAYOUT_PREFIX$name")
+    let .Some(layout_view) = layout_opt else { return TmplResult.Found(rendered) }
+    let layout: str = layout_view.clone()
+    let wrapped: TemplateValue = tmpl_set_body(root, rendered)
+    tmpl_render_chain(c, layout, wrapped, depth + 1u64)
+}
+
+/// Renders HTML template `name` with a rich `TemplateData` context, status `code` and
+/// `Content-Type: text/html; charset=utf-8`. A missing template answers `500`
+/// `template not found: <name>`; a parse/render error answers `500` `template error in <name>`.
+///
+///     let d = vein.TemplateData.new()
+///     d.text("name", "Ada")
+///     d.list("tags", [vein.TemplateValue.Str("admin")])
+///     c.render_template(200u16, "profile", d)
+pub fn Context.render_template(mut c: Context, code: u16, name: str, data: TemplateData) {
+    let conflicts: Vec<str> = data.conflicts()
+    if conflicts.len() > 0u64 {
+        let msg: str = "template error: conflicting template data for variable '${conflicts[0u64]}' (assigned values of different kinds such as a flag and a message)"
+        c.string(500u16, msg)
+        c.abort()
+        return
+    }
+    let root: TemplateValue = data.to_value()
+    match tmpl_render_chain(c, name, root, 0u64) {
+        .Found(out) => set_body_text(mut c, code, "text/html; charset=utf-8", out),
+        .NotFound(miss) => {
+            c.string(500u16, "template not found: $miss")
+            c.abort()
+        },
+        .Failed(msg) => {
+            c.string(500u16, msg)
+            c.abort()
+        },
+    }
+}
+
+/// Renders HTML template `name` with flat string variables (`{{ key }}` substitution also
+/// supports the full template syntax: conditionals, loops, partials and layouts). Each value is
+/// HTML-escaped. A missing template answers `500` `template not found: <name>` and aborts.
+pub fn Context.render_html(mut c: Context, code: u16, name: str, vars: Map<str, str>) {
+    let data: TemplateData = TemplateData.from_map(vars)
+    c.render_template(code, name, data)
+}

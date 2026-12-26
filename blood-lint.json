@@ -1,0 +1,3 @@
+{
+  "allow": ["unsafe_text_push_byte"]
+}

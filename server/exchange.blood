@@ -1,0 +1,1160 @@
+/// Exchange-based serving: the `VeinExchange` layer (`http.Exchange`) adds SSE routes, chunked
+/// streaming responses, and WebSocket upgrades on top of the same `Engine`/`Context` pipeline as
+/// `VeinApp`. `Engine.run_exchange` serves it through `http.serve_exchange`; `vein.publish` sends
+/// SSE events through a provided `http.SseHub`.
+namespace vein
+
+/// Exchange-layer session state: queued chunk-stream bodies (`Outcome.Pull`, keyed by flight),
+/// handshake snapshots waiting for their upgrade socket (`Outcome.Upgrade`), WebSocket sessions
+/// (handler lookup through the route table; snapshot per connection), and the queue of upgraded
+/// sockets waiting for the poll loop to start driving them.
+priv struct ExchangeState {
+    priv streams: Map<u64, Vec<Vec<u8>>> = Map.new(),
+    priv stream_runs: Map<u64, StreamFlight> = Map.new(),
+    priv ws_pending: Map<u64, WsOpenInfo> = Map.new(),
+    priv ws_jobs: Map<u64, WsOpenInfo> = Map.new(),
+    priv ws_ready: Vec<WsJob> = [],
+    /// Broadcast topics per WebSocket session key (`WsConn.subscribe`).
+    priv ws_subs: Map<u64, Vec<str>> = Map.new(),
+}
+
+/// Control plane implemented by `VeinExchange` for its poll loop (`serve_exchange_poll`): the
+/// loop drives upgraded WebSocket sockets non-blockingly and calls back into the layer to run
+/// the session handler (on the reactor thread — the handler stays synchronous and in-memory).
+pub service WsControl {
+    /// Upgraded sockets ready to be driven (drains the queue).
+    fn take_ready() -> Vec<WsJob>
+    /// Runs the session handler for connection `key` with event kind `ev` (`0` open, `1` text,
+    /// `2` binary, `3` close) and `payload`, returning the encoded outgoing frames.
+    fn invoke(key: u64, ev: u8, move payload: Vec<u8>) -> WsInvoke
+    /// Drops the stored session for `key` once its socket is closed.
+    fn finish(key: u64)
+    /// Drains WebSocket broadcasts queued by `Context.ws_broadcast` / `WsConn.broadcast`.
+    fn take_broadcasts() -> Vec<WsBroadcast>
+    /// Session keys currently subscribed to `topic`.
+    fn subscribers(topic: str) -> Vec<u64>
+}
+
+/// Releases the mutex-guarded exchange state when the `VeinExchange` layer is dropped.
+priv fn drop_exchange_state(move m: std.sync.Mutex<ExchangeState>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+/// `http.Exchange` layer that serves an `Engine` through `pkg/http`'s streaming-capable exchange
+/// pipeline. It supports everything `VeinApp` does (buffered replies, static files, queued
+/// `c.file` responses, upload writes, redirects, 404/405 handling) plus:
+///
+/// - **SSE routes** (`Engine.sse`): the handler chain runs, then the connection becomes a live
+///   `text/event-stream` subscribed to the topic chosen with `Context.sse_topic`. The layer needs
+///   a provided `http.SseHub` (for example `http.SseHub.Memory(http.SseHubConfig {})`).
+/// - **WebSocket routes** (`Engine.websocket`): middleware runs during the handshake; a valid
+///   upgrade becomes `Outcome.Upgrade { 101 }` and the `on_upgrade` hook runs the blocking
+///   `WsConn` session loop over the detached socket.
+/// - **Chunked streams** (`Context.stream_begin` / `stream_write`): answered with `Outcome.Pull`.
+///
+/// In tests, provide it with `http.SseHub.None` (or a memory hub) and call the `vein.x*` request
+/// helpers (`vein.xget`, `vein.xrequest`, ...), which use `http.call_exchange`.
+pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronControl needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, http.SseHub } {
+    defer drop_engine(move engine)
+    defer store_flush_quiet(engine)
+    defer run_shutdown_hooks(engine)
+    let _loaded: () = store_load_from_file(engine)
+    let _boot: () = run_startup_hooks(engine)
+    let state: std.sync.Mutex<ExchangeState> = std.sync.Mutex.new(ExchangeState {})
+    defer drop_exchange_state(move state)
+
+    fn tick(now_ms: u64) -> u64 {
+        let fired: u64 = Engine.cron_tick(engine, now_ms)
+        sse_flush_events(engine, Engine.take_cron_events(engine))
+        fired
+    }
+
+    fn next_ms() -> Option<u64> {
+        Engine.cron_next_ms(engine)
+    }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..engine.route_table.len() {
+            let r = engine.route_table[i]
+            b.add(r.method, r.router_path, i.to_u32(), http.RoutePolicy { route_kind: r.kind })?
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        template_reload_if_enabled(engine)
+        let mstatus: u16 = req.match_status
+        let rid: u32 = req.route_id()
+        let matched: bool = mstatus == 200u16 && rid != http.NO_ROUTE
+            && rid.to_u64() < engine.route_table.len()
+        let method: http.Method = req.method()
+        let raw_path: str = std.bytes.to_str(req.path()) ?? ""
+        let raw_query: str = std.bytes.to_str(req.query()) ?? ""
+        if matched && !route_accepts_request(engine.route_table[rid.to_u64()], req) {
+            matched = false
+        }
+        if !matched && mstatus == 404u16 && (engine.redirect_trailing_slash || engine.redirect_fixed_path) {
+            let target: Option<str> = redirect_location(
+                engine, method, raw_path, raw_query, engine.redirect_trailing_slash, engine.redirect_fixed_path,
+            )
+            match target {
+                .Some(loc) => {
+                    let code: u16 = if method is .Get { 301u16 } else { 307u16 }
+                    return http.Outcome.Reply(http.Response.empty(code).with_header("Location", loc))
+                },
+                .None => {},
+            }
+        }
+        let query_pairs: Vec<(str, str)> = http.Form.parse(raw_query)
+        let params: Vec<(str, str)> = []
+        let handlers: Vec<fn(mut Context) -> ()> = []
+        let config: Map<str, str> = engine.cfg.clone()
+        let pattern: str = ""
+        let unmatched_status: u16 = 0u16
+        let unmatched_allow: str = ""
+        let file_base: Option<http.Response> = .None
+        let route_kind: http.RouteKind = .Reply
+        if matched {
+            let r = engine.route_table[rid.to_u64()]
+            pattern = r.path.clone()
+            config = r.config.clone()
+            route_kind = r.kind
+            for h in r.handlers { handlers.push(h) }
+            for i in 0..r.params.len() {
+                let raw: str = req.param(i) ?? ""
+                params.push((r.params[i].clone(), decode_segment(raw)))
+            }
+            match r.static_root {
+                .Some(root) => {
+                    let rel: str = static_relative_path(r.static_prefix, r.static_raw, raw_path)
+                    let root_path: std.path.OsPath = std.path.OsPath.from_str(root)
+                    file_base = .Some(http.serve_file(root_path, rel, req, http.FileOptions {}))
+                },
+                .None => {},
+            }
+        } else if mstatus == 405u16 && engine.method_not_allowed {
+            unmatched_status = 405u16
+            unmatched_allow = req.allow.clone()
+            for mw in engine.middleware { handlers.push(mw) }
+            for h in engine.no_method_handlers { handlers.push(h) }
+        } else {
+            unmatched_status = 404u16
+            for mw in engine.middleware { handlers.push(mw) }
+            for h in engine.no_route_handlers { handlers.push(h) }
+        }
+        let empty_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let wire: http.WireRequest = req.wire()
+        let saved_req: http.Request = std.mem.replace(mut req, http.Request.from_wire(wire, move empty_rx))
+        let now_unix_ns: u64 = wall_unix_ns()
+        let c: Context = Context.from_parts(
+            move saved_req,
+            engine.store,
+            engine.shutdown,
+            engine.telemetry,
+            now_unix_ns,
+            move config,
+            method,
+            move raw_path,
+            move pattern,
+            move params,
+            move query_pairs,
+            move handlers,
+        )
+        if unmatched_status == 405u16 {
+            c.header_set("Allow", unmatched_allow)
+            c.string(405u16, "405 method not allowed")
+        } else if unmatched_status == 404u16 {
+            c.string(404u16, "404 page not found")
+        }
+        c.next()
+        let write_ok: bool = flush_pending_writes(mut c)
+        if !write_ok {
+            c.send_file_path = ""
+            c.string(500u16, "failed to save uploaded file")
+        }
+        let _ = process_pending_uploads(mut c)
+        apply_catcher(mut c, engine)
+        sse_flush_published(engine, mut c)
+        if engine.store_autosave {
+            store_flush_quiet(engine)
+        }
+        let was_aborted: bool = c.is_aborted()
+        // --- reverse-proxy pipe (`Context.proxy` / `Context.proxy_with`) ---
+        if matched && !was_aborted && c.send_file_path.len() == 0u64 && !c.stream_mode
+            && c.proxy_request is .Some(_)
+        {
+            let proxy_opt: Option<ProxyRequest> = std.mem.replace(mut c.proxy_request, Option.None)
+            match proxy_opt {
+                .Some(proxy_cfg) => match build_proxy_upstream(c, proxy_cfg) {
+                    .Some(upstream) => {
+                        let (req_back, _resp): (http.Request, http.Response) = into_response(move c)
+                        req = req_back
+                        return http.Outcome.Pipe { upstream, flight: http.FlightId.new(meta.request_id) }
+                    },
+                    .None => {
+                        c.string(502u16, "invalid proxy request")
+                    },
+                },
+                .None => {},
+            }
+        }
+        // --- Server-Sent Events: middleware/handler accepted the connection ---
+        if matched && route_kind is .Sse && !was_aborted && c.status == 200u16
+            && c.send_file_path.len() == 0u64 && !c.stream_mode
+        {
+            let topic: str = if c.sse_topic_name.len() > 0u64 {
+                c.sse_topic_name.clone()
+            } else {
+                c.pattern.clone()
+            }
+            let _ = http.SseHub.subscribe(meta.conn_id, topic)
+            let last_event_id: str = c.get_header("Last-Event-ID")
+            sse_replay_missed(engine, meta.conn_id, topic, last_event_id)
+            let head: http.ResponseHead = sse_head_from_context(c)
+            let sse_cfg: http.SseConfig = sse_config_from_context(c)
+            let (req_back, _resp): (http.Request, http.Response) = into_response(move c)
+            req = req_back
+            return http.Outcome.Sse {
+                head,
+                config: sse_cfg,
+                flight: http.FlightId.new(meta.request_id),
+            }
+        }
+        // --- WebSocket: middleware ran; validate the handshake and queue the session ---
+        if matched && route_kind is .Upgrade && !was_aborted && c.status == 200u16
+            && c.send_file_path.len() == 0u64 && !c.stream_mode
+        {
+            let client_key: str = c.req.header("Sec-WebSocket-Key") ?? ""
+            let offered: str = c.req.header("Sec-WebSocket-Protocol") ?? ""
+            let configured: str = engine.route_table[rid.to_u64()].ws_protocol.clone()
+            let selected: str = select_subprotocol(offered, configured)
+            let ext_offered: str = c.req.header("Sec-WebSocket-Extensions") ?? ""
+            let (use_deflate, ext_resp): (bool, str) = ws_negotiate_deflate(
+                engine.websocket_deflate_enabled(), ext_offered,
+            )
+            let head_opt: Option<http.ResponseHead> = if c.req.head.upgrade {
+                ws_accept_head(client_key, selected, ext_resp)
+            } else {
+                .None
+            }
+            match head_opt {
+                .Some(head) => {
+                    let info: WsOpenInfo = snapshot_ws_info(c)
+                    info.route_id = rid
+                    info.max_message = engine.ws_max_message
+                    info.deflate = use_deflate
+                    let conn_key: u64 = http.ConnId.raw(meta.conn_id)
+                    std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
+                        st.ws_pending.insert(conn_key, info.clone())
+                    })
+                    let (req_back, _resp): (http.Request, http.Response) = into_response(move c)
+                    req = req_back
+                    return http.Outcome.Upgrade { head, flight: http.FlightId.new(conn_key) }
+                },
+                .None => {
+                    c.string(400u16, "invalid websocket handshake")
+                },
+            }
+        }
+        // --- queued file response (`Context.file`) ---
+        if c.send_file_path.len() > 0u64 {
+            let (req_back, resp): (http.Request, http.Response) = serve_pending_file(move c)
+            req = req_back
+            return http.Outcome.Reply(resp)
+        }
+        // --- lazily produced stream (`Engine.route_stream` / `Engine.get_stream`) ---
+        if matched && !was_aborted && c.send_file_path.len() == 0u64 && !c.stream_mode {
+            let rid64: u64 = rid.to_u64()
+            if engine.route_table[rid64].producer is .Some(_) {
+                if c.headers.content_type() is .None && engine.route_table[rid64].producer_content_type.len() > 0u64 {
+                    let ct: str = engine.route_table[rid64].producer_content_type.clone()
+                    c.header_set("Content-Type", ct)
+                }
+                c.status = engine.route_table[rid64].producer_status
+                let head: http.ResponseHead = head_from_context(c)
+                let fid: u64 = meta.request_id
+                let flight: StreamFlight = StreamFlight { step: 0u64, route_id: rid }
+                std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
+                    st.stream_runs.insert(fid, flight)
+                })
+                let (req_back, _resp): (http.Request, http.Response) = into_response(move c)
+                req = req_back
+                return http.Outcome.Pull { head, flight: http.FlightId.new(fid) }
+            }
+        }
+        // --- chunked streaming response (`Context.stream_begin` / `stream_write`) ---
+        if c.stream_mode {
+            let head: http.ResponseHead = head_from_context(c)
+            let chunks: Vec<Vec<u8>> = take_stream_chunks(mut c)
+            let fid: u64 = meta.request_id
+            std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
+                st.streams.insert(fid, chunks.clone())
+            })
+            let (req_back, _resp): (http.Request, http.Response) = into_response(move c)
+            req = req_back
+            return http.Outcome.Pull { head, flight: http.FlightId.new(fid) }
+        }
+        // --- ordinary buffered reply (or a static file) ---
+        let done: (http.Request, http.Response) = match file_base {
+            .Some(fr) => {
+                if was_aborted {
+                    into_response(move c)
+                } else {
+                    finish_with(move c, move fr)
+                }
+            },
+            .None => into_response(move c),
+        }
+        req = done.0
+        http.Outcome.Reply(done.1)
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let fid: u64 = flight.raw()
+        // Lazily produced streams (`Engine.route_stream`): run the route's producer for this pull.
+        let run_opt: Option<StreamFlight> = std.sync.Mutex.with<ExchangeState, Option<StreamFlight>>(
+            state,
+            |mut st: ExchangeState| -> Option<StreamFlight> {
+                match st.stream_runs.get_view(fid) {
+                    .Some(v) => .Some(StreamFlight { step: v.step, route_id: v.route_id }),
+                    .None => .None,
+                }
+            },
+        )
+        match run_opt {
+            .Some(run) => {
+                let rid64: u64 = run.route_id.to_u64()
+                let producer_opt: Option<fn(u64, mut StreamSink) -> bool> = if rid64 < engine.route_table.len() {
+                    engine.route_table[rid64].producer
+                } else {
+                    .None
+                }
+                let .Some(producer) = producer_opt else {
+                    std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
+                        let _ = st.stream_runs.remove(fid)
+                    })
+                    return http.PullStep.Done
+                }
+                let step: u64 = run.step
+                let produced: Vec<u8> = []
+                let finished: bool = false
+                let rounds: u64 = 0u64
+                while rounds < 64u64 && produced.len() == 0u64 && !finished {
+                    let sink: StreamSink = stream_sink_new()
+                    let more: bool = producer(step + rounds, mut sink)
+                    let chunk: Vec<u8> = sink.take()
+                    for bi in 0..chunk.len() { produced.push(chunk[bi]) }
+                    if !more { finished = true }
+                    rounds += 1u64
+                }
+                let next_step: u64 = step + rounds
+                let route_id: u32 = run.route_id
+                let move_out: bool = finished
+                std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
+                    if move_out {
+                        let _ = st.stream_runs.remove(fid)
+                    } else {
+                        st.stream_runs.insert(fid, StreamFlight { step: next_step, route_id })
+                    }
+                })
+                if produced.len() > 0u64 { out.push_bytes(produced.view_of()) }
+                if finished { return http.PullStep.Done }
+                return http.PullStep.More
+            },
+            .None => {},
+        }
+        let chunks_opt: Option<Vec<Vec<u8>>> = std.sync.Mutex.with<ExchangeState, Option<Vec<Vec<u8>>>>(
+            state,
+            |mut st: ExchangeState| -> Option<Vec<Vec<u8>>> { st.streams.remove(fid) },
+        )
+        let .Some(chunks) = chunks_opt else { return http.PullStep.Done }
+        if chunks.len() == 0u64 { return http.PullStep.Done }
+        let first: Vec<u8> = chunks[0u64].clone()
+        out.push_bytes(first.view_of())
+        if chunks.len() > 1u64 {
+            let rest: Vec<Vec<u8>> = []
+            for i in 1u64..chunks.len() {
+                rest.push(chunks[i].clone())
+            }
+            std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
+                st.streams.insert(fid, rest.clone())
+            })
+            return http.PullStep.More
+        }
+        http.PullStep.Done
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let fid: u64 = meta.request_id
+        std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
+            let _ = st.streams.remove(fid)
+            let _ = st.stream_runs.remove(fid)
+            let _ = st.ws_pending.remove(fid)
+        })
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let _ = meta
+        let fid: u64 = flight.raw()
+        let info_opt: Option<WsOpenInfo> = std.sync.Mutex.with<ExchangeState, Option<WsOpenInfo>>(
+            state,
+            |mut st: ExchangeState| -> Option<WsOpenInfo> { st.ws_pending.remove(fid) },
+        )
+        let .Some(info) = info_opt else { return .Some(move detached) }
+        let rid: u64 = info.route_id.to_u64()
+        let has_handler: bool = rid < engine.route_table.len() && engine.route_table[rid].ws_handler is .Some(_)
+        if !has_handler {
+            http.DetachedConn.close(move detached)
+            return .None
+        }
+        // Hand the socket to the poll loop: it drives the frames non-blockingly and calls back
+        // through `WsControl.invoke` for handler events.
+        let (fd, buffered): (std.os.Fd, std.bytes.Bytes) = http.DetachedConn.into_fd(move detached)
+        let fd_raw: i32 = std.os.into_raw(move fd)
+        let max_message: u64 = info.max_message
+        let deflate: bool = info.deflate
+        let job: WsJob = WsJob { key: fid, fd_raw, buffered: move buffered, max_message, deflate }
+        std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
+            st.ws_jobs.insert(fid, info.clone())
+            st.ws_ready.push(job.clone())
+        })
+        .None
+    }
+
+    fn take_ready() -> Vec<WsJob> {
+        std.sync.Mutex.with<ExchangeState, Vec<WsJob>>(state, |mut st: ExchangeState| -> Vec<WsJob> {
+            let empty: Vec<WsJob> = []
+            std.mem.replace(mut st.ws_ready, move empty)
+        })
+    }
+
+    fn invoke(key: u64, ev: u8, move payload: Vec<u8>) -> WsInvoke {
+        let info_opt: Option<WsOpenInfo> = std.sync.Mutex.with<ExchangeState, Option<WsOpenInfo>>(
+            state,
+            |mut st: ExchangeState| -> Option<WsOpenInfo> {
+                match st.ws_jobs.get_view(key) {
+                    .Some(v) => .Some(v.to_owned()),
+                    .None => .None,
+                }
+            },
+        )
+        let .Some(info) = info_opt else {
+            return WsInvoke { bytes: std.bytes.Bytes.new(), close_requested: true }
+        }
+        let rid: u64 = info.route_id.to_u64()
+        let handler_opt: Option<fn(mut WsConn) -> ()> = if rid < engine.route_table.len() {
+            engine.route_table[rid].ws_handler
+        } else {
+            .None
+        }
+        let .Some(h) = handler_opt else {
+            return WsInvoke { bytes: std.bytes.Bytes.new(), close_requested: true }
+        }
+        let prev_subs: Vec<str> = std.sync.Mutex.with<ExchangeState, Vec<str>>(state, |mut st: ExchangeState| -> Vec<str> {
+            match st.ws_subs.get_view(key) {
+                .Some(v) => v.to_owned(),
+                .None => [],
+            }
+        })
+        let ws: WsConn = WsConn {
+            store: engine.store,
+            key,
+            subscriptions: move prev_subs,
+            event: .Open,
+            payload: [],
+            params: info.params.clone(),
+            query_pairs: info.query_pairs.clone(),
+            headers: info.headers.clone(),
+            keys: info.keys.clone(),
+            cfg: info.cfg.clone(),
+            path_str: info.path_str.clone(),
+            pattern: info.pattern.clone(),
+            outgoing: [],
+            close_requested: false,
+            close_code: 0u16,
+            close_reason: "",
+            deflate: info.deflate,
+        }
+        if ev == 3u8 {
+            ws.event = .Close
+            let (code, reason): (u16, str) = parse_close_payload(payload.view_of())
+            ws.close_code = code
+            ws.close_reason = reason.clone()
+        } else if ev == 1u8 {
+            ws.event = .Text
+            ws.payload = move payload
+        } else if ev == 2u8 {
+            ws.event = .Binary
+            ws.payload = move payload
+        }
+        h(mut ws)
+        let subs: Vec<str> = ws.subscriptions.clone()
+        let bytes: std.bytes.Bytes = ws_encode_outgoing(ws)
+        let close_req: bool = ws.close_requested
+        if !close_req {
+            std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
+                let _ = st.ws_jobs.insert(key, info.clone())
+                st.ws_subs.insert(key, subs.clone())
+            })
+        } else {
+            std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
+                let _ = st.ws_subs.remove(key)
+            })
+        }
+        WsInvoke { bytes: move bytes, close_requested: close_req, subscriptions: move subs }
+    }
+
+    fn finish(key: u64) {
+        std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
+            let _ = st.ws_jobs.remove(key)
+            let _ = st.ws_subs.remove(key)
+        })
+    }
+
+    fn take_broadcasts() -> Vec<WsBroadcast> {
+        Engine.take_ws_broadcasts(engine)
+    }
+
+    fn subscribers(topic: str) -> Vec<u64> {
+        std.sync.Mutex.with<ExchangeState, Vec<u64>>(state, |mut st: ExchangeState| -> Vec<u64> {
+            let out: Vec<u64> = []
+            for k in st.ws_subs.keys_view() {
+                let subs: Vec<str> = match st.ws_subs.get_view(k) {
+                    .Some(v) => v.to_owned(),
+                    .None => [],
+                }
+                if subs.contains(topic) { out.push(k) }
+            }
+            out
+        })
+    }
+}
+
+/// Publishes SSE events queued by `Context.publish_event` through the layer's `SseHub`.
+priv fn sse_flush_published(e: Engine, mut c: Context) needs { http.SseHub } {
+    let events: Vec<PublishedEvent> = c.take_published_events()
+    sse_flush_events(e, events)
+}
+
+/// Publishes `events` through the layer's `SseHub` (used for `Context.publish_event` and cron
+/// callbacks' `CronTask.publish_event`).
+priv fn sse_flush_events(e: Engine, events: Vec<PublishedEvent>) needs { http.SseHub } {
+    if events.len() == 0u64 { return }
+    if e.sse_replay_max() == 0u64 {
+        for ev in events {
+            let _ = publish(ev.topic, ev.event, ev.data)
+        }
+        return
+    }
+    let publisher: EventPublisher = Engine.event_publisher(e)
+    for ev in events {
+        let _ = EventPublisher.publish(publisher, ev.topic, ev.event, ev.data)
+    }
+    EventPublisher.release(move publisher)
+}
+
+/// Builds a `ResponseHead` from the context's status, content type, and extra headers.
+priv fn head_from_context(c: Context) -> http.ResponseHead {
+    let head: http.ResponseHead = http.ResponseHead.new(c.status)
+    match c.headers.content_type() {
+        .Some(ct) => {
+            head.headers.set("Content-Type", ct) ?? ()
+        },
+        .None => {},
+    }
+    append_context_headers(mut head, c)
+    head
+}
+
+/// SSE head: `text/event-stream` defaults plus any headers the handler/middleware set.
+priv fn sse_head_from_context(c: Context) -> http.ResponseHead {
+    let head: http.ResponseHead = http.ResponseHead.sse()
+    append_context_headers(mut head, c)
+    head
+}
+
+/// Appends every extra header line of `c.headers` (excluding `Content-Type`) onto `head`.
+priv fn append_context_headers(mut head: http.ResponseHead, c: Context) {
+    let lines: str = c.headers.as_str().to_owned()
+    for line in lines.split("\r\n") {
+        if line.len() == 0u64 { continue }
+        let colon: u64 = match try line.find(":") {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let name: str = line[..colon].clone()
+        let value: str = line[colon + 1u64..].trim().clone()
+        head.headers.append(name, value) ?? ()
+    }
+}
+
+/// Captures the handshake-time request data for a WebSocket session.
+priv fn snapshot_ws_info(c: Context) -> WsOpenInfo {
+    let params: Vec<(str, str)> = []
+    for pair in c.params {
+        params.push((pair.0.clone(), pair.1.clone()))
+    }
+    let query_pairs: Vec<(str, str)> = []
+    for pair in c.query_pairs {
+        query_pairs.push((pair.0.clone(), pair.1.clone()))
+    }
+    let info: WsOpenInfo = WsOpenInfo {
+        params: move params,
+        query_pairs: move query_pairs,
+        headers: snapshot_request_headers(c.req),
+        keys: c.keys.clone(),
+        cfg: c.config.clone(),
+        path_str: c.req_path.clone(),
+        pattern: c.pattern.clone(),
+    }
+    info
+}
+
+/// Publishes one Server-Sent Event to every SSE connection subscribed to `topic` (see
+/// `Engine.sse`). Needs a provided `http.SseHub` — for example
+/// `provide { http.SseHub.Memory(http.SseHubConfig {}) }` in `main` (the memory hub also needs
+/// `std.sys.Random`, which `std.sys.Host` provides). Returns how many subscribers accepted it.
+pub fn publish(topic: str, event: str, data: str) -> u64 needs { http.SseHub } {
+    let frame: http.SseFrame = http.SseFrame { event: event.clone(), id: "", data: data.clone() }
+    http.SseHub.publish(topic, frame)
+}
+
+/// How often the loop wakes while WebSocket sessions are live so their separate poller (and
+/// pending shutdown frames) get serviced; normal reactor events still wake it immediately.
+priv const WS_SERVICE_MS: u64 = 5u64;
+
+/// Flushes queued `SseHub` frames into live SSE connections.
+priv fn exchange_flush_sse(
+    mut r: http.Reactor,
+    transport: http.SocketTransport,
+    cur_ms: u64,
+) needs { http.SseHub, std.sys.Net, std.sys.Poll } {
+    let deliveries: Vec<http.SseDelivery> = http.SseHub.drain_pending()
+    for d in move deliveries {
+        match http.Reactor.push_sse_sockets(mut r, transport, d.conn, d.frame.event, d.frame.id, d.frame.data, cur_ms) {
+            .Sent | .Queued => {},
+            _ => http.SseHub.unsubscribe_all(d.conn),
+        }
+    }
+}
+
+/// Hands detached upgrade sockets (WebSocket) to the Exchange's `on_upgrade`.
+priv fn exchange_take_detached(mut r: http.Reactor) needs { http.Exchange, std.sys.Net } {
+    let detached: Vec<http.DetachedConn> = r.take_detached()
+    for d in move detached {
+        let cid: http.ConnId = http.DetachedConn.id(d)
+        let key: u64 = http.ConnId.raw(cid)
+        let meta: http.RequestMeta = http.RequestMeta {
+            request_id: key,
+            conn_id: cid,
+            route_id: 0u32,
+            match_status: 200u16,
+        }
+        let leftover: Option<http.DetachedConn> = http.Exchange.on_upgrade(meta, http.FlightId.new(key), move d)
+        match leftover {
+            .Some(rem) => http.DetachedConn.close(move rem),
+            .None => {},
+        }
+    }
+}
+
+/// Registers newly upgraded WebSocket sessions and delivers their `Open` event (or, when
+/// `draining` is true, skips the handler and queues a `1001 going away` close frame instead).
+priv fn ws_start_jobs(
+    mut ws_poll: std.sys.Poller,
+    mut ws_live: Map<u64, WsLive>,
+    draining: bool,
+) needs { std.sys.Net, std.sys.Poll, WsControl } {
+    let jobs: Vec<WsJob> = WsControl.take_ready()
+    for j in move jobs {
+        let key: u64 = j.key
+        let start_opt: Option<WsLive> = ws_live_start(move j)
+        let .Some(live) = start_opt else {
+            WsControl.finish(key)
+            continue
+        }
+        let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut ws_poll, live.fd_raw, std.sys.Token { raw: key }, std.sys.Interest.of(.Readable))
+        if !(reg is .Ok(_)) {
+            ws_live_retire(move live, mut ws_poll)
+            continue
+        }
+        let open_inv: WsInvoke = if draining {
+            WsInvoke { bytes: ws_close_frame_bytes(1001u16, "going away"), close_requested: true }
+        } else {
+            WsControl.invoke(key, 0u8, [])
+        }
+        ws_live_append(mut live, open_inv.bytes)
+        if open_inv.close_requested {
+            live.ending = true
+        }
+        let flushed: bool = ws_live_flush(mut live)
+        ws_live_refresh_interest(mut live, mut ws_poll)
+        if !flushed {
+            ws_live_retire(move live, mut ws_poll)
+            continue
+        }
+        if live.ending && ws_live_flushed(live) {
+            ws_live_retire(move live, mut ws_poll)
+            continue
+        }
+        ws_live.insert(key, move live)
+    }
+}
+
+/// Sends `1001 going away` to every live WebSocket session that is not closing yet and flushes
+/// what it can; sessions whose close frame is out are retired. Called on every draining turn.
+priv fn ws_live_shutdown(
+    mut ws_poll: std.sys.Poller,
+    mut ws_live: Map<u64, WsLive>,
+) needs { std.sys.Net, std.sys.Poll, WsControl } {
+    let keys: Vec<u64> = ws_live.keys()
+    for i in 0..keys.len() {
+        let key: u64 = keys[i]
+        let live_opt: Option<WsLive> = ws_live.remove(key)
+        let .Some(live) = live_opt else { continue }
+        ws_live_begin_close(mut live, 1001u16, "going away")
+        let flushed: bool = ws_live_flush(mut live)
+        ws_live_refresh_interest(mut live, mut ws_poll)
+        if !flushed || ws_live_flushed(live) {
+            ws_live_retire(move live, mut ws_poll)
+        } else {
+            ws_live.insert(key, move live)
+        }
+    }
+}
+
+/// Force-retires every remaining live WebSocket session once the drain deadline passed.
+priv fn ws_live_retire_all(
+    mut ws_poll: std.sys.Poller,
+    mut ws_live: Map<u64, WsLive>,
+) needs { std.sys.Net, std.sys.Poll, WsControl } {
+    let keys: Vec<u64> = ws_live.keys()
+    for i in 0..keys.len() {
+        let key: u64 = keys[i]
+        let live_opt: Option<WsLive> = ws_live.remove(key)
+        let .Some(live) = live_opt else { continue }
+        ws_live_retire(move live, mut ws_poll)
+    }
+}
+
+/// Drives ready WebSocket sockets once (non-blocking poll + reads/writes).
+priv fn ws_drive_sockets(
+    mut ws_poll: std.sys.Poller,
+    mut ws_live: Map<u64, WsLive>,
+    mut ws_events: Vec<std.sys.PollEvent>,
+) needs { std.sys.Net, std.sys.Poll, WsControl } {
+    if ws_live.len() == 0u64 { return }
+    match try std.sys.Poll.wait(mut ws_poll, mut ws_events, Option.Some(0u64)) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    for i in 0..ws_events.len() {
+        let ev: std.sys.PollEvent = ws_events[i]
+        let key: u64 = ev.token.raw
+        let live_opt: Option<WsLive> = ws_live.remove(key)
+        let .Some(live) = live_opt else { continue }
+        let alive: bool = ws_live_handle_event(mut live, mut ws_poll, ev.readable, ev.writable, ev.hangup, ev.error)
+        if alive {
+            ws_live.insert(key, move live)
+        } else {
+            ws_live_retire(move live, mut ws_poll)
+        }
+    }
+}
+
+/// One reactor turn for the exchange loop: dispatch HTTP/SSE work, flush SSE frames, adopt
+/// upgrades, start WebSocket sessions, and drive them. While `draining`, live sessions get their
+/// `1001 going away` close (new sessions are closed without running `Open`) and sessions still
+/// live past `ws_until_ms` are force-retired.
+priv fn exchange_turn(
+    mut r: http.Reactor,
+    transport: http.SocketTransport,
+    router: http.Router,
+    session: http.ExchangeSession,
+    cur: http.Now,
+    mut ws_poll: std.sys.Poller,
+    mut ws_live: Map<u64, WsLive>,
+    mut ws_events: Vec<std.sys.PollEvent>,
+    draining: bool,
+    ws_until_ms: u64,
+) needs { http.Exchange, http.SseHub, http.WorkerLane, http.PipeLane, WsControl, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    http.Reactor.dispatch_exchange_sockets(mut r, transport, router, session, cur)?
+    exchange_flush_sse(mut r, transport, cur.ms)
+    exchange_take_detached(mut r)
+    ws_start_jobs(mut ws_poll, mut ws_live, draining)
+    if draining {
+        ws_live_shutdown(mut ws_poll, mut ws_live)
+        if cur.ms >= ws_until_ms {
+            ws_live_retire_all(mut ws_poll, mut ws_live)
+        }
+    }
+    ws_deliver_broadcasts(mut ws_poll, mut ws_live)
+    ws_drive_sockets(mut ws_poll, mut ws_live, mut ws_events)
+}
+
+/// The wait bound for the exchange loop: while draining only live WebSocket sessions need a
+/// short turn timer; while serving, WebSocket sessions wake every few ms and otherwise the
+/// shutdown poll / tick deadline bounds the sleep.
+priv fn exchange_wait_cap(
+    draining: bool,
+    ws_live_count: u64,
+    tick_ms: Option<u64>,
+    now_ms: u64,
+    next_tick_ms: u64,
+    cron_next_ms: Option<u64>,
+) -> Option<u64> {
+    if draining {
+        if ws_live_count > 0u64 { return Option.Some { value: WS_SERVICE_MS } }
+        return Option.None
+    }
+    let cap_ms: u64 = if ws_live_count > 0u64 { WS_SERVICE_MS } else { SHUTDOWN_POLL_MS }
+    wait_cap_ms_cron(false, tick_ms, now_ms, next_tick_ms, cron_next_ms, cap_ms)
+}
+
+/// Poll-reactor serving loop for an `Exchange` (used by `Engine.run_exchange*`): waits for I/O,
+/// dispatches through `Reactor.dispatch_exchange_sockets`, drains `SseHub` frames into live SSE
+/// streams, drives WebSocket sessions non-blockingly, and drains when a `Shutdown` is requested
+/// or the tick hook returns `http.TickAction.Stop`. `listener` stays owned by the caller.
+priv fn serve_exchange_poll(
+    move router: http.Router,
+    listener: std.os.Fd,
+    options: http.ServeOptions,
+    stop: Shutdown,
+    on_tick: |u64| -> http.TickAction,
+) needs { http.Exchange, http.SseHub, http.WorkerLane, http.PipeLane, WsControl, CronControl, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let lraw: i32 = listener.borrow().raw_fd()
+    let max_conns: u64 = if options.max_conns == 0u64 { 1024u64 } else { options.max_conns }
+    let session: http.ExchangeSession = http.ExchangeSession.new()
+    defer session.close()
+    std.sys.Net.set_nonblocking(listener, true)?
+    let r: http.Reactor = http.Reactor.open(options.config, lraw, max_conns)?
+    let transport: http.SocketTransport = http.SocketTransport { listener: lraw }
+    let rid: u64 = r.id()
+    defer r.close_sockets(transport)
+    defer r.release_pipe_lane()
+    // Claim the SseHub for this reactor and attach its wake handle, so `vein.publish` from any
+    // task wakes the poll loop to flush SSE frames.
+    let waker: std.sys.Waker = r.waker()?
+    let claimed: bool = http.SseHub.claim_reactor(rid, http.OffloadWake.from_waker(move waker))
+    let _ = claimed
+    defer http.SseHub.release_reactor(rid)
+    let date_cache: http.DateCache = http.DateCache.new()
+    // Non-blocking WebSocket sessions: our own poller, driven every turn (never blocks).
+    let ws_poll: std.sys.Poller = std.sys.Poll.open()?
+    defer close_poller_quiet(mut ws_poll)
+    let ws_live: Map<u64, WsLive> = Map.new()
+    let ws_events: Vec<std.sys.PollEvent> = []
+    let eff_tick: Option<u64> = normalize_tick_ms(options.tick_ms)
+    let next_tick_ms: u64 = first_tick_at(eff_tick, std.sys.Clock.now() / 1_000_000u64)
+    let ws_until_ms: u64 = 0u64
+    while true {
+        let before_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        let cron_next: Option<u64> = CronControl.next_ms()
+        let wait_cap: Option<u64> = exchange_wait_cap(r.is_draining(), ws_live.len(), eff_tick, before_ms, next_tick_ms, cron_next)
+        r.wait_until(before_ms, wait_cap)?
+        let cur: http.Now = date_cache.now()
+        if !r.is_draining() {
+            if Shutdown.is_requested(stop) {
+                r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+                ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+            } else {
+                let _cron_fired: u64 = CronControl.tick(cur.ms)
+                match tick_due(eff_tick, cur.ms, next_tick_ms) {
+                    .Some(ms) => match on_tick(ms) {
+                        .Stop => {
+                            r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+                            ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+                        },
+                        .Continue => next_tick_ms = next_tick_after(eff_tick, cur.ms, next_tick_ms),
+                    },
+                    .None => {},
+                }
+            }
+        }
+        exchange_turn(mut r, transport, router, session, cur, mut ws_poll, mut ws_live, mut ws_events, r.is_draining(), ws_until_ms)?
+        if r.is_drained() && ws_live.len() == 0u64 { break }
+    }
+}
+
+/// `serve_exchange_poll` with a signal watcher: a pending `SIGINT`/`SIGTERM` starts the same
+/// drain (and unregisters the signal descriptor from the wait).
+priv fn serve_exchange_poll_signals(
+    move router: http.Router,
+    listener: std.os.Fd,
+    options: http.ServeOptions,
+    stop: Shutdown,
+    signals: std.sys.SignalWatcher,
+    on_tick: |u64| -> http.TickAction,
+) needs { http.Exchange, http.SseHub, http.WorkerLane, http.PipeLane, WsControl, CronControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let lraw: i32 = listener.borrow().raw_fd()
+    let max_conns: u64 = if options.max_conns == 0u64 { 1024u64 } else { options.max_conns }
+    let session: http.ExchangeSession = http.ExchangeSession.new()
+    defer session.close()
+    std.sys.Net.set_nonblocking(listener, true)?
+    let r: http.Reactor = http.Reactor.open(options.config, lraw, max_conns)?
+    let transport: http.SocketTransport = http.SocketTransport { listener: lraw }
+    let rid: u64 = r.id()
+    defer r.close_sockets(transport)
+    defer r.release_pipe_lane()
+    let waker: std.sys.Waker = r.waker()?
+    let claimed: bool = http.SseHub.claim_reactor(rid, http.OffloadWake.from_waker(move waker))
+    let _ = claimed
+    defer http.SseHub.release_reactor(rid)
+    let watched: bool = false
+    match std.sys.Signals.poll_fd(signals) {
+        .Some(sfd) => {
+            r.watch_signal_fd(sfd)?
+            watched = true
+        },
+        .None => {},
+    }
+    defer {
+        if watched {
+            match std.sys.Signals.poll_fd(signals) {
+                .Some(sfd) => r.unwatch_signal_fd(sfd),
+                .None => {},
+            }
+        }
+    }
+    let date_cache: http.DateCache = http.DateCache.new()
+    let ws_poll: std.sys.Poller = std.sys.Poll.open()?
+    defer close_poller_quiet(mut ws_poll)
+    let ws_live: Map<u64, WsLive> = Map.new()
+    let ws_events: Vec<std.sys.PollEvent> = []
+    let eff_tick: Option<u64> = normalize_tick_ms(options.tick_ms)
+    let next_tick_ms: u64 = first_tick_at(eff_tick, std.sys.Clock.now() / 1_000_000u64)
+    let ws_until_ms: u64 = 0u64
+    while true {
+        let before_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        let cron_next: Option<u64> = CronControl.next_ms()
+        let wait_cap: Option<u64> = exchange_wait_cap(r.is_draining(), ws_live.len(), eff_tick, before_ms, next_tick_ms, cron_next)
+        r.wait_until(before_ms, wait_cap)?
+        let cur: http.Now = date_cache.now()
+        if !r.is_draining() {
+            let signal_hit: bool = std.sys.Signals.try_recv(signals)? is .Some(_)
+            if signal_hit || Shutdown.is_requested(stop) {
+                r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+                ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+                if watched {
+                    match std.sys.Signals.poll_fd(signals) {
+                        .Some(sfd) => r.unwatch_signal_fd(sfd),
+                        .None => {},
+                    }
+                    watched = false
+                }
+            } else {
+                let _cron_fired: u64 = CronControl.tick(cur.ms)
+                match tick_due(eff_tick, cur.ms, next_tick_ms) {
+                    .Some(ms) => match on_tick(ms) {
+                        .Stop => {
+                            r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+                            ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+                            if watched {
+                                match std.sys.Signals.poll_fd(signals) {
+                                    .Some(sfd) => r.unwatch_signal_fd(sfd),
+                                    .None => {},
+                                }
+                                watched = false
+                            }
+                        },
+                        .Continue => next_tick_ms = next_tick_after(eff_tick, cur.ms, next_tick_ms),
+                    },
+                    .None => {},
+                }
+            }
+        }
+        exchange_turn(mut r, transport, router, session, cur, mut ws_poll, mut ws_live, mut ws_events, r.is_draining(), ws_until_ms)?
+        if r.is_drained() && ws_live.len() == 0u64 { break }
+    }
+}
+
+/// Compiles the `VeinExchange` router and serves it on a fresh listener at `options.addr:port`
+/// through `serve_exchange_poll`.
+priv fn serve_exchange_http(
+    port: u16,
+    options: http.ServeOptions,
+    stop: Shutdown,
+    on_tick: |u64| -> http.TickAction,
+) needs { http.Exchange, http.SseHub, http.WorkerLane, http.PipeLane, WsControl, CronControl, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    let router: http.Router = http.compile_exchange()?
+    let listener: std.os.Fd = http.listen_on(options.addr, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    serve_exchange_poll(router, listener, options, stop, on_tick)?
+}
+
+/// Like `serve_exchange_http`, with a signal watcher passed to `serve_exchange_poll_signals`.
+priv fn serve_exchange_http_signals(
+    port: u16,
+    options: http.ServeOptions,
+    stop: Shutdown,
+    signals: std.sys.SignalWatcher,
+    on_tick: |u64| -> http.TickAction,
+) needs { CronControl, http.Exchange, http.SseHub, http.WorkerLane, http.PipeLane, WsControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let router: http.Router = http.compile_exchange()?
+    let listener: std.os.Fd = http.listen_on(options.addr, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    serve_exchange_poll_signals(router, listener, options, stop, signals, on_tick)?
+}
+
+/// Parses `addr` and serves the engine through `VeinExchange` on a poll reactor (the
+/// `Ticker.None`, `WorkerLane.None` and `PipeLane.None` lanes are wired in). Same address forms
+/// as `Engine.run`. The caller must provide an `http.SseHub` layer; `http.SseHub.None` works when
+/// no SSE routes are used, `http.SseHub.Memory(http.SseHubConfig {})` enables SSE fan-out (and
+/// still needs `std.sys.Random`, included in `std.sys.Host`).
+///
+///     provide { std.sys.Host, http.SseHub.Memory(http.SseHubConfig {}), std.tasks.PoolTasks } {
+///         vein.run_exchange(move e, ":8080")?
+///     }
+pub fn Engine.run_exchange(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    run_exchange_app(move e, addr, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+}
+
+/// `Engine.run_exchange` with a tick hook called every `ServerConfig.tick_ms` (or on every
+/// reactor wakeup when that is `None`); return `http.TickAction.Stop` to begin a graceful drain.
+pub fn Engine.run_exchange_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    run_exchange_app(move e, addr, on_tick)?
+}
+
+/// `Engine.run_exchange` that also watches `SIGINT` and `SIGTERM`: either signal begins the
+/// graceful drain (WebSocket sessions receive `1001 going away`, SSE streams close, in-flight
+/// replies finish within `ServerConfig.drain_ms`). Needs `std.sys.Signals` (`std.sys.Host`).
+pub fn Engine.run_exchange_on_signals(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    run_exchange_app_signals(move e, addr, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+}
+
+/// `Engine.run_exchange_on_signals` with a tick hook (see `Engine.run_exchange_with`).
+pub fn Engine.run_exchange_on_signals_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    run_exchange_app_signals(move e, addr, on_tick)?
+}
+
+priv fn run_exchange_app(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
+    let bind_any: bool = false
+    let port: u16 = 0u16
+    match parsed {
+        .Ok(v) => {
+            bind_any = v.0
+            port = v.1
+        },
+        .Err(err) => {
+            drop_engine(move e)
+            fail err
+        },
+    }
+    let options: http.ServeOptions = serve_options(e, bind_any)
+    let pipe_cfg: http.PipeConfig = match e.pipe_config {
+        .Some(c) => c,
+        .None => default_proxy_pipe_config(),
+    }
+    let stop: Shutdown = e.shutdown_handle()
+    defer Shutdown.release(move stop)
+    try {
+        provide { VeinExchange(move e), http.WorkerLane.None, http.DnsLookup, http.PipeLane.Live(pipe_cfg) } {
+            serve_exchange_http(port, options, stop, on_tick)?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Error.ServeFailed {},
+        _ => fail Error.RouteConflict {},
+    }
+}
+
+priv fn run_exchange_app_signals(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
+    let bind_any: bool = false
+    let port: u16 = 0u16
+    match parsed {
+        .Ok(v) => {
+            bind_any = v.0
+            port = v.1
+        },
+        .Err(err) => {
+            drop_engine(move e)
+            fail err
+        },
+    }
+    let options: http.ServeOptions = serve_options(e, bind_any)
+    let pipe_cfg: http.PipeConfig = match e.pipe_config {
+        .Some(c) => c,
+        .None => default_proxy_pipe_config(),
+    }
+    let stop: Shutdown = e.shutdown_handle()
+    defer Shutdown.release(move stop)
+    let sig_opt: Option<std.sys.SignalWatcher> = open_stop_signals()
+    let .Some(signals) = sig_opt else {
+        drop_engine(move e)
+        fail Error.ServeFailed {}
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    try {
+        provide { VeinExchange(move e), http.WorkerLane.None, http.DnsLookup, http.PipeLane.Live(pipe_cfg) } {
+            serve_exchange_http_signals(port, options, stop, signals, on_tick)?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Error.ServeFailed {},
+        _ => fail Error.RouteConflict {},
+    }
+}
+
+/// Top-level form of `Engine.run_exchange`.
+pub fn run_exchange(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    e.run_exchange(addr)?
+}
+
+/// Top-level form of `Engine.run_exchange_with`.
+pub fn run_exchange_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    e.run_exchange_with(addr, on_tick)?
+}
+
+/// Top-level form of `Engine.run_exchange_on_signals`.
+pub fn run_exchange_on_signals(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    e.run_exchange_on_signals(addr)?
+}
+
+/// Top-level form of `Engine.run_exchange_on_signals_with`.
+pub fn run_exchange_on_signals_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    e.run_exchange_on_signals_with(addr, on_tick)?
+}
+
+// ---------------------------------------------------------------------------
+// In-memory Exchange test helpers (routes: `provide { http.SseHub.None, vein.VeinExchange(move e) }`)
+// ---------------------------------------------------------------------------
+
+/// Sends an in-memory request through the provided `http.Exchange` (`vein.VeinExchange`) using
+/// `http.call_exchange`. Same options as `vein.request`. SSE routes answer `200` with the stream
+/// head; `Outcome.Upgrade` (WebSocket) is not supported in single-shot mode and reports an error.
+pub fn xrequest(method: str, target: str, opts: RequestOptions = RequestOptions {}) -> TestResponse needs { http.Exchange } {
+    let m: http.Method = match method_from_name(method) {
+        .Some(v) => v,
+        .None => return TestResponse {
+            status: 0u16, headers: [], body: [], error: .Some("unknown HTTP method: $method"),
+        },
+    }
+    let req: http.TestReq = http.TestReq.new(m, target)
+    let req: http.TestReq = apply_headers(req, opts.headers)
+    let req: http.TestReq = req.body_text(opts.body)
+    let res: http.TestRes = http.call_exchange(req)
+    from_test_res(move res)
+}
+
+/// Sends an in-memory Exchange request with `json` as the body.
+pub fn xrequest_json(method: str, target: str, json: str) -> TestResponse needs { http.Exchange } {
+    let m: http.Method = match method_from_name(method) {
+        .Some(v) => v,
+        .None => return TestResponse {
+            status: 0u16, headers: [], body: [], error: .Some("unknown HTTP method: $method"),
+        },
+    }
+    let req: http.TestReq = http.TestReq.new(m, target)
+    let req: http.TestReq = req.body_json(json)
+    let res: http.TestRes = http.call_exchange(req)
+    from_test_res(move res)
+}
+
+/// Sends an in-memory Exchange `GET target` request.
+pub fn xget(target: str) -> TestResponse needs { http.Exchange } {
+    xrequest("GET", target)
+}
+
+/// Sends an in-memory Exchange `POST target` request with a JSON body.
+pub fn xpost_json(target: str, json: str) -> TestResponse needs { http.Exchange } {
+    xrequest_json("POST", target, json)
+}

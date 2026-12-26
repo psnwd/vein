@@ -1,0 +1,211 @@
+namespace vein.tests
+
+// Template engine: conditionals, loops, partials, layouts, escaping, directory/glob loading
+// and auto-reload.
+
+pub fn tmpl_items(mut c: vein.Context) {
+    let d = vein.TemplateData.new()
+    d.text("title", "Todos")
+    d.text("user", "Ada")
+    d.text("esc", "<Ada & Co>")
+    d.flag("hidden", false)
+    let items: Vec<vein.TemplateValue> = [
+        vein.TemplateValue.object([("name", "A"), ("label", "one")]),
+        vein.TemplateValue.object([("name", "B"), ("label", "two")]),
+    ]
+    d.list("items", items)
+    c.render_template(200u16, "items", d)
+}
+
+pub fn tmpl_guest(mut c: vein.Context) {
+    let d = vein.TemplateData.new()
+    d.text("title", "Anon")
+    d.text("user", "")
+    d.text("esc", "nobody")
+    d.flag("hidden", true)
+    c.render_template(200u16, "items", d)
+}
+
+pub fn tmpl_esc(mut c: vein.Context) {
+    let d = vein.TemplateData.new()
+    d.text("html", "<b>x</b>")
+    d.number("count", 7i64)
+    d.flag("flag", true)
+    c.render_template(200u16, "esc", d)
+}
+
+pub fn tmpl_missing(mut c: vein.Context) {
+    c.render_template(200u16, "nope", vein.TemplateData.new())
+}
+
+pub fn tmpl_badpartial(mut c: vein.Context) {
+    c.render_template(200u16, "badpartial", vein.TemplateData.new())
+}
+
+pub fn tmpl_unclosed(mut c: vein.Context) {
+    c.render_template(200u16, "unclosed", vein.TemplateData.new())
+}
+
+pub fn tmpl_missing_layout(mut c: vein.Context) {
+    c.render_template(200u16, "orphan", vein.TemplateData.new())
+}
+
+pub fn tmpl_loaded_index(mut c: vein.Context) {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("name", "Y")
+    c.render_html(200u16, "index", vars)
+}
+
+pub fn tmpl_loaded_about(mut c: vein.Context) {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("name", "X")
+    c.render_html(200u16, "pages/about", vars)
+}
+
+test "templates render conditionals, loops with metadata, partials and layouts" {
+    let e = vein.new()
+    e.template("badge", "[{{ label }}]")
+    e.template("base", "<html><head>{{ title }}</head><body>{{{ body }}}</body></html>")
+    e.template("items",
+        "<h1>{{ title }}</h1>{{#if user}}<p>Hello {{ esc }}</p>{{else}}<p>Guest</p>{{/if}}{{#unless hidden}}<p>vis</p>{{/unless}}<ul>{{#each items}}<li>{{@index}}:{{name}} = {{this.name}} ({{@first}}/{{@last}}) {{> badge}}</li>{{/each}}</ul>")
+    e.template_layout("items", "base")
+    e.template("esc", "{{ html }}|{{{ html }}}|{{ missing }}|{{ count }}|{{ flag }}|{{! comment }}")
+    e.template("badpartial", "a{{> nope}}")
+    e.template("unclosed", "{{#if x}}oops")
+    e.template("orphan", "inner")
+    e.template_layout("orphan", "no_such_layout")
+    e.get("/items", tmpl_items)
+    e.get("/guest", tmpl_guest)
+    e.get("/esc", tmpl_esc)
+    e.get("/missing", tmpl_missing)
+    e.get("/badpartial", tmpl_badpartial)
+    e.get("/unclosed", tmpl_unclosed)
+    e.get("/orphan", tmpl_missing_layout)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/items")
+        assert r.status == 200
+        assert r.header("Content-Type") == .Some("text/html; charset=utf-8")
+        let inner = "<h1>Todos</h1><p>Hello &lt;Ada &amp; Co&gt;</p><p>vis</p><ul><li>0:A = A (true/false) [one]</li><li>1:B = B (false/true) [two]</li></ul>"
+        let want = "<html><head>Todos</head><body>$inner</body></html>"
+        assert r.text() == want
+
+        let g = vein.get("/guest")
+        assert g.status == 200
+        assert g.text() == "<html><head>Anon</head><body><h1>Anon</h1><p>Guest</p><ul></ul></body></html>"
+
+        let esc = vein.get("/esc")
+        assert esc.text() == "&lt;b&gt;x&lt;/b&gt;|<b>x</b>||7|true|"
+
+        let m = vein.get("/missing")
+        assert m.status == 500
+        assert m.text() == "template not found: nope"
+        let bp = vein.get("/badpartial")
+        assert bp.status == 500
+        assert bp.text() == "template error in badpartial"
+        let un = vein.get("/unclosed")
+        assert un.status == 500
+        assert un.text() == "template error in unclosed"
+        let orph = vein.get("/orphan")
+        assert orph.status == 500
+        assert orph.text() == "template not found: no_such_layout"
+    }
+}
+
+pub fn tmpl_glob_a(mut c: vein.Context) {
+    let d = vein.TemplateData.new()
+    d.text("name", "GA")
+    c.render_template(200u16, "a", d)
+}
+
+pub fn tmpl_glob_sub(mut c: vein.Context) {
+    let d = vein.TemplateData.new()
+    d.text("name", "GB")
+    c.render_template(200u16, "sub/b", d)
+}
+
+test "template directory loading resolves names and partials" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/templates/pages")?
+        std.sys.Fs.make_dir_all("/templates/partials")?
+        std.sys.write_text("/templates/index.html", "Hello {{ name }}")?
+        std.sys.write_text("/templates/partials/nav.html", "[nav:{{ name }}]")?
+        std.sys.write_text("/templates/pages/about.html", "About {{> partials/nav}} {{ name }}")?
+        std.sys.write_text("/templates/skip.txt", "not a template")?
+
+        let e = vein.new()
+        e.load_templates("/templates")
+        e.get("/index", tmpl_loaded_index)
+        e.get("/about", tmpl_loaded_about)
+        provide { std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+            let i = vein.get("/index")
+            assert i.status == 200
+            assert i.text() == "Hello Y"
+            let a = vein.get("/about")
+            assert a.status == 200
+            assert a.text() == "About [nav:X] X"
+        }
+    }
+}
+
+test "template auto-reload picks up file changes per request" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/tpl")?
+        std.sys.write_text("/tpl/index.html", "v1 {{ name }}")?
+        let e = vein.new()
+        e.enable_template_reload(true)
+        e.load_templates("/tpl")
+        e.get("/page", tmpl_loaded_index)
+        provide { std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+            let r1 = vein.get("/page")
+            assert r1.text() == "v1 Y"
+            std.sys.write_text("/tpl/index.html", "v2 {{ name }}")?
+            let r2 = vein.get("/page")
+            assert r2.text() == "v2 Y"
+        }
+    }
+}
+
+test "explicit reload_templates refreshes sources before registration" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/tpl")?
+        std.sys.write_text("/tpl/index.html", "first {{ name }}")?
+        let e = vein.new()
+        e.load_templates("/tpl")
+        let wr: Result<(), std.sys.IoError> = try std.sys.write_text("/tpl/index.html", "second {{ name }}")
+        if wr is .Err(_) {
+            assert false
+            vein.close(move e)
+            return
+        }
+        e.reload_templates()
+        e.get("/page", tmpl_loaded_index)
+        provide { std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+            assert vein.get("/page").text() == "second Y"
+        }
+    }
+}
+
+test "template glob loading supports *.html and /**/*.html" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/g/sub")?
+        std.sys.write_text("/g/a.html", "A {{ name }}")?
+        std.sys.write_text("/g/sub/b.html", "B {{ name }}")?
+        std.sys.write_text("/g/c.htm", "C {{ name }}")?
+        std.sys.write_text("/g/d.txt", "D {{ name }}")?
+
+        let e = vein.new()
+        e.load_template_glob("/g/*.html")
+        e.get("/a", tmpl_glob_a)
+        let e2 = vein.new()
+        e2.load_template_glob("/g/**/*.html")
+        e2.get("/a", tmpl_glob_a)
+        e2.get("/b", tmpl_glob_sub)
+        provide { std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+            assert vein.get("/a").text() == "A GA"
+        }
+        provide { std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e2) } {
+            assert vein.get("/a").text() == "A GA"
+            assert vein.get("/b").text() == "B GB"
+        }
+    }
+}

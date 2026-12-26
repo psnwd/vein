@@ -1,0 +1,103 @@
+/// Prometheus metrics (`pkg/metrics`) and OpenTelemetry tracing (`pkg/otel`) middleware.
+namespace vein
+
+/// Config key holding the tracing service name set by `Engine.tracing`.
+pub const TRACING_SERVICE_CONFIG: str = "vein.tracing.service"
+
+/// Adds HTTP metrics instrumentation and a Prometheus scrape endpoint at `path`:
+///
+/// - `http_requests_total{method, route, status}` counter
+/// - `http_request_duration_seconds{method, route}` histogram (`pkg/metrics` default buckets)
+///
+/// Call this before registering the routes you want measured (middleware only applies to later
+/// routes, like every `Engine.use`). `GET <path>` answers `200` with
+/// `text/plain; version=0.0.4; charset=utf-8` Prometheus text exposition.
+///
+///     e.metrics("/metrics")
+pub fn Engine.metrics(mut e: Engine, path: str) {
+    e.use(metrics_guard)
+    e.get(path, metrics_endpoint)
+}
+
+/// Adds only the metrics middleware (no scrape route); expose metrics with your own handler
+/// calling `Context.metrics_scrape`.
+pub fn Engine.metrics_middleware(mut e: Engine) {
+    e.use(metrics_guard)
+}
+
+/// Prometheus scrape handler used by `Engine.metrics`.
+pub fn metrics_endpoint(mut c: Context) {
+    match c.metrics_scrape() {
+        .Some(pair) => {
+            let content_type: str = pair.0
+            let text: str = pair.1
+            let bytes: Vec<u8> = std.bytes.of_str(text)
+            c.data(200u16, content_type, bytes.view_of())
+        },
+        .None => c.string(500u16, "metrics unavailable"),
+    }
+}
+
+/// Metrics middleware; records request count and duration after the chain finishes. Unmatched
+/// requests are grouped under route `"unmatched"` to keep cardinality bounded.
+pub fn metrics_guard(mut c: Context) {
+    let start: u64 = std.perf.now_ns()
+    c.next()
+    let end: u64 = std.perf.now_ns()
+    let elapsed: u64 = if end >= start { end - start } else { 0u64 }
+    let route: str = {
+        let pattern: str = c.route_pattern()
+        if pattern.len() == 0u64 { "unmatched" } else { pattern }
+    }
+    let seconds: f64 = elapsed.to_f64() / 1_000_000_000.0f64
+    c.metrics_observe(c.method_name(), route, c.status, seconds)
+}
+
+/// Adds OpenTelemetry server-span tracing for routes registered afterwards, with the given
+/// `service_name` as the resource `service.name`. For each request the middleware:
+///
+/// - extracts W3C Trace Context (`traceparent` / `tracestate`) from the request headers;
+/// - starts a `.Server` span named `"METHOD route"` with HTTP semantic attributes
+///   (`http.request.method`, `url.path`, `http.route`, `http.response.status_code`,
+///   `user_agent.original`, `client.address`);
+/// - ends the span after the chain, sets `.Error` on `5xx` (else `.Ok`), writes the finished
+///   span's W3C `traceparent` to the response, and queues it in the engine's in-memory
+///   `otel.BatchProcessor` (drain with `Engine.take_spans` for tests or a custom exporter).
+///
+///     e.tracing("orders-api")
+pub fn Engine.tracing(mut e: Engine, service_name: str) {
+    e.set_config(TRACING_SERVICE_CONFIG, service_name)
+    configure_tracing(mut e, service_name)
+    e.use(tracing_guard)
+}
+
+/// Tracing middleware; see `Engine.tracing`.
+pub fn tracing_guard(mut c: Context) {
+    let parent: otel.SpanContext = match c.header("traceparent") {
+        .Some(tp) => otel.extract_trace_context_from_str(tp, c.get_header("tracestate")) ?? otel.SpanContext.invalid(),
+        .None => otel.SpanContext.invalid(),
+    }
+    let pattern: str = c.route_pattern()
+    let route_label: str = if pattern.len() > 0u64 { pattern } else { c.full_path() }
+    let name: str = "${c.method_name()} $route_label"
+    let span_opt: Option<otel.Span> = c.trace_start(name, .Server, parent)
+    let .Some(span) = span_opt else {
+        c.next()
+        return
+    }
+    span.set_str("http.request.method", c.method_name())
+    span.set_str("url.path", c.full_path())
+    span.set_str("http.route", route_label)
+    let ip: str = c.real_client_ip()
+    if ip.len() > 0u64 {
+        span.set_str("client.address", ip)
+    }
+    let ua: str = c.get_header("User-Agent")
+    if ua.len() > 0u64 {
+        span.set_str("user_agent.original", ua)
+    }
+    c.next()
+    let status: u16 = c.status
+    span.set_int("http.response.status_code", status.to_i64())
+    c.trace_finish(move span, status)
+}

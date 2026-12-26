@@ -1,0 +1,891 @@
+/// Rich form mapping (Gin's `form_mapping.go` + `multipart_form_mapping.go`):
+/// `@derive(vein.Form)` maps query / urlencoded / multipart text fields and uploaded files into
+/// a struct, with typed converters (`FormValue`), `Option<T>` / `Vec<T>`, field defaults,
+/// nested structs (`prefix.field`, or `flat`), `std.time.Duration` / `std.time.Timestamp`
+/// parsing, and custom scalar converters by implementing `FormValue`.
+///
+///     @derive(vein.Form)
+///     pub struct Signup {
+///         pub name: str,
+///         pub age: u64 = 18u64,
+///         pub tags: Vec<str> = [],
+///         @vein.Form(name: "avatar") pub avatar: Option<vein.FormPart> = .None,
+///         @vein.Form(flat) pub address: Address = Address { .. },
+///     }
+namespace vein
+
+/// Failure while mapping request data into a `Form` struct.
+@derive(std.Eq, std.Show)
+pub enum FormError {
+    Missing { field: str },
+    Duplicate { field: str },
+    Invalid { field: str, value: str },
+}
+
+/// Human-readable description of a [[FormError]].
+pub fn FormError.describe(err: FormError) -> str {
+    match err {
+        .Missing { field } => "missing required field `${field}`",
+        .Duplicate { field } => "duplicate value for field `${field}`",
+        .Invalid { field, value } => "invalid value '${value}' for field `${field}`",
+    }
+}
+
+/// Attribute keys accepted inside `@vein.Form(...)` on struct fields.
+pub struct Form.Attrs {
+    /// Explicit form key (defaults to the field's own name).
+    pub name: str = "",
+    /// Mark a struct-typed field as a nested `Form` struct decoded from `<key>.<field>` pairs.
+    pub nested: bool = false,
+    /// Shorthand for `nested` that also reads the inner fields from the same namespace.
+    pub flat: bool = false,
+    /// Skip the field during decoding (it must have a default value).
+    pub skip: bool = false,
+}
+
+/// Scalar converter used by `@derive(vein.Form)` for text fields. Implement it to plug in a
+/// custom converter for your own type; built-ins cover strings, booleans, integers, floats,
+/// `std.time.Duration` (`1h30m`, `250ms`, ...), `std.time.Timestamp` (RFC 3339) and
+/// `std.time.Date` (`YYYY-MM-DD`).
+pub trait FormValue {
+    /// Parses one decoded text value; `None` when `raw` is not valid for `Self`.
+    fn parse_form_value(raw: str) -> Option<Self>;
+}
+
+impl FormValue for str {
+    fn parse_form_value(raw: str) -> Option<str> { .Some(raw.clone()) }
+}
+
+impl FormValue for bool {
+    fn parse_form_value(raw: str) -> Option<bool> {
+        if raw == "1" || raw == "t" || raw == "T" || raw == "true" || raw == "TRUE" || raw == "True" { return .Some(true) }
+        if raw == "0" || raw == "f" || raw == "F" || raw == "false" || raw == "FALSE" || raw == "False" { return .Some(false) }
+        .None
+    }
+}
+
+priv fn form_parse_u64(raw: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn form_parse_i64(raw: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+impl FormValue for u8 {
+    fn parse_form_value(raw: str) -> Option<u8> {
+        match form_parse_u64(raw) { .Some(v) => if v <= 255u64 { .Some(v.to_u8()) } else { .None }, .None => .None }
+    }
+}
+impl FormValue for u16 {
+    fn parse_form_value(raw: str) -> Option<u16> {
+        match form_parse_u64(raw) { .Some(v) => if v <= 65535u64 { .Some(v.to_u16()) } else { .None }, .None => .None }
+    }
+}
+impl FormValue for u32 {
+    fn parse_form_value(raw: str) -> Option<u32> {
+        match form_parse_u64(raw) { .Some(v) => if v <= 4294967295u64 { .Some(v.to_u32()) } else { .None }, .None => .None }
+    }
+}
+impl FormValue for u64 {
+    fn parse_form_value(raw: str) -> Option<u64> { form_parse_u64(raw) }
+}
+impl FormValue for i8 {
+    fn parse_form_value(raw: str) -> Option<i8> {
+        match form_parse_i64(raw) { .Some(v) => if v >= -128i64 && v <= 127i64 { .Some(v.to_i8()) } else { .None }, .None => .None }
+    }
+}
+impl FormValue for i16 {
+    fn parse_form_value(raw: str) -> Option<i16> {
+        match form_parse_i64(raw) { .Some(v) => if v >= -32768i64 && v <= 32767i64 { .Some(v.to_i16()) } else { .None }, .None => .None }
+    }
+}
+impl FormValue for i32 {
+    fn parse_form_value(raw: str) -> Option<i32> {
+        match form_parse_i64(raw) { .Some(v) => if v >= -2147483648i64 && v <= 2147483647i64 { .Some(v.to_i32()) } else { .None }, .None => .None }
+    }
+}
+impl FormValue for i64 {
+    fn parse_form_value(raw: str) -> Option<i64> { form_parse_i64(raw) }
+}
+impl FormValue for f32 {
+    fn parse_form_value(raw: str) -> Option<f32> {
+        match try std.num.parse_f64(raw) {
+            .Ok(v) => .Some(v.to_f32()),
+            .Err(_) => .None,
+        }
+    }
+}
+impl FormValue for f64 {
+    fn parse_form_value(raw: str) -> Option<f64> {
+        match try std.num.parse_f64(raw) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+    }
+}
+
+/// Parses a Go-style duration string (`1h30m`, `250ms`, `-2s`, fractional `.5s`) to nanoseconds.
+pub fn parse_duration_ns(raw: str) -> Option<i64> {
+    let b: [u8] = raw
+    if b.len == 0u64 { return .None }
+    let pos: u64 = 0u64
+    let neg: bool = false
+    if b[pos] == '-' { neg = true; pos += 1u64 } else if b[pos] == '+' { pos += 1u64 }
+    if pos >= b.len { return .None }
+    let total: i64 = 0i64
+    let any: bool = false
+    while pos < b.len {
+        if b[pos] < '0' || b[pos] > '9' {
+            if b[pos] != '.' { return .None }
+        }
+        let whole: i64 = 0i64
+        let digits: u64 = 0u64
+        while pos < b.len && b[pos] >= '0' && b[pos] <= '9' {
+            if whole > 92233720368547758i64 { return .None }
+            whole = whole * 10i64 + (b[pos] - '0').to_i64()
+            pos += 1u64
+            digits += 1u64
+        }
+        let frac: i64 = 0i64
+        let scale: i64 = 1i64
+        let frac_digits: u64 = 0u64
+        if pos < b.len && b[pos] == '.' {
+            pos += 1u64
+            while pos < b.len && b[pos] >= '0' && b[pos] <= '9' && frac_digits < 9u64 {
+                frac = frac * 10i64 + (b[pos] - '0').to_i64()
+                scale = scale * 10i64
+                pos += 1u64
+                frac_digits += 1u64
+            }
+            while pos < b.len && b[pos] >= '0' && b[pos] <= '9' { pos += 1u64 }
+        }
+        if digits == 0u64 && frac_digits == 0u64 { return .None }
+        if pos >= b.len { return .None }
+        let unit_ns: i64 = if pos + 1u64 < b.len && b[pos] == 'n' && b[pos + 1u64] == 's' {
+            pos += 2u64
+            1i64
+        } else if pos + 1u64 < b.len && b[pos] == 'u' && b[pos + 1u64] == 's' {
+            pos += 2u64
+            1000i64
+        } else if pos + 2u64 < b.len && b[pos] == 'm' && b[pos + 1u64] == 's' {
+            pos += 2u64
+            1000000i64
+        } else if b[pos] == 's' {
+            pos += 1u64
+            1000000000i64
+        } else if b[pos] == 'm' {
+            pos += 1u64
+            60000000000i64
+        } else if b[pos] == 'h' {
+            pos += 1u64
+            3600000000000i64
+        } else {
+            return .None
+        }
+        let whole_part: i64 = whole * unit_ns
+        let frac_part: i64 = (frac * unit_ns) / scale
+        total += whole_part + frac_part
+        any = true
+    }
+    if !any { return .None }
+    if neg { .Some(-total) } else { .Some(total) }
+}
+
+impl FormValue for std.time.Duration {
+    fn parse_form_value(raw: str) -> Option<std.time.Duration> {
+        let ns_opt: Option<i64> = parse_duration_ns(raw)
+        let .Some(ns) = ns_opt else { return .None }
+        if ns >= 0i64 { return .Some(std.time.nanos(ns.to_u64())) }
+        .None
+    }
+}
+
+impl FormValue for std.time.Timestamp {
+    fn parse_form_value(raw: str) -> Option<std.time.Timestamp> {
+        match try std.time.parse_rfc3339(raw) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+    }
+}
+
+impl FormValue for std.time.Date {
+    fn parse_form_value(raw: str) -> Option<std.time.Date> {
+        match try std.time.parse_date(raw) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+    }
+}
+
+/// Typed request-part decoder derived via `@derive(vein.Form)`.
+@deriver(
+    derive_form,
+    attrs: Form.Attrs,
+    uses: [
+        vein.FormError,
+        vein.FormPart,
+        vein.FormValue,
+        vein.form_req_text,
+        vein.form_opt_text,
+        vein.form_vec_text,
+        vein.form_req_file,
+        vein.form_opt_file,
+        vein.form_vec_file,
+        vein.form_req_nested,
+        vein.form_opt_nested,
+        vein.form_has_text,
+        vein.form_has_file,
+        vein.form_prefix_present,
+    ],
+)
+pub trait Form {
+    /// Decodes `Self` from text `(name, value)` pairs and multipart `files` (uploaded parts).
+    fn from_form_parts(pairs: [(str, str)], files: [FormPart]) -> Self from {} fails { FormError };
+}
+
+// ---------------------------------------------------------------------------
+// Runtime helpers called by generated `Form` impls
+// ---------------------------------------------------------------------------
+
+/// Finds a single text value for `key`; reports missing/duplicate errors.
+priv fn form_find_one(pairs: [(str, str)], key: str) -> Result<str, FormError> {
+    let count: u64 = 0u64
+    let raw: str = ""
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key {
+            count += 1u64
+            raw = pairs[i].1.clone()
+        }
+    }
+    if count == 0u64 { return .Err(FormError.Missing { field: key.clone() }) }
+    if count > 1u64 { return .Err(FormError.Duplicate { field: key.clone() }) }
+    .Ok(raw)
+}
+
+/// Whether any text value exists for `key`.
+pub fn form_has_text(pairs: [(str, str)], key: str) -> bool {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key { return true }
+    }
+    false
+}
+
+/// Required text field decoded with `FormValue`.
+pub fn form_req_text<T: FormValue>(pairs: [(str, str)], key: str) -> Result<T, FormError> {
+    let raw: str = form_find_one(pairs, key)?
+    match FormValue.parse_form_value<T>(raw) {
+        .Some(v) => .Ok(v),
+        .None => .Err(FormError.Invalid { field: key.clone(), value: raw.clone() }),
+    }
+}
+
+/// Optional text field (`Option<T>`): absent means `None`, duplicates fail.
+pub fn form_opt_text<T: FormValue>(pairs: [(str, str)], key: str) -> Result<Option<T>, FormError> {
+    if !form_has_text(pairs, key) { return .Ok(.None) }
+    let raw: str = form_find_one(pairs, key)?
+    match FormValue.parse_form_value<T>(raw) {
+        .Some(v) => .Ok(.Some(v)),
+        .None => .Err(FormError.Invalid { field: key.clone(), value: raw.clone() }),
+    }
+}
+
+/// Repeated text field (`Vec<T>`): every occurrence decoded in order.
+pub fn form_vec_text<T: FormValue>(pairs: [(str, str)], key: str) -> Result<Vec<T>, FormError> {
+    let out: Vec<T> = []
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key {
+            let raw: str = pairs[i].1.clone()
+            match FormValue.parse_form_value<T>(raw) {
+                .Some(v) => out.push(move v),
+                .None => return .Err(FormError.Invalid { field: key.clone(), value: raw.clone() }),
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// Uploaded file parts (`filename != ""`) named `key`, in multipart order.
+priv fn form_file_parts(files: [FormPart], key: str) -> Vec<FormPart> {
+    let out: Vec<FormPart> = []
+    for i in 0..files.len() {
+        if files[i].name == key && files[i].filename.len() > 0u64 {
+            out.push(files[i].clone())
+        }
+    }
+    out
+}
+
+/// Whether any uploaded file exists for `key`.
+pub fn form_has_file(files: [FormPart], key: str) -> bool {
+    for i in 0..files.len() {
+        if files[i].name == key && files[i].filename.len() > 0u64 { return true }
+    }
+    false
+}
+
+/// Required uploaded file field (`FormPart`).
+pub fn form_req_file(files: [FormPart], key: str) -> Result<FormPart, FormError> {
+    let found: Vec<FormPart> = form_file_parts(files, key)
+    if found.len() == 0u64 { return .Err(FormError.Missing { field: key.clone() }) }
+    if found.len() > 1u64 { return .Err(FormError.Duplicate { field: key.clone() }) }
+    .Ok(found[0u64].clone())
+}
+
+/// Optional uploaded file field (`Option<FormPart>`); several files for the key fail.
+pub fn form_opt_file(files: [FormPart], key: str) -> Result<Option<FormPart>, FormError> {
+    let found: Vec<FormPart> = form_file_parts(files, key)
+    if found.len() == 0u64 { return .Ok(.None) }
+    if found.len() > 1u64 { return .Err(FormError.Duplicate { field: key.clone() }) }
+    .Ok(.Some(found[0u64].clone()))
+}
+
+/// Repeated uploaded files (`Vec<FormPart>`).
+pub fn form_vec_file(files: [FormPart], key: str) -> Result<Vec<FormPart>, FormError> {
+    let out: Vec<FormPart> = []
+    let found: Vec<FormPart> = form_file_parts(files, key)
+    for i in 0..found.len() { out.push(found[i].clone()) }
+    .Ok(out)
+}
+
+/// Pairs whose key starts with `prefix + "."`, with that prefix stripped (all pairs when `prefix`
+/// is empty).
+pub fn form_prefix_pairs(pairs: [(str, str)], prefix: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if prefix.len() == 0u64 {
+        for i in 0..pairs.len() { out.push((pairs[i].0.clone(), pairs[i].1.clone())) }
+        return out
+    }
+    let dot: str = "${prefix}."
+    for i in 0..pairs.len() {
+        let k: str = pairs[i].0
+        if k.starts_with(dot) {
+            out.push((k[dot.len()..].clone(), pairs[i].1.clone()))
+        }
+    }
+    out
+}
+
+/// Uploaded parts whose name starts with `prefix + "."`, with that prefix stripped (all parts
+/// when `prefix` is empty).
+pub fn form_prefix_files(files: [FormPart], prefix: str) -> Vec<FormPart> {
+    let out: Vec<FormPart> = []
+    if prefix.len() == 0u64 {
+        for i in 0..files.len() { out.push(files[i].clone()) }
+        return out
+    }
+    let dot: str = "${prefix}."
+    for i in 0..files.len() {
+        if files[i].name.starts_with(dot) {
+            let part: FormPart = files[i].clone()
+            let rest: str = part.name[dot.len()..].clone()
+            out.push(FormPart { name: rest, filename: part.filename, content_type: part.content_type, data: move part.data })
+        }
+    }
+    out
+}
+
+/// Whether any text pair or uploaded part exists under `prefix + "."` (or anything when `prefix`
+/// is empty).
+pub fn form_prefix_present(pairs: [(str, str)], files: [FormPart], prefix: str) -> bool {
+    if prefix.len() == 0u64 { return pairs.len() > 0u64 || files.len() > 0u64 }
+    let dot: str = "${prefix}."
+    for i in 0..pairs.len() {
+        if pairs[i].0.starts_with(dot) { return true }
+    }
+    for i in 0..files.len() {
+        if files[i].name.starts_with(dot) && files[i].filename.len() > 0u64 { return true }
+    }
+    false
+}
+
+/// Prefixes the `field` of a nested [[FormError]] with `prefix` (no-op when empty).
+priv fn form_prefix_error(err: FormError, prefix: str) -> FormError {
+    let owned: FormError = err.clone()
+    if prefix.len() == 0u64 { return owned }
+    match move owned {
+        .Missing { field } => FormError.Missing { field: "$prefix.$field" },
+        .Duplicate { field } => FormError.Duplicate { field: "$prefix.$field" },
+        .Invalid { field, value } => FormError.Invalid { field: "$prefix.$field", value },
+    }
+}
+
+/// Decodes a nested `Form` struct from the pairs/files under `prefix + "."`.
+pub fn form_req_nested<T: Form>(pairs: [(str, str)], files: [FormPart], prefix: str) -> Result<T, FormError> {
+    let sub_p: Vec<(str, str)> = form_prefix_pairs(pairs, prefix)
+    let sub_f: Vec<FormPart> = form_prefix_files(files, prefix)
+    let res: Result<T, FormError> = try Form.from_form_parts<T>(sub_p.view_of(), sub_f.view_of())
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(err) => .Err(form_prefix_error(err, prefix)),
+    }
+}
+
+/// Decodes a nested `Option<T: Form>` when any key under `prefix + "."` is present.
+pub fn form_opt_nested<T: Form>(pairs: [(str, str)], files: [FormPart], prefix: str) -> Result<Option<T>, FormError> {
+    if !form_prefix_present(pairs, files, prefix) { return .Ok(.None) }
+    let sub_p: Vec<(str, str)> = form_prefix_pairs(pairs, prefix)
+    let sub_f: Vec<FormPart> = form_prefix_files(files, prefix)
+    let res: Result<T, FormError> = try Form.from_form_parts<T>(sub_p.view_of(), sub_f.view_of())
+    match res {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(err) => .Err(form_prefix_error(err, prefix)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Derive (`@derive(vein.Form)`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum FormFieldKind {
+    Text,
+    OptText { inner: std.meta.Ty },
+    VecText { inner: std.meta.Ty },
+    File,
+    OptFile,
+    VecFile,
+    Nested { ty: std.meta.Ty },
+    OptNested { ty: std.meta.Ty },
+}
+
+priv struct FormFieldPlan {
+    priv name: str,
+    priv key: str,
+    priv kind: FormFieldKind,
+    priv ty: std.meta.Ty,
+    priv flat: bool,
+    priv has_default: bool,
+}
+
+priv fn fm_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn fm_is_positional(fields: Vec<std.meta.Field>) -> bool {
+    if fields.len() == 0u64 { return false }
+    let name: str = fields[0u64].name
+    name.len() > 0u64 && name.byte(0u64) >= '0' && name.byte(0u64) <= '9'
+}
+
+priv fn fm_has_type_param(s: std.meta.Schema, ty: std.meta.Ty, depth: u64) -> bool {
+    if depth >= 32u64 || ty.id >= s.types.len() { return false }
+    match s.types[ty.id] {
+        std.meta.TyNode.Param { .. } => true,
+        std.meta.TyNode.Named { args, .. } => {
+            for a in args {
+                if fm_has_type_param(s, a, depth + 1u64) { break true }
+            } else { false }
+        },
+        _ => false,
+    }
+}
+
+priv fn fm_is_form_part(s: std.meta.Schema, ty: std.meta.Ty, fp_def: std.meta.Def) -> bool {
+    if ty.id >= s.types.len() { return false }
+    match s.types[ty.id] {
+        std.meta.TyNode.Named { def, .. } => def.id == fp_def.id,
+        _ => false,
+    }
+}
+
+priv fn fm_is_nested_struct(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    if ty.id >= s.types.len() { return false }
+    match s.types[ty.id] {
+        std.meta.TyNode.Named { def, .. } => match std.meta.def_info(s, def).shape {
+            std.meta.DefShape.Struct { linear: false, .. } => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn fm_plan_kind(s: std.meta.Schema, f: std.meta.Field, fp_def: std.meta.Def, nested: bool) -> FormFieldKind fails { std.meta.Refused } {
+    if f.refined is .Some(_) { fail fm_refuse(f.name, "`vein.Form` does not support refined fields") }
+    match std.meta.instance_item(s, f.ty, "std.Option") {
+        .Some(inner) => {
+            if std.meta.instance_item(s, inner, "std.Option") is .Some(_) || std.meta.instance_item(s, inner, "std.Vec") is .Some(_) {
+                fail fm_refuse(f.name, "`vein.Form` does not support nested `Option`/`Vec`")
+            }
+            if fm_is_form_part(s, inner, fp_def) { .OptFile }
+            else if nested {
+                if !fm_is_nested_struct(s, inner) { fail fm_refuse(f.name, "`nested` requires a struct field") }
+                .OptNested { ty: inner }
+            } else { .OptText { inner } }
+        },
+        .None => match std.meta.instance_item(s, f.ty, "std.Vec") {
+            .Some(inner) => {
+                if std.meta.instance_item(s, inner, "std.Option") is .Some(_) || std.meta.instance_item(s, inner, "std.Vec") is .Some(_) {
+                    fail fm_refuse(f.name, "`vein.Form` does not support nested `Option`/`Vec`")
+                }
+                if fm_is_form_part(s, inner, fp_def) { .VecFile }
+                else if nested { fail fm_refuse(f.name, "`vein.Form` does not support `Vec` of nested structs") }
+                else { .VecText { inner } }
+            },
+            .None => {
+                if fm_is_form_part(s, f.ty, fp_def) { .File }
+                else if nested {
+                    if !fm_is_nested_struct(s, f.ty) { fail fm_refuse(f.name, "`nested` requires a struct field") }
+                    .Nested { ty: f.ty }
+                } else { .Text }
+            },
+        },
+    }
+}
+
+priv fn fm_bind_step(
+    mut b: std.meta.Builder,
+    mut steps: Vec<std.meta.Step>,
+    name: str,
+    ty: std.meta.Ty,
+    value: std.meta.Expr,
+) -> std.meta.Expr {
+    steps.push(std.meta.Step.Let { name: name.clone(), ty, value })
+    std.meta.local(mut b, name)
+}
+
+/// Builds the value expression for one field (result unwrapped with `?`).
+priv fn fm_read_expr(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    pairs: std.meta.Expr,
+    files: std.meta.Expr,
+    p: FormFieldPlan,
+    req_text: std.meta.Def,
+    opt_text: std.meta.Def,
+    vec_text: std.meta.Def,
+    req_file: std.meta.Def,
+    opt_file: std.meta.Def,
+    vec_file: std.meta.Def,
+    req_nested: std.meta.Def,
+    opt_nested: std.meta.Def,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let key_lit: std.meta.Expr = std.meta.str_lit(mut b, p.key)
+    let pref_lit: std.meta.Expr = std.meta.str_lit(mut b, if p.flat { "" } else { p.key })
+    let call: std.meta.Expr = match p.kind {
+        .Text => quote { $(req_text)::<$(p.ty)>($pairs, $key_lit) },
+        .OptText { inner } => quote { $(opt_text)::<$(inner)>($pairs, $key_lit) },
+        .VecText { inner } => quote { $(vec_text)::<$(inner)>($pairs, $key_lit) },
+        .File => quote { $(req_file)($files, $key_lit) },
+        .OptFile => quote { $(opt_file)($files, $key_lit) },
+        .VecFile => quote { $(vec_file)($files, $key_lit) },
+        .Nested { ty } => quote { $(req_nested)::<$(ty)>($pairs, $files, $pref_lit) },
+        .OptNested { ty } => quote { $(opt_nested)::<$(ty)>($pairs, $files, $pref_lit) },
+    }
+    let _ = s
+    quote { $call? }
+}
+
+priv fn fm_present_expr(
+    mut b: std.meta.Builder,
+    pairs: std.meta.Expr,
+    files: std.meta.Expr,
+    p: FormFieldPlan,
+    has_text: std.meta.Def,
+    has_file: std.meta.Def,
+    prefix_present: std.meta.Def,
+) -> std.meta.Expr {
+    let key_lit: std.meta.Expr = std.meta.str_lit(mut b, p.key)
+    match p.kind {
+        .File | .OptFile | .VecFile => quote { $(has_file)($files, $key_lit) },
+        .Nested { .. } | .OptNested { .. } => {
+            let pref: str = if p.flat { "" } else { p.key.clone() }
+            let pref_lit: std.meta.Expr = std.meta.str_lit(mut b, pref)
+            quote { $(prefix_present)($pairs, $files, $pref_lit) }
+        },
+        _ => quote { $(has_text)($pairs, $key_lit) },
+    }
+}
+
+priv fn build_form(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    if info.type_args.len() > 0u64 || info.generic_path.len() > 0u64 {
+        fail fm_refuse("", "`vein.Form` cannot be derived for a generic type")
+    }
+    let fields: Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: true, .. } => fail fm_refuse("", "`vein.Form` cannot be derived for a linear struct"),
+        std.meta.DefShape.Struct { linear: false, fields } => fields,
+        _ => fail fm_refuse("", "`vein.Form` can only be derived for a non-linear struct"),
+    }
+    if fm_is_positional(fields) { fail fm_refuse("", "`vein.Form` requires named fields") }
+    for f in fields {
+        if fm_has_type_param(s, f.ty, 0u64) { fail fm_refuse(f.name, "`vein.Form` cannot be derived for a generic type") }
+    }
+    let fp_def: std.meta.Def = std.meta.declared_use(s, "vein.FormPart")?
+    let _ = std.meta.declared_use(s, "vein.FormError")?
+    let _ = std.meta.declared_use(s, "vein.FormValue")?
+    let req_text: std.meta.Def = std.meta.declared_use(s, "vein.form_req_text")?
+    let opt_text: std.meta.Def = std.meta.declared_use(s, "vein.form_opt_text")?
+    let vec_text: std.meta.Def = std.meta.declared_use(s, "vein.form_vec_text")?
+    let req_file: std.meta.Def = std.meta.declared_use(s, "vein.form_req_file")?
+    let opt_file: std.meta.Def = std.meta.declared_use(s, "vein.form_opt_file")?
+    let vec_file: std.meta.Def = std.meta.declared_use(s, "vein.form_vec_file")?
+    let req_nested: std.meta.Def = std.meta.declared_use(s, "vein.form_req_nested")?
+    let opt_nested: std.meta.Def = std.meta.declared_use(s, "vein.form_opt_nested")?
+    let has_text: std.meta.Def = std.meta.declared_use(s, "vein.form_has_text")?
+    let has_file: std.meta.Def = std.meta.declared_use(s, "vein.form_has_file")?
+    let prefix_present: std.meta.Def = std.meta.declared_use(s, "vein.form_prefix_present")?
+
+    let plans: Vec<FormFieldPlan> = []
+    let included: Vec<std.meta.Field> = []
+    let skip_count: u64 = 0u64
+    for f in fields {
+        let skip: bool = std.meta.attr_bool(f.attrs, "skip")?
+        let has_default: bool = !(f.default is std.meta.Default.Required)
+        if skip {
+            if !has_default { fail fm_refuse(f.name, "`skip` requires a field default") }
+            continue
+        }
+        let key_attr: bool = std.meta.has_attr(f.attrs, "name")?
+        let key: str = if key_attr {
+            let r: str = std.meta.attr_str(f.attrs, "name", "")?
+            if r.len() == 0u64 { fail fm_refuse(f.name, "`@vein.Form(name: ...)` must not be empty") }
+            r
+        } else {
+            f.name.clone()
+        }
+        let flat: bool = std.meta.attr_bool(f.attrs, "flat")?
+        let nested: bool = std.meta.attr_bool(f.attrs, "nested")? || flat
+        let kind: FormFieldKind = fm_plan_kind(s, f, fp_def, nested)?
+        plans.push(FormFieldPlan { name: f.name.clone(), key, kind, ty: f.ty, flat, has_default })
+        included.push(f.clone())
+    }
+    let _ = skip_count
+    let b: std.meta.Builder = std.meta.builder(s)
+    let target: std.meta.Def = s.target
+    let self_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+    let pairs_p: std.meta.Expr = std.meta.param(mut b, 0u32)
+    let files_p: std.meta.Expr = std.meta.param(mut b, 1u32)
+
+    let steps: Vec<std.meta.Step> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let deferred: Vec<FormFieldPlan> = []
+    for i in 0u64..plans.len() {
+        let p: FormFieldPlan = plans[i].clone()
+        if p.has_default {
+            deferred.push(p)
+        } else {
+            let read_e: std.meta.Expr = fm_read_expr(
+                s, mut b, pairs_p, files_p, p,
+                req_text, opt_text, vec_text, req_file, opt_file, vec_file, req_nested, opt_nested,
+            )?
+            let loc: std.meta.Expr = fm_bind_step(
+                mut b, mut steps, std.meta.numbered("vein_form_f_", i), included[i].ty, read_e,
+            )
+            inits.push(std.meta.FieldInit { name: p.name.clone(), value: loc })
+        }
+    }
+    let built: std.meta.Expr = std.meta.quote_record(mut b, target, inits)
+    let out_loc: std.meta.Expr = fm_bind_step(mut b, mut steps, "vein_form_out", self_ty, built)
+    for di in 0u64..deferred.len() {
+        let p: FormFieldPlan = deferred[di].clone()
+        let cond: std.meta.Expr = fm_present_expr(mut b, pairs_p, files_p, p, has_text, has_file, prefix_present)
+        let read_e: std.meta.Expr = fm_read_expr(
+            s, mut b, pairs_p, files_p, p,
+            req_text, opt_text, vec_text, req_file, opt_file, vec_file, req_nested, opt_nested,
+        )?
+        let fname: str = p.name.clone()
+        let assign: std.meta.Expr = quote { if $cond { $out_loc.$fname = $read_e } }
+        steps.push(std.meta.Step.Do { expr: assign })
+    }
+    let body: std.meta.Expr = std.meta.seq(mut b, steps, out_loc)
+    std.meta.emit(b, [std.meta.ImplFn { name: "from_form_parts", overflow: .Default, body }])
+}
+
+/// Compile-time deriver for `@derive(vein.Form)`.
+pub fn derive_form(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_form(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoding entry points on Context
+// ---------------------------------------------------------------------------
+
+/// Decodes `F` from text pairs and files; `None` on any [[FormError]].
+priv fn form_decode<F: Form>(pairs: [(str, str)], files: [FormPart]) -> Result<F, FormError> {
+    try Form.from_form_parts<F>(pairs, files)
+}
+
+/// Decodes `F` (`@derive(vein.Form)`) from a `urlencoded` or `multipart/form-data` body without
+/// touching the response; `None` for other content types or on decode failure.
+pub fn Context.should_bind_form_mapped<F: Form>(c: Context) -> Option<F> {
+    let mt: str = bind_media_type(c.content_type())
+    let pairs: Vec<(str, str)> = []
+    let parts: Vec<FormPart> = []
+    if mt == "application/x-www-form-urlencoded" {
+        pairs = http.Form.parse(c.body_str())
+    } else if mt == "multipart/form-data" {
+        pairs = multipart_pairs(c)
+        parts = multipart_parts(c)
+    } else {
+        return .None
+    }
+    match form_decode<F>(pairs.view_of(), parts.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes `F` from a `urlencoded` or `multipart/form-data` body. On failure answers `400` with
+/// `{"error":"invalid form body: ..."}` and aborts the chain.
+pub fn Context.bind_form_mapped<F: Form>(mut c: Context) -> Option<F> {
+    let mt: str = bind_media_type(c.content_type())
+    let pairs: Vec<(str, str)> = []
+    let parts: Vec<FormPart> = []
+    if mt == "application/x-www-form-urlencoded" {
+        pairs = http.Form.parse(c.body_str())
+    } else if mt == "multipart/form-data" {
+        pairs = multipart_pairs(c)
+        parts = multipart_parts(c)
+    } else {
+        c.abort_with_json<BindError>(400u16, BindError { error: "invalid form body: unsupported content type" })
+        return .None
+    }
+    match form_decode<F>(pairs.view_of(), parts.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(err) => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid form body: ${FormError.describe(err)}" })
+            .None
+        },
+    }
+}
+
+/// Decodes `F` from the query string without touching the response.
+pub fn Context.should_bind_query_mapped<F: Form>(c: Context) -> Option<F> {
+    let empty: Vec<FormPart> = []
+    match form_decode<F>(c.query_pairs.view_of(), empty.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes `F` from the query string. On failure answers `400` and aborts the chain.
+pub fn Context.bind_query_mapped<F: Form>(mut c: Context) -> Option<F> {
+    let empty: Vec<FormPart> = []
+    match form_decode<F>(c.query_pairs.view_of(), empty.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(err) => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid query: ${FormError.describe(err)}" })
+            .None
+        },
+    }
+}
+
+/// Decodes `F` from a `multipart/form-data` body (text fields + uploaded files) without touching
+/// the response; `None` for other content types or on decode failure.
+pub fn Context.should_bind_multipart_mapped<F: Form>(c: Context) -> Option<F> {
+    if bind_media_type(c.content_type()) != "multipart/form-data" { return .None }
+    let pairs: Vec<(str, str)> = multipart_pairs(c)
+    let parts: Vec<FormPart> = multipart_parts(c)
+    match form_decode<F>(pairs.view_of(), parts.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes `F` from a `multipart/form-data` body. On failure answers `400` and aborts the chain.
+pub fn Context.bind_multipart_mapped<F: Form>(mut c: Context) -> Option<F> {
+    if bind_media_type(c.content_type()) != "multipart/form-data" {
+        c.abort_with_json<BindError>(400u16, BindError { error: "invalid form body: unsupported content type" })
+        return .None
+    }
+    let pairs: Vec<(str, str)> = multipart_pairs(c)
+    let parts: Vec<FormPart> = multipart_parts(c)
+    match form_decode<F>(pairs.view_of(), parts.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(err) => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid form body: ${FormError.describe(err)}" })
+            .None
+        },
+    }
+}
+
+/// Decodes `F` from the route parameters (`:param` segments) without touching the response.
+pub fn Context.should_bind_uri_mapped<F: Form>(c: Context) -> Option<F> {
+    let pairs: Vec<(str, str)> = []
+    for pair in c.params { pairs.push((pair.0.clone(), pair.1.clone())) }
+    let empty: Vec<FormPart> = []
+    match form_decode<F>(pairs.view_of(), empty.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes `F` from the route parameters. On failure answers `400` and aborts the chain.
+pub fn Context.bind_uri_mapped<F: Form>(mut c: Context) -> Option<F> {
+    let pairs: Vec<(str, str)> = []
+    for pair in c.params { pairs.push((pair.0.clone(), pair.1.clone())) }
+    let empty: Vec<FormPart> = []
+    match form_decode<F>(pairs.view_of(), empty.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(err) => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid uri: ${FormError.describe(err)}" })
+            .None
+        },
+    }
+}
+
+/// Header pairs normalized to lowercase snake_case (first occurrence wins), like `bind_header`.
+priv fn form_header_pairs(c: Context) -> Vec<(str, str)> {
+    let raw: [u8] = c.req.rx.view_span(c.req.head.headers)
+    let text: str = std.bytes.to_str(raw) ?? ""
+    let pairs: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    for line in text.split("\r\n") {
+        let l: str = line.trim()
+        if l.len() == 0u64 { continue }
+        let colon: u64 = try {
+            l.find(":")?
+        } catch {
+            NotFound { .. } => continue,
+        }
+        let lower: str = std.text.ascii_lower_str(l[..colon].trim())
+        let norm: str = ""
+        for i in 0..lower.len() {
+            let b: u8 = lower.byte(i)
+            if b == '-' { norm.push_byte('_') } else if b < 128u8 { norm.push_byte(b) }
+        }
+        if norm.len() == 0u64 || seen.contains(norm) { continue }
+        seen.insert(norm.clone())
+        pairs.push((norm, l[colon + 1u64..].trim().clone()))
+    }
+    pairs
+}
+
+/// Decodes `F` from request headers without touching the response.
+pub fn Context.should_bind_header_mapped<F: Form>(c: Context) -> Option<F> {
+    let pairs: Vec<(str, str)> = form_header_pairs(c)
+    let empty: Vec<FormPart> = []
+    match form_decode<F>(pairs.view_of(), empty.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes `F` from request headers. On failure answers `400` and aborts the chain.
+pub fn Context.bind_header_mapped<F: Form>(mut c: Context) -> Option<F> {
+    let pairs: Vec<(str, str)> = form_header_pairs(c)
+    let empty: Vec<FormPart> = []
+    match form_decode<F>(pairs.view_of(), empty.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(err) => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid header: ${FormError.describe(err)}" })
+            .None
+        },
+    }
+}

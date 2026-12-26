@@ -1,0 +1,97 @@
+/// Request body-size limit and request timeout middleware.
+namespace vein
+
+/// Config key holding the per-route body limit in bytes (`0` disables the middleware).
+pub const BODY_LIMIT_CONFIG: str = "vein.body_limit"
+
+/// Config key holding the per-route timeout budget in milliseconds (`0` disables it).
+pub const TIMEOUT_CONFIG: str = "vein.timeout_ms"
+
+/// Adds request body-size enforcement to the current middleware stack. Requests whose
+/// `Content-Length` or actual buffered body exceeds `bytes` are answered `413` with
+/// `{"error":"request body too large"}` and the handler never runs. `0` disables the check.
+///
+/// The engine-level `Engine.set_max_body` limit is still enforced by the HTTP server before a
+/// handler is reached; `Engine.body_limit` adds a per-route/per-group limit (and works in tests).
+///
+///     e.body_limit(64 * 1024)
+pub fn Engine.body_limit(mut e: Engine, bytes: u64) {
+    e.set_config(BODY_LIMIT_CONFIG, body_limit_decimal(bytes))
+    e.use(body_limit_guard)
+}
+
+/// Body-limit middleware; see `Engine.body_limit`.
+pub fn body_limit_guard(mut c: Context) {
+    let limit: u64 = body_limit_config_u64(c, BODY_LIMIT_CONFIG, 0u64)
+    if limit == 0u64 {
+        c.next()
+        return
+    }
+    let declared: u64 = std.num.parse_u64(c.get_header("Content-Length").trim()) ?? 0u64
+    if declared > limit || c.req.body_bytes().len > limit {
+        c.abort_with_json<BindError>(413u16, BindError { error: "request body too large" })
+        return
+    }
+    c.next()
+}
+
+/// Adds a request timeout budget to the current middleware stack: if the handler chain takes
+/// longer than `ms` milliseconds, the buffered response is replaced with `504` and
+/// `{"error":"request timeout"}`. Handlers run synchronously on the reactor thread and cannot be
+/// preempted, so this is a cooperative budget: a slow handler finishes, then the timeout reply is
+/// sent instead of its result. The budget is also stored under the `"timeout_ms"` context key so
+/// long-running handlers can check it themselves (see `Context.timeout_remaining_ms`).
+///
+///     e.timeout_ms(5_000)
+pub fn Engine.timeout_ms(mut e: Engine, ms: u64) {
+    e.set_config(TIMEOUT_CONFIG, body_limit_decimal(ms))
+    e.use(timeout_guard)
+}
+
+/// Timeout middleware; see `Engine.timeout_ms`.
+pub fn timeout_guard(mut c: Context) {
+    let limit_ms: u64 = body_limit_config_u64(c, TIMEOUT_CONFIG, 0u64)
+    if limit_ms == 0u64 {
+        c.next()
+        return
+    }
+    c.set_u64(TIMEOUT_CONFIG, limit_ms)
+    let start: u64 = std.perf.now_ns()
+    c.set_u64("vein.timeout.start_ns", start)
+    c.next()
+    let end: u64 = std.perf.now_ns()
+    let elapsed: u64 = if end >= start { end - start } else { 0u64 }
+    let budget: u64 = std.u64.saturating_mul(limit_ms, 1_000_000u64)
+    if elapsed <= budget {
+        return
+    }
+    c.stream_mode = false
+    c.stream_chunks.clear()
+    c.send_file_path = ""
+    c.abort_with_json<BindError>(504u16, BindError { error: "request timeout" })
+}
+
+/// Milliseconds left in this request's timeout budget, or `None` when no timeout middleware is
+/// active on the route.
+pub fn Context.timeout_remaining_ms(c: Context) -> Option<u64> {
+    let limit: u64 = c.get_u64(TIMEOUT_CONFIG) ?? 0u64
+    if limit == 0u64 { return .None }
+    let start: u64 = c.get_u64("vein.timeout.start_ns") ?? 0u64
+    if start == 0u64 { return .Some(limit) }
+    let now: u64 = std.perf.now_ns()
+    let elapsed: u64 = if now >= start { now - start } else { 0u64 }
+    let used_ms: u64 = elapsed / 1_000_000u64
+    if used_ms >= limit { .Some(0u64) } else { .Some(limit - used_ms) }
+}
+
+priv fn body_limit_decimal(n: u64) -> str {
+    let out: str = ""
+    out.push_u64(n)
+    out
+}
+
+priv fn body_limit_config_u64(c: Context, key: str, fallback: u64) -> u64 {
+    let raw: str = c.config(key) ?? ""
+    if raw.len() == 0u64 { return fallback }
+    std.num.parse_u64(raw.trim()) ?? fallback
+}

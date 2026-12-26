@@ -1,0 +1,311 @@
+namespace vein.tests
+
+// Cookies (custom attributes, signing) and server-side sessions.
+
+pub fn cs_attrs(mut c: vein.Context) {
+    let ok: bool = c.set_cookie_with(vein.Cookie {
+        name: "pref",
+        value: "dark",
+        path: "/app",
+        domain: "example.com",
+        max_age_secs: 3600i64,
+        expires: "Wed, 21 Oct 2026 07:28:00 GMT",
+        secure: true,
+        http_only: true,
+        same_site: .Strict,
+        partitioned: true,
+    })
+    assert ok
+    c.string(200u16, "ok")
+}
+
+pub fn cs_samesite_none(mut c: vein.Context) {
+    let ok: bool = c.set_cookie_with(vein.Cookie {
+        name: "pref",
+        value: "v",
+        path: "",
+        secure: true,
+        http_only: false,
+        same_site: .None,
+    })
+    assert ok
+    c.string(200u16, "ok")
+}
+
+pub fn cs_samesite_default(mut c: vein.Context) {
+    let ok: bool = c.set_cookie_with(vein.Cookie { name: "d", value: "1", same_site: .Default })
+    assert ok
+    c.string(200u16, "ok")
+}
+
+pub fn cs_bad(mut c: vein.Context) {
+    let a: bool = c.set_cookie_with(vein.Cookie { name: "bad;name", value: "x" })
+    let b: bool = c.set_cookie_with(vein.Cookie { name: "ok", value: "a;b" })
+    let d: bool = c.set_cookie_with(vein.Cookie { name: "ok", value: "x", path: "/a;b" })
+    c.string(200u16, "$a|$b|$d")
+}
+
+pub fn cs_delete(mut c: vein.Context) {
+    c.delete_cookie("pref", "/app", "example.com")
+    c.string(200u16, "ok")
+}
+
+pub fn cs_set_signed(mut c: vein.Context) {
+    let ok: bool = c.set_cookie_signed_with(vein.Cookie {
+        name: "auth",
+        value: "user=ada&level=9",
+        max_age_secs: 600i64,
+        same_site: .Lax,
+    }, "s3cret")
+    assert ok
+    c.string(200u16, "ok")
+}
+
+pub fn cs_read_signed(mut c: vein.Context) {
+    c.string(200u16, c.cookie_signed("auth", "s3cret") ?? "none")
+}
+
+pub fn cs_set_short(mut c: vein.Context) {
+    c.set_cookie_signed("short", "hello", "k1", 60u64, true)
+    c.string(200u16, "ok")
+}
+
+priv fn cs_cookie_value(set_cookie: str, name: str) -> str {
+    let prefix: str = "$name="
+    if !set_cookie.starts_with(prefix) { return "" }
+    let rest: str = set_cookie[prefix.len()..].clone()
+    let end: u64 = match try rest.find(";") {
+        .Ok(v) => v,
+        .Err(_) => rest.len(),
+    }
+    rest[..end].clone()
+}
+
+test "custom cookie attributes are formatted and validated" {
+    let e = vein.new()
+    e.get("/attrs", cs_attrs)
+    e.get("/none", cs_samesite_none)
+    e.get("/default", cs_samesite_default)
+    e.get("/bad", cs_bad)
+    e.get("/del", cs_delete)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let a = vein.get("/attrs")
+        assert a.status == 200
+        assert a.header("Set-Cookie") == .Some(
+            "pref=dark; HttpOnly; Secure; Partitioned; SameSite=Strict; Path=/app; Domain=example.com; Max-Age=3600; Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+        )
+        let n = vein.get("/none")
+        assert n.header("Set-Cookie") == .Some("pref=v; Secure; SameSite=None")
+        let d = vein.get("/default")
+        assert d.header("Set-Cookie") == .Some("d=1; HttpOnly; Path=/")
+        let bad = vein.get("/bad")
+        assert bad.text() == "false|false|false"
+        assert bad.header("Set-Cookie") is .None
+        let del = vein.get("/del")
+        assert del.header("Set-Cookie") == .Some(
+            "pref=; HttpOnly; SameSite=Lax; Path=/app; Domain=example.com; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+        )
+    }
+}
+
+test "signed cookie values round-trip and reject tampering or wrong keys" {
+    let s: str = vein.sign_cookie_value("hello world", "k1")
+    assert vein.verify_cookie_value(s, "k1") == .Some("hello world")
+    assert vein.verify_cookie_value(s, "k2") is .None
+    let bad: str = s.clone()
+    bad.push("00")
+    assert vein.verify_cookie_value(bad, "k1") is .None
+    assert vein.verify_cookie_value("not-signed", "k1") is .None
+    let .Some(hexbytes) = vein.hex_decode("0aFF") else { assert false; return }
+    assert hexbytes.len() == 2u64 && hexbytes[0] == 10u8 && hexbytes[1] == 255u8
+    assert vein.hex_decode("abc") is .None
+    assert vein.hex_encode([10u8, 255u8]) == "0aff"
+
+    let e = vein.new()
+    e.get("/set", cs_set_signed)
+    e.get("/read", cs_read_signed)
+    e.get("/short", cs_set_short)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/set")
+        let sc: str = r.header("Set-Cookie") ?? ""
+        assert sc.starts_with("auth=")
+        assert sc.contains("; HttpOnly; SameSite=Lax; Path=/; Max-Age=600")
+        let cookie: str = cs_cookie_value(sc, "auth")
+        assert cookie.contains(".")
+        let ok = vein.request("GET", "/read", headers: "Cookie: auth=$cookie")
+        assert ok.text() == "user=ada&level=9"
+        let wrong = vein.request("GET", "/read", headers: "Cookie: auth=${cookie}x")
+        assert wrong.text() == "none"
+        // Tampering with the MAC portion fails verification.
+        let idx: u64 = match try cookie.find(".") { .Ok(v) => v, .Err(_) => 0u64 }
+        let flipped: str = cookie[..idx + 1u64].clone()
+        flipped.push("x")
+        let tampered = vein.request("GET", "/read", headers: "Cookie: auth=$flipped")
+        assert tampered.text() == "none"
+
+        let sh = vein.get("/short")
+        let expected: str = "short="
+        expected.push(vein.sign_cookie_value("hello", "k1"))
+        expected.push("; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=60")
+        assert sh.header("Set-Cookie") == .Some(expected)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+pub fn sess_login(mut c: vein.Context) {
+    c.session_set("user", "ada")
+    c.session_set("role", "admin")
+    let id: str = c.session_id() ?? ""
+    c.string(200u16, "login new=${c.session_is_new()} idlen=${id.len()}")
+}
+
+pub fn sess_me(mut c: vein.Context) {
+    let user: str = c.session_get("user") ?? "anon"
+    c.string(200u16, "user=$user new=${c.session_is_new()}")
+}
+
+pub fn sess_role(mut c: vein.Context) {
+    let role: str = c.session_get("role") ?? "none"
+    c.string(200u16, "role=$role")
+}
+
+pub fn sess_remove_role(mut c: vein.Context) {
+    c.session_remove("role")
+    c.string(200u16, "role=${c.session_get("role") ?? "none"}")
+}
+
+pub fn sess_clear(mut c: vein.Context) {
+    c.session_clear()
+    c.string(200u16, "user=${c.session_get("user") ?? "none"}")
+}
+
+pub fn sess_rotate(mut c: vein.Context) {
+    c.session_regenerate()
+    c.string(200u16, "rotated new=${c.session_is_new()}")
+}
+
+pub fn sess_logout(mut c: vein.Context) {
+    c.session_destroy()
+    c.string(200u16, "bye")
+}
+
+pub fn sess_plain(mut c: vein.Context) {
+    c.session_set("x", "y")
+    c.string(200u16, "active=${c.session_active()} get=${c.session_get("x") ?? "none"}")
+}
+
+test "signed sessions persist across requests, rotate and destroy" {
+    let e = vein.new()
+    e.sessions(vein.SessionOptions {
+        cookie_name: "sid",
+        max_age_secs: 3600u64,
+        path: "/",
+        same_site: .Strict,
+        secret: "top-secret",
+    })
+    e.get("/login", sess_login)
+    e.get("/me", sess_me)
+    e.get("/role", sess_role)
+    e.get("/remove-role", sess_remove_role)
+    e.get("/clear", sess_clear)
+    e.get("/rotate", sess_rotate)
+    e.get("/logout", sess_logout)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r1 = vein.get("/login")
+        assert r1.status == 200
+        assert r1.text() == "login new=true idlen=32"
+        let sc: str = r1.header("Set-Cookie") ?? ""
+        assert sc.starts_with("sid=")
+        assert sc.contains("; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600")
+        let cookie: str = cs_cookie_value(sc, "sid")
+        assert cookie.contains(".")
+
+        let r2 = vein.request("GET", "/me", headers: "Cookie: sid=$cookie")
+        assert r2.text() == "user=ada new=false"
+        assert r2.header("Set-Cookie") is .None
+        let role = vein.request("GET", "/role", headers: "Cookie: sid=$cookie")
+        assert role.text() == "role=admin"
+        let anon = vein.get("/me")
+        assert anon.text() == "user=anon new=false"
+        assert anon.header("Set-Cookie") is .None
+
+        let bad: str = cookie.clone()
+        bad.push("ff")
+        let tampered = vein.request("GET", "/me", headers: "Cookie: sid=$bad")
+        assert tampered.text() == "user=anon new=false"
+
+        let rm = vein.request("GET", "/remove-role", headers: "Cookie: sid=$cookie")
+        assert rm.text() == "role=none"
+        let role2 = vein.request("GET", "/role", headers: "Cookie: sid=$cookie")
+        assert role2.text() == "role=none"
+        let me2 = vein.request("GET", "/me", headers: "Cookie: sid=$cookie")
+        assert me2.text() == "user=ada new=false"
+
+        let rot = vein.request("GET", "/rotate", headers: "Cookie: sid=$cookie")
+        assert rot.text() == "rotated new=true"
+        let sc2: str = rot.header("Set-Cookie") ?? ""
+        let cookie2: str = cs_cookie_value(sc2, "sid")
+        assert cookie2.len() > 0u64
+        assert cookie2 != cookie
+        assert vein.request("GET", "/me", headers: "Cookie: sid=$cookie2").text() == "user=ada new=false"
+        assert vein.request("GET", "/me", headers: "Cookie: sid=$cookie").text() == "user=anon new=false"
+
+        let out = vein.request("GET", "/logout", headers: "Cookie: sid=$cookie2")
+        assert out.text() == "bye"
+        let cleared: str = out.header("Set-Cookie") ?? ""
+        assert cleared.contains("Max-Age=0")
+        assert cleared.contains("Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+        let after = vein.request("GET", "/me", headers: "Cookie: sid=$cookie2")
+        assert after.text() == "user=anon new=false"
+
+        // A fresh login creates a brand new id (the old cookie is dead).
+        let again = vein.get("/login")
+        let cookie3: str = cs_cookie_value(again.header("Set-Cookie") ?? "", "sid")
+        assert cookie3 != cookie2
+        assert vein.request("GET", "/me", headers: "Cookie: sid=$cookie3").text() == "user=ada new=false"
+        let cl = vein.request("GET", "/clear", headers: "Cookie: sid=$cookie3")
+        assert cl.text() == "user=none"
+        assert vein.request("GET", "/me", headers: "Cookie: sid=$cookie3").text() == "user=anon new=false"
+    }
+}
+
+test "unsigned sessions work and the cookie is the plain session id" {
+    let e = vein.new()
+    e.sessions(vein.SessionOptions { cookie_name: "sess", max_age_secs: 0u64 })
+    e.get("/login", sess_login)
+    e.get("/me", sess_me)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r1 = vein.get("/login")
+        let sc: str = r1.header("Set-Cookie") ?? ""
+        assert sc.contains("; SameSite=Lax; Path=/") && !sc.contains("Max-Age=")
+        let sid: str = cs_cookie_value(sc, "sess")
+        assert sid.len() == 32u64
+        let me = vein.request("GET", "/me", headers: "Cookie: sess=$sid")
+        assert me.text() == "user=ada new=false"
+        let forged = vein.request("GET", "/me", headers: "Cookie: sess=00000000000000000000000000000000")
+        assert forged.text() == "user=anon new=false"
+    }
+}
+
+test "routes without session middleware ignore session calls" {
+    let e = vein.new()
+    e.get("/plain", sess_plain)
+    e.group("/admin") { mut g =>
+        g.sessions(vein.SessionOptions { cookie_name: "adm" })
+        g.get("/login", sess_login)
+    }
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let p = vein.get("/plain")
+        assert p.text() == "active=false get=none"
+        assert p.header("Set-Cookie") is .None
+        let a = vein.get("/admin/login")
+        let sc_adm: str = a.header("Set-Cookie") ?? ""
+        assert sc_adm.starts_with("adm=")
+        // The group session middleware does not leak onto other routes.
+        let p2 = vein.get("/plain")
+        assert p2.text() == "active=false get=none"
+    }
+}

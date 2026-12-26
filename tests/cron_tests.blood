@@ -1,0 +1,221 @@
+namespace vein.tests
+
+// Cron job coverage: expression validation, listing, UTC schedule ticks, coalescing missed
+// minutes, cron_job convenience enqueueing, CronTask store/job/event/broadcast bridges, and the
+// CronControl layer service used by the serving loops (VeinApp + VeinExchange).
+
+const CRON_T0: u64 = 1_704_067_200_000u64 // 2024-01-01T00:00:00Z in Unix milliseconds
+
+priv fn cron_counting(mut t: vein.CronTask) {
+    let n: u64 = t.store_get<u64>("cron.count") ?? 0u64
+    let next: u64 = n + 1u64
+    t.store_set("cron.count", next)
+    let _ = t.enqueue_job("cron.work", "payload:${t.name()}")
+    t.publish_event("cron/topic", "tick", "n=$next")
+    t.ws_broadcast("cron/topic", "ws:$n")
+}
+
+priv fn cron_meta(mut t: vein.CronTask) {
+    assert t.name() == "meta"
+    assert t.expr() == "* * * * *"
+    let fired: u64 = t.fired_at_ms()
+    let msg: str = ""
+    msg.push("ran:")
+    msg.push(t.name())
+    msg.push(":")
+    msg.push_u64(fired)
+    t.store_set("cron.meta", msg)
+}
+
+priv fn cron_meta_get(mut c: vein.Context) {
+    c.string(200u16, c.store_get<str>("cron.meta") ?? "")
+}
+
+priv fn cron_sse_route(mut c: vein.Context) {
+    c.sse_topic("cron/topic")
+    c.header_set("X-Cron", "1")
+}
+
+test "cron: invalid expressions are rejected, valid schedules are listed and initialized" {
+    let e = vein.new()
+    let bad = e.cron("not a cron", "bad", cron_counting)
+    match bad {
+        .Err(msg) => assert msg.contains("invalid cron expression 'not a cron'"),
+        .Ok(_) => assert false,
+    }
+    let bad_job = e.cron_job("99 * * * *", "bad.kind", "x")
+    match bad_job {
+        .Err(msg) => assert msg.contains("invalid cron expression"),
+        .Ok(_) => assert false,
+    }
+    assert vein.Engine.cron_count(e) == 0u64
+
+    match e.cron("*/5 * * * *", "every-five", cron_counting) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    match e.cron_job("@daily", "reports.refresh", "{}") {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert vein.Engine.cron_count(e) == 2u64
+    let list: Vec<vein.CronInfo> = vein.Engine.cron_list(e)
+    assert list.len() == 2u64
+    assert list[0u64].name == "every-five"
+    assert list[0u64].expr == "*/5 * * * *"
+    assert list[0u64].kind == ""
+    assert list[0u64].next_ms is .None
+    assert list[1u64].name == "reports.refresh"
+    assert list[1u64].kind == "reports.refresh"
+    assert list[1u64].next_ms is .None
+
+    // the first tick only initializes the next fire (strictly after now)
+    assert vein.Engine.cron_tick(e, CRON_T0) == 0u64
+    let list2: Vec<vein.CronInfo> = vein.Engine.cron_list(e)
+    assert list2[0u64].next_ms == .Some(CRON_T0 + 300_000u64)        // 00:05 UTC
+    assert list2[1u64].next_ms == .Some(CRON_T0 + 86_400_000u64)     // next day 00:00 UTC
+    assert vein.Engine.cron_next_ms(e) == .Some(CRON_T0 + 300_000u64)
+    vein.close(move e)
+}
+
+test "cron: due jobs fire once, coalesce missed minutes, and reach store/jobs/events/broadcasts" {
+    let e = vein.new()
+    let jobs: vein.JobQueue = e.job_queue()
+    match e.cron("*/5 * * * *", "five", cron_counting) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert vein.Engine.cron_tick(e, CRON_T0) == 0u64
+    assert vein.Engine.cron_tick(e, CRON_T0 + 299_999u64) == 0u64
+    assert vein.Engine.cron_tick(e, CRON_T0 + 300_000u64) == 1u64
+
+    assert (vein.Engine.managed<u64>(e, "cron.count") ?? 0u64) == 1u64
+    assert vein.JobQueue.len(jobs) == 1u64
+    let job_opt: Option<vein.Job> = vein.JobQueue.pop(jobs)
+    let .Some(job) = job_opt else { assert false; return }
+    assert job.kind == "cron.work"
+    assert job.payload == "payload:five"
+    assert job.created_at == ((CRON_T0 + 300_000u64) / 1000u64).to_i64()
+
+    let events: Vec<vein.PublishedEvent> = vein.Engine.take_cron_events(e)
+    assert events.len() == 1u64
+    assert events[0u64].topic == "cron/topic"
+    assert events[0u64].event == "tick"
+    assert events[0u64].data == "n=1"
+    assert vein.Engine.take_cron_events(e).len() == 0u64
+
+    let broadcasts: Vec<vein.WsBroadcast> = vein.Engine.take_ws_broadcasts(e)
+    assert broadcasts.len() == 1u64
+    assert broadcasts[0u64].topic == "cron/topic"
+    assert broadcasts[0u64].text == "ws:0"
+
+    // next fire after 00:05 is 00:10
+    assert vein.Engine.cron_list(e)[0u64].next_ms == .Some(CRON_T0 + 600_000u64)
+    assert vein.Engine.cron_tick(e, CRON_T0 + 600_000u64) == 1u64
+    assert (vein.Engine.managed<u64>(e, "cron.count") ?? 0u64) == 2u64
+
+    // a long stall coalesces missed minutes into one run and reschedules after now
+    assert vein.Engine.cron_tick(e, CRON_T0 + 27u64 * 60_000u64) == 1u64
+    assert (vein.Engine.managed<u64>(e, "cron.count") ?? 0u64) == 3u64
+    assert vein.Engine.cron_list(e)[0u64].next_ms == .Some(CRON_T0 + 1_800_000u64) // 00:30
+    assert vein.Engine.cron_tick(e, CRON_T0 + 1_799_999u64) == 0u64
+    assert vein.Engine.cron_tick(e, CRON_T0 + 1_800_000u64) == 1u64
+    assert (vein.Engine.managed<u64>(e, "cron.count") ?? 0u64) == 4u64
+
+    // draining events/broadcasts only removes what was queued
+    assert vein.Engine.take_cron_events(e).len() == 3u64
+    assert vein.Engine.take_ws_broadcasts(e).len() == 3u64
+    assert vein.Engine.take_cron_events(e).len() == 0u64
+
+    vein.JobQueue.release(move jobs)
+    vein.close(move e)
+}
+
+test "cron: cron_job enqueues a job with payload and cron_clear empties the registry" {
+    let e = vein.new()
+    let jobs: vein.JobQueue = e.job_queue()
+    match e.cron_job("0 12 * * *", "report.generate", "{\"x\":1}") {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert vein.Engine.cron_tick(e, CRON_T0) == 0u64
+    let noon: u64 = CRON_T0 + 43_200_000u64
+    assert vein.Engine.cron_tick(e, noon - 1u64) == 0u64
+    assert vein.Engine.cron_tick(e, noon) == 1u64
+    assert vein.JobQueue.len(jobs) == 1u64
+    let job_opt: Option<vein.Job> = vein.JobQueue.pop(jobs)
+    let .Some(job) = job_opt else { assert false; return }
+    assert job.kind == "report.generate"
+    assert job.payload == "{\"x\":1}"
+    assert job.created_at == 1_704_110_400i64
+    assert vein.JobQueue.pop(jobs) is .None
+
+    vein.Engine.cron_clear(mut e)
+    assert vein.Engine.cron_count(e) == 0u64
+    assert vein.Engine.cron_list(e).len() == 0u64
+    assert vein.Engine.cron_next_ms(e) is .None
+    assert vein.Engine.cron_tick(e, noon + 60_000u64) == 0u64
+    assert vein.JobQueue.len(jobs) == 0u64
+
+    vein.JobQueue.release(move jobs)
+    vein.close(move e)
+}
+
+test "cron: CronTask metadata and the CronControl service in VeinApp" {
+    let e = vein.new()
+    e.get("/cron-meta", cron_meta_get)
+    match e.cron("* * * * *", "meta", cron_meta) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.CronControl.next_ms() == .Some(0u64)
+        assert vein.CronControl.tick(CRON_T0) == 0u64
+        assert vein.CronControl.next_ms() == .Some(CRON_T0 + 60_000u64)
+        assert vein.get("/cron-meta").text() == ""
+        assert vein.CronControl.tick(CRON_T0 + 60_000u64) == 1u64
+        let expected: str = ""
+        expected.push("ran:meta:")
+        expected.push_u64(CRON_T0 + 60_000u64)
+        assert vein.get("/cron-meta").text() == expected
+        assert vein.CronControl.next_ms() == .Some(CRON_T0 + 120_000u64)
+    }
+}
+
+test "cron: CronControl in VeinExchange flushes cron publish_event through the SseHub" {
+    let e = vein.new()
+    match e.cron("* * * * *", "five", cron_counting) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    e.sse("/cron-events", cron_sse_route)
+    provide {
+        std.sys.Stdio.Null,
+        std.sys.MemFs(),
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([5u8; 16]), http.SseHubConfig {}),
+        vein.VeinExchange(move e),
+    } {
+        let router: http.Router = http.compile_exchange()?
+        let raw: str = "GET /cron-events HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let req_opt: Option<http.Request> = route_raw_request(raw, router)
+        let .Some(req) = req_opt else { assert false; return }
+        let conn: http.ConnId = http.ConnId { slot: 3u32, gen: 1u32 }
+        let meta: http.RequestMeta = http.RequestMeta.from_request(req, conn, 7u64, 0u64, http.BodyPlan.Buffer {})
+        let _outcome: http.Outcome = http.Exchange.handle(meta, mut req, http.CompletedBody.Empty)
+        assert http.SseHub.subscriber_count("cron/topic") == 1u64
+
+        assert vein.CronControl.next_ms() == .Some(0u64)
+        assert vein.CronControl.tick(CRON_T0) == 0u64
+        assert vein.CronControl.next_ms() == .Some(CRON_T0 + 60_000u64)
+        assert http.SseHub.drain_pending().len() == 0u64
+
+        assert vein.CronControl.tick(CRON_T0 + 60_000u64) == 1u64
+        let deliveries: Vec<http.SseDelivery> = http.SseHub.drain_pending()
+        assert deliveries.len() == 1u64
+        assert deliveries[0u64].conn == conn
+        assert deliveries[0u64].frame.event == "tick"
+        assert deliveries[0u64].frame.data == "n=1"
+    }
+}

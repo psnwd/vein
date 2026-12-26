@@ -1,0 +1,248 @@
+namespace vein.tests
+
+// Exchange layer: buffered replies, chunked streaming (Outcome.Pull), SSE subscribe/publish,
+// and WebSocket handshake/session.
+
+pub fn hx_ping(mut c: vein.Context) {
+    c.json(200u16, Message { message: "pong" })
+}
+
+pub fn hx_user(mut c: vein.Context) {
+    let id: str = c.param("id")
+    c.string(200u16, "user:$id")
+}
+
+pub fn hx_stream(mut c: vein.Context) {
+    c.stream_begin(200u16, "text/plain; charset=utf-8")
+    c.stream_write("first ")
+    c.stream_write("second ")
+    c.stream_write_bytes(b"third")
+    c.header_set("X-Streamed", "yes")
+}
+
+pub fn hx_sse_room(mut c: vein.Context) {
+    let room: str = c.param("room")
+    c.sse_topic("room/$room")
+    c.header_set("X-Stream", "yes")
+}
+
+pub fn hx_sse_default(mut c: vein.Context) {
+    c.header_set("X-Stream", "default")
+}
+
+pub fn hx_sse_cfg(mut c: vein.Context) {
+    c.sse_topic("cfg")
+    c.sse_heartbeat(500u64)
+    c.sse_queue_limit(4096u64)
+}
+
+pub fn ws_echo(mut ws: vein.WsConn) {
+    if ws.kind() is .Open {
+        let room: str = ws.param("room")
+        ws.send_text("welcome:$room")
+    } else if ws.kind() is .Text {
+        let t: str = ws.text()
+        if t == "bye" {
+            ws.send_text("goodbye")
+            ws.close(1000u16, "done")
+        } else {
+            ws.send_text("echo:$t")
+        }
+    } else if ws.kind() is .Binary {
+        let d: [u8] = ws.data()
+        let n: u64 = d.len
+        ws.send_text("bin:$n")
+    }
+}
+
+test "exchange layer serves buffered replies, middleware, params and static files" {
+    let e = vein.new()
+    e.secure_headers()
+    e.get("/ping", hx_ping)
+    e.get("/users/:id", hx_user)
+    e.static_dir("/assets", "/pub")
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, http.SseHub.None, vein.VeinExchange(move e) } {
+        std.sys.Fs.make_dir_all("/pub")?
+        std.sys.write_text("/pub/hello.txt", "hello static")?
+        let r = vein.xget("/ping")
+        assert r.status == 200
+        assert r.text() == r#"{"message":"pong"}"#
+        assert r.header("X-Frame-Options") == .Some("DENY")
+        let u = vein.xget("/users/42")
+        assert u.text() == "user:42"
+        let f = vein.xget("/assets/hello.txt")
+        assert f.status == 200
+        assert f.text() == "hello static"
+        let nf = vein.xget("/missing")
+        assert nf.status == 404
+        assert nf.text() == "404 page not found"
+    }
+}
+
+test "exchange layer streams chunks through Outcome.Pull" {
+    let e = vein.new()
+    e.get("/stream", hx_stream)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, http.SseHub.None, vein.VeinExchange(move e) } {
+        let r = vein.xget("/stream")
+        assert r.status == 200
+        assert r.text() == "first second third"
+        assert r.header("Content-Type") == .Some("text/plain; charset=utf-8")
+        assert r.header("X-Streamed") == .Some("yes")
+    }
+}
+
+test "exchange SSE head and middleware rejection" {
+    let e = vein.new()
+    e.sse("/events/:room", hx_sse_room)
+    e.group("/admin") { mut g =>
+        g.basic_auth("admin", "s3cret")
+        g.sse("/events", hx_sse_default)
+    }
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, http.SseHub.None, vein.VeinExchange(move e) } {
+        let r = vein.xget("/events/abc")
+        assert r.status == 200
+        assert r.header("Content-Type") == .Some("text/event-stream")
+        assert r.header("X-Stream") == .Some("yes")
+        let denied = vein.xget("/admin/events")
+        assert denied.status == 401
+        let ok = vein.xrequest("GET", "/admin/events", headers: "Authorization: Basic YWRtaW46czNjcmV0")
+        assert ok.status == 200
+        assert ok.header("Content-Type") == .Some("text/event-stream")
+        assert ok.header("X-Stream") == .Some("default")
+    }
+}
+
+test "exchange websocket route rejects plain requests and unauthorized handshakes" {
+    let e = vein.new()
+    e.websocket("/ws/:room", ws_echo)
+    e.group("/admin") { mut g =>
+        g.basic_auth("admin", "s3cret")
+        g.websocket("/ws", ws_echo)
+    }
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, http.SseHub.None, vein.VeinExchange(move e) } {
+        let plain = vein.xget("/ws/room1")
+        assert plain.status == 400
+        assert plain.text() == "invalid websocket handshake"
+        let denied = vein.xget("/admin/ws")
+        assert denied.status == 401
+    }
+}
+
+/// Builds a routed request for direct `Exchange.handle` tests from raw HTTP/1.1 bytes.
+priv fn route_raw_request(raw: str, router: http.Router) -> Option<http.Request> {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    let parsed: http.Parsed = http.next_request(rx.view_of(), mut scan, rx.len())
+    match parsed {
+        .Whole { req: wire } => {
+            let req: http.Request = http.Request.from_wire(wire, move rx)
+            let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+            let path_off: u64 = req.head.target.off.to_u64()
+            match router.match_bytes(req.head.method, req.path(), mut spans) {
+                .Found { index, param_count } => {
+                    req.route_id = index.to_u32()
+                    req.match_status = 200u16
+                    req.param_count = param_count
+                    for i in 0..param_count.to_u64() {
+                        let sp: http.ParamSpan = spans[i]
+                        req.params[i] = std.bytes.Span { off: (path_off + sp.off.to_u64()).to_u32(), len: sp.len }
+                    }
+                    .Some(req)
+                },
+                _ => {
+                    req.match_status = 404u16
+                    .Some(req)
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
+test "exchange SSE subscribes the connection and vein.publish delivers frames" {
+    let e = vein.new()
+    e.sse("/events/:room", hx_sse_room)
+    e.sse("/events-cfg", hx_sse_cfg)
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([7u8; 16])
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, http.SseHub.MemoryWithKey(key, http.SseHubConfig {}), vein.VeinExchange(move e) } {
+        let router: http.Router = http.compile_exchange()?
+        let raw: str = "GET /events/abc HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let req_opt: Option<http.Request> = route_raw_request(raw, router)
+        let .Some(req) = req_opt else { assert false; return }
+        let conn: http.ConnId = http.ConnId { slot: 3u32, gen: 1u32 }
+        let meta: http.RequestMeta = http.RequestMeta.from_request(req, conn, 7u64, 0u64, http.BodyPlan.Buffer {})
+        let out: http.Outcome = http.Exchange.handle(meta, mut req, http.CompletedBody.Empty)
+        match out {
+            .Sse { head, .. } => {
+                assert head.status == 200u16
+                assert head.headers.get("X-Stream") == .Some("yes")
+                assert head.headers.get("Content-Type") == .Some("text/event-stream; charset=utf-8")
+            },
+            _ => assert false,
+        }
+        assert http.SseHub.subscriber_count("room/abc") == 1u64
+        let n: u64 = vein.publish("room/abc", "update", "hello sse")
+        assert n == 1u64
+        assert vein.publish("room/other", "update", "nobody") == 0u64
+        let deliveries: Vec<http.SseDelivery> = http.SseHub.drain_pending()
+        assert deliveries.len() == 1u64
+        assert deliveries[0].conn == conn
+        assert deliveries[0].frame.event == "update"
+        assert deliveries[0].frame.data == "hello sse"
+
+        // Per-connection SSE settings set by the handler reach the SseConfig.
+        let cfg_raw: str = "GET /events-cfg HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let cfg_opt: Option<http.Request> = route_raw_request(cfg_raw, router)
+        let .Some(cfg_req) = cfg_opt else { assert false; return }
+        let conn2: http.ConnId = http.ConnId { slot: 4u32, gen: 1u32 }
+        let meta2: http.RequestMeta = http.RequestMeta.from_request(cfg_req, conn2, 8u64, 0u64, http.BodyPlan.Buffer {})
+        let out2: http.Outcome = http.Exchange.handle(meta2, mut cfg_req, http.CompletedBody.Empty)
+        match out2 {
+            .Sse { config, .. } => {
+                assert config.heartbeat_ms == 500u64
+                assert config.max_queue_bytes == 4096u64
+            },
+            _ => assert false,
+        }
+        assert http.SseHub.subscriber_count("cfg") == 1u64
+    }
+}
+
+test "exchange websocket handshake negotiates a subprotocol and computes the accept key" {
+    let e = vein.new()
+    e.websocket_protocol("/ws/chat", "chat.v1", ws_echo)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, http.SseHub.None, vein.VeinExchange(move e) } {
+        let router: http.Router = http.compile_exchange()?
+        let key: str = "dGhlIHNhbXBsZSBub25jZQ=="
+        let raw: str = "GET /ws/chat HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: other, chat.v1\r\n\r\n"
+        let req_opt: Option<http.Request> = route_raw_request(raw, router)
+        let .Some(req) = req_opt else { assert false; return }
+        let conn: http.ConnId = http.ConnId { slot: 5u32, gen: 1u32 }
+        let meta: http.RequestMeta = http.RequestMeta.from_request(req, conn, 9u64, 0u64, http.BodyPlan.Buffer {})
+        let out: http.Outcome = http.Exchange.handle(meta, mut req, http.CompletedBody.Empty)
+        match out {
+            .Upgrade { head, .. } => {
+                assert head.status == 101u16
+                assert head.headers.get("Upgrade") == .Some("websocket")
+                assert head.headers.get("Sec-WebSocket-Accept") == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                assert head.headers.get("Sec-WebSocket-Protocol") == .Some("chat.v1")
+            },
+            _ => assert false,
+        }
+        // Without an offered match the subprotocol header is omitted.
+        let raw2: str = "GET /ws/chat HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: other\r\n\r\n"
+        let req2_opt: Option<http.Request> = route_raw_request(raw2, router)
+        let .Some(req2) = req2_opt else { assert false; return }
+        let conn2: http.ConnId = http.ConnId { slot: 6u32, gen: 1u32 }
+        let meta2: http.RequestMeta = http.RequestMeta.from_request(req2, conn2, 10u64, 0u64, http.BodyPlan.Buffer {})
+        let out2: http.Outcome = http.Exchange.handle(meta2, mut req2, http.CompletedBody.Empty)
+        match out2 {
+            .Upgrade { head, .. } => {
+                assert head.status == 101u16
+                assert head.headers.get("Sec-WebSocket-Protocol") is .None
+            },
+            _ => assert false,
+        }
+    }
+}

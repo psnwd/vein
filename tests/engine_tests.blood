@@ -1,0 +1,157 @@
+namespace vein.tests
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Message {
+    pub message: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct User {
+    pub id: str,
+    pub name: str,
+}
+
+pub fn t_ping(mut c: vein.Context) {
+    c.string(200u16, "pong")
+}
+
+pub fn t_json(mut c: vein.Context) {
+    c.json(200u16, Message { message: "pong" })
+}
+
+pub fn t_user(mut c: vein.Context) {
+    c.json(200u16, User { id: c.param("id"), name: c.query_or("name", "anon") })
+}
+
+pub fn t_users_posts(mut c: vein.Context) {
+    let out: str = ""
+    out.push(c.param("uid"))
+    out.push("/")
+    out.push(c.param("pid"))
+    c.string(200u16, out)
+}
+
+pub fn t_files(mut c: vein.Context) {
+    c.string(200u16, "file:${c.param("filepath")}")
+}
+
+pub fn t_created(mut c: vein.Context) {
+    c.json(201u16, Message { message: "created" })
+}
+
+pub fn t_no_content(mut c: vein.Context) {
+    c.no_content()
+}
+
+test "get ping returns text" {
+    let e = vein.new()
+    e.get("/ping", t_ping)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/ping")
+        assert r.status == 200
+        assert r.text() == "pong"
+        assert r.header("Content-Type") == .Some("text/plain; charset=utf-8")
+    }
+}
+
+test "json response encodes typed value" {
+    let e = vein.new()
+    e.get("/ping", t_json)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/ping")
+        assert r.status == 200
+        assert r.text() == r#"{"message":"pong"}"#
+        assert r.header("Content-Type") == .Some("application/json; charset=utf-8")
+    }
+}
+
+test "route params and query are decoded" {
+    let e = vein.new()
+    e.get("/users/:id", t_user)
+    e.get("/users/:uid/posts/:pid", t_users_posts)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/users/42?name=Ada%20Lovelace")
+        assert r.status == 200
+        let u: Option<User> = r.json<User>()
+        assert u == .Some(User { id: "42", name: "Ada Lovelace" })
+        let r2 = vein.get("/users/7/posts/9")
+        assert r2.text() == "7/9"
+        let r3 = vein.get("/users/7/posts/9?name=x")
+        assert r3.text() == "7/9"
+    }
+}
+
+test "wildcard catch-all captures the rest of the path" {
+    let e = vein.new()
+    e.get("/files/*filepath", t_files)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/files/a/b/c.txt")
+        assert r.status == 200
+        assert r.text() == "file:a/b/c.txt"
+    }
+}
+
+test "unknown route answers 404" {
+    let e = vein.new()
+    e.get("/ping", t_ping)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/nope")
+        assert r.status == 404
+        assert r.text() == "404 page not found"
+    }
+}
+
+test "wrong method answers 404 by default and 405 when enabled" {
+    let e1 = vein.new()
+    e1.get("/ping", t_ping)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e1) } {
+        let r = vein.request("POST", "/ping")
+        assert r.status == 404
+    }
+    let e2 = vein.new()
+    e2.set_handle_method_not_allowed(true)
+    e2.get("/ping", t_ping)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e2) } {
+        let r = vein.request("POST", "/ping")
+        assert r.status == 405
+        assert r.header("Allow") == .Some("GET, HEAD")
+        assert r.text() == "405 method not allowed"
+    }
+}
+
+test "post json binding succeeds and fails cleanly" {
+    let e = vein.new()
+    e.post("/echo", t_echo)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let ok = vein.post_json("/echo", r#"{"text":"hello"}"#)
+        assert ok.status == 200
+        assert ok.text() == r#"{"message":"hello"}"#
+        let bad = vein.post_json("/echo", r#"{"text": 5}"#)
+        assert bad.status == 400
+        assert bad.text() == r#"{"error":"invalid JSON body"}"#
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EchoIn {
+    pub text: str,
+}
+
+pub fn t_echo(mut c: vein.Context) {
+    let .Some(input) = c.bind_json<EchoIn>() else { return }
+    c.json(200u16, Message { message: input.text })
+}
+
+test "status and header helpers" {
+    let e = vein.new()
+    e.post("/items", t_created)
+    e.delete("/items/:id", t_no_content)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request("POST", "/items")
+        assert r.status == 201
+        assert r.text() == r#"{"message":"created"}"#
+        let d = vein.request("DELETE", "/items/1")
+        assert d.status == 204
+        assert d.body.len() == 0
+    }
+}

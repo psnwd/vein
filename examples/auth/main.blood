@@ -1,0 +1,135 @@
+namespace vein.examples.auth
+
+// Authentication example: a Basic-auth group, a Bearer-token middleware, an API-key middleware,
+// and a login endpoint that trades credentials for a token.
+//
+// Run from the workspace root with `blood run examples/auth/main.blood` (PORT overrides :8080), then:
+//   curl http://localhost:8080/public
+//   curl -u admin:s3cret http://localhost:8080/admin/stats
+//   curl -X POST http://localhost:8080/login -H 'Content-Type: application/json' \
+//        -d '{"username":"ada","password":"lovelace"}'
+//   curl http://localhost:8080/me -H 'Authorization: Bearer token-ada'
+//   curl http://localhost:8080/secret -H 'X-Api-Key: key-42'
+//
+// The token format and in-code accounts are demonstration only; see examples/sessions/main.blood for
+// cookie sessions and the middleware/ folder for production-oriented helpers.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LoginRequest {
+    pub username: str,
+    pub password: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LoginReply {
+    pub token: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ErrorBody {
+    pub error: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WhoAmI {
+    pub user: str,
+}
+
+const API_KEY: str = "key-42"
+
+priv fn password_for(username: str) -> str {
+    if username == "ada" { "lovelace" } else if username == "admin" { "s3cret" } else { "" }
+}
+
+priv fn user_for_token(token: str) -> str {
+    if token.starts_with("token-") { token[6u64..].clone() } else { "" }
+}
+
+/// Middleware: requires `Authorization: Bearer token-<user>` and stores the user in the request.
+pub fn require_bearer(mut c: vein.Context) {
+    let header: str = c.get_header("Authorization")
+    if !header.starts_with("Bearer ") {
+        c.abort_with_json(401u16, ErrorBody { error: "bearer token required" })
+        return
+    }
+    let token: str = header[7u64..].trim().clone()
+    let user: str = user_for_token(token)
+    if user.len() == 0u64 {
+        c.abort_with_json(401u16, ErrorBody { error: "invalid token" })
+        return
+    }
+    c.set("user", user)
+    c.next()
+}
+
+/// Middleware: requires `X-Api-Key: key-42` and stores `"service"` as the caller.
+pub fn require_api_key(mut c: vein.Context) {
+    if c.get_header("X-Api-Key") == API_KEY {
+        c.set("user", "service")
+        c.next()
+    } else {
+        c.abort_with_json(401u16, ErrorBody { error: "invalid API key" })
+    }
+}
+
+pub fn public_info(mut c: vein.Context) {
+    c.string(200u16, "anyone can read this\n")
+}
+
+/// `POST /login` with `{"username": "...", "password": "..."}` returns `{"token": "token-<user>"}`.
+pub fn login(mut c: vein.Context) {
+    let .Some(input) = c.bind_json<LoginRequest>() else { return }
+    let expected: str = password_for(input.username)
+    if expected.len() == 0u64 || !(input.password == expected) {
+        c.abort_with_json(401u16, ErrorBody { error: "invalid credentials" })
+        return
+    }
+    c.json(200u16, LoginReply { token: "token-${input.username}" })
+}
+
+/// `GET /admin/stats` has Basic auth (`admin` / `s3cret`) from its group; `basic_auth` stores the
+/// authenticated username under the `"user"` context key.
+pub fn admin_stats(mut c: vein.Context) {
+    let user: str = c.must_get("user")
+    c.json(200u16, WhoAmI { user })
+}
+
+pub fn me(mut c: vein.Context) {
+    let user: str = c.must_get("user")
+    c.json(200u16, WhoAmI { user })
+}
+
+pub fn secret(mut c: vein.Context) {
+    let user: str = c.must_get("user")
+    c.string(200u16, "secret payload for $user\n")
+}
+
+pub fn app() -> vein.Engine {
+    let e = vein.new()
+    e.use(vein.logger)
+    e.get("/public", public_info)
+    e.post("/login", login)
+    e.group("/admin") { mut g =>
+        g.basic_auth("admin", "s3cret")
+        g.get("/stats", admin_stats)
+    }
+    e.handle("GET", "/me", [require_bearer, me])
+    e.handle("GET", "/secret", [require_api_key, secret])
+    e
+}
+
+pub fn main() -> u8 {
+    let e = app()
+    provide { std.sys.Host } {
+        let port: str = std.sys.Env.var("PORT") ?? ":8080"
+        let result: Result<(), vein.Error> = try vein.run(move e, port)
+        match result {
+            .Ok(_) => 0,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("vein auth: $err")
+                1
+            },
+        }
+    }
+}
+

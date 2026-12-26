@@ -1,0 +1,302 @@
+namespace vein.examples.notes_api
+
+// A production-shaped JSON API built entirely with vein's integrated pieces:
+//   - typed extractors (vein.BearerToken, vein.Query, vein.Uri, vein.Validated<NewNote>)
+//   - typed rejections (401 challenge, 404 catcher, 422 validation fields)
+//   - lifecycle startup hook + JSON-backed typed engine state (e.manage / c.managed)
+//   - middleware stack: request id, structured access log, secure headers, CORS, gzip,
+//     body limit, rate limit, Prometheus metrics, OpenTelemetry tracing
+//   - content negotiation (application/json vs text/plain) and graceful shutdown on signals
+//
+// Run from the `vein` package root:
+//   blood run vein.examples.notes_api.main          (PORT overrides :8080)
+//   curl http://localhost:8080/health
+//   curl -H 'Authorization: Bearer demo-token' -H 'Content-Type: application/json' \
+//        -d '{"title":"buy milk","body":"2%","tags":["home"]}' http://localhost:8080/notes
+//   curl http://localhost:8080/notes?tag=home&limit=10&offset=0
+//   curl http://localhost:8080/notes?tag=home -H 'Accept: text/plain'
+//   curl -X PATCH http://localhost:8080/notes/1 -H 'Authorization: Bearer demo-token' \
+//        -H 'Content-Type: application/json' -d '{"done":true}'
+//   curl -X DELETE http://localhost:8080/notes/1 -H 'Authorization: Bearer demo-token'
+//   curl http://localhost:8080/metrics
+//
+// The demo token is checked by `require_auth`; swap it for a lookup in your user store or
+// `e.jwt_auth(...)` / `e.api_keys(...)` as needed.
+
+const API_TOKEN: str = "demo-token"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Note {
+    pub id: u64,
+    pub title: str,
+    pub body: str,
+    pub tags: Vec<str>,
+    pub done: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct NotesState {
+    pub notes: Vec<Note>,
+    pub next_id: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct NoteList {
+    pub items: Vec<Note>,
+    pub total: u64,
+    pub limit: u64,
+    pub offset: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Health {
+    pub status: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ErrorBody {
+    pub error: str,
+    pub status: u16,
+    pub path: str,
+}
+
+@derive(std.Json, std.Eq, std.Show, http.Query)
+pub struct PageQuery {
+    pub limit: u64 = 20u64,
+    pub offset: u64 = 0u64,
+    pub tag: str = "",
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show, http.Query)
+pub struct NoteId {
+    pub id: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct NewNote {
+    @vein.Validate(required, min_len: 1, max_len: 120) pub title: str,
+    @vein.Validate(max_len: 2000) pub body: str = "",
+    @vein.Validate(max_len: 8) pub tags: Vec<str> = [],
+    pub done: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct UpdateNote {
+    @vein.Validate(min_len: 1, max_len: 120) pub title: Option<str> = .None,
+    @vein.Validate(max_len: 2000) pub body: Option<str> = .None,
+    pub tags: Option<Vec<str>> = .None,
+    pub done: Option<bool> = .None,
+}
+
+priv fn state_key() -> str {
+    "notes.state"
+}
+
+priv fn default_state() -> NotesState {
+    NotesState { notes: [], next_id: 1u64 }
+}
+
+/// Startup hook: seeds typed engine state once when the serving layer starts.
+pub fn seed_notes(mut l: vein.Lifecycle) {
+    if l.get<NotesState>(state_key()) is .None {
+        l.set(state_key(), default_state())
+    }
+}
+
+priv fn load_state(c: vein.Context) -> NotesState {
+    c.managed<NotesState>(state_key()) ?? default_state()
+}
+
+priv fn save_state(mut c: vein.Context, state: NotesState) {
+    c.set_managed(state_key(), state)
+}
+
+priv fn has_tag(tags: Vec<str>, tag: str) -> bool {
+    for t in tags {
+        if t == tag { return true }
+    }
+    false
+}
+
+/// Middleware guard: requires `Authorization: Bearer demo-token`, rejecting with a typed
+/// rejection (401 + `WWW-Authenticate: Bearer`) on missing/invalid credentials.
+pub fn require_auth(mut c: vein.Context) {
+    let .Some(bearer) = c.extract<vein.BearerToken>() else { return }
+    if bearer.token != API_TOKEN {
+        c.reject(vein.Rejection.unauthorized("invalid api token").with_header("WWW-Authenticate", "Bearer"))
+        return
+    }
+    c.set("user", "ada")
+    c.next()
+}
+
+pub fn health(mut c: vein.Context) {
+    c.json(200u16, Health { status: "ok" })
+}
+
+/// 404 catcher: turns every unmatched route (and `Rejection.not_found`) into one JSON shape.
+pub fn catcher_not_found(mut c: vein.Context) {
+    c.json(404u16, ErrorBody {
+        error: "not found",
+        status: c.catcher_status(),
+        path: c.full_path(),
+    })
+}
+
+/// `GET /notes?limit=&offset=&tag=` — paginated/filterable list with content negotiation.
+pub fn list_notes(mut c: vein.Context) {
+    let .Some(q) = c.extract<vein.Query<PageQuery>>() else { return }
+    let limit: u64 = q.value.limit
+    if limit == 0u64 || limit > 100u64 {
+        c.reject(vein.Rejection.bad_request("limit must be between 1 and 100"))
+        return
+    }
+    let state: NotesState = load_state(c)
+    let filtered: Vec<Note> = []
+    for note in state.notes {
+        if q.value.tag.len() > 0u64 && !has_tag(note.tags, q.value.tag) { continue }
+        filtered.push(note.clone())
+    }
+    let total: u64 = filtered.len()
+    let start: u64 = std.num.min<u64>(q.value.offset, total)
+    let end: u64 = std.num.min<u64>(start + limit, total)
+    let page: Vec<Note> = []
+    for i in start..end {
+        page.push(filtered[i].clone())
+    }
+    let format: str = c.negotiate(["application/json", "text/plain"]) ?? "application/json"
+    if format == "text/plain" {
+        let text: str = ""
+        for note in page {
+            text.push("${note.id}\t${note.title}\t${note.done}\n")
+        }
+        c.string(200u16, text)
+        return
+    }
+    c.json(200u16, NoteList { items: move page, total, limit, offset: q.value.offset })
+}
+
+/// `POST /notes` — authenticated, validated JSON body -> `201` with the created note.
+pub fn create_note(mut c: vein.Context) {
+    let .Some(input) = c.extract_body<vein.Validated<NewNote>>() else { return }
+    let title: str = input.value.title.trim().clone()
+    if title.len() == 0u64 {
+        c.reject(vein.Rejection.unprocessable("validation failed").with_field("title", "must not be blank"))
+        return
+    }
+    let state: NotesState = load_state(c)
+    let id: u64 = state.next_id
+    let note: Note = Note {
+        id,
+        title,
+        body: input.value.body.clone(),
+        tags: input.value.tags.clone(),
+        done: input.value.done,
+    }
+    state.notes.push(note.clone())
+    state.next_id = id + 1u64
+    save_state(mut c, state)
+    c.json(201u16, note)
+}
+
+/// `GET /notes/:id` — typed route parameter; missing note rejects `404` (rendered by the catcher).
+pub fn get_note(mut c: vein.Context) {
+    let .Some(ids) = c.extract<vein.Uri<NoteId>>() else { return }
+    let state: NotesState = load_state(c)
+    for note in state.notes {
+        if note.id == ids.value.id {
+            c.json(200u16, note.clone())
+            return
+        }
+    }
+    c.reject(vein.Rejection.not_found("note not found"))
+}
+
+/// `PATCH /notes/:id` — partial validated update; keeps existing fields when omitted.
+pub fn update_note(mut c: vein.Context) {
+    let .Some(ids) = c.extract<vein.Uri<NoteId>>() else { return }
+    let .Some(input) = c.extract_body<vein.Validated<UpdateNote>>() else { return }
+    let state: NotesState = load_state(c)
+    for note in mut state.notes {
+        if note.id != ids.value.id { continue }
+        if input.value.title is .Some(raw_title) {
+            let title: str = raw_title.trim().clone()
+            if title.len() == 0u64 {
+                c.reject(vein.Rejection.unprocessable("validation failed").with_field("title", "must not be blank"))
+                return
+            }
+            note.title = title
+        }
+        if input.value.body is .Some(body) { note.body = body }
+        if input.value.tags is .Some(tags) { note.tags = tags }
+        if input.value.done is .Some(done) { note.done = done }
+        let updated: Note = note.clone()
+        save_state(mut c, state)
+        c.json(200u16, updated)
+        return
+    }
+    c.reject(vein.Rejection.not_found("note not found"))
+}
+
+/// `DELETE /notes/:id` — `204 No Content`, or `404` when the id does not exist.
+pub fn delete_note(mut c: vein.Context) {
+    let .Some(ids) = c.extract<vein.Uri<NoteId>>() else { return }
+    let state: NotesState = load_state(c)
+    let kept: Vec<Note> = []
+    let found: bool = false
+    for note in state.notes {
+        if note.id == ids.value.id {
+            found = true
+        } else {
+            kept.push(note.clone())
+        }
+    }
+    if !found {
+        c.reject(vein.Rejection.not_found("note not found"))
+        return
+    }
+    state.notes = move kept
+    save_state(mut c, state)
+    c.no_content()
+}
+
+/// Builds the engine (used by `main` and the in-memory tests).
+pub fn app() -> vein.Engine {
+    let e = vein.new()
+    e.on_startup(seed_notes)
+    e.request_id()
+    e.structured_logger()
+    e.secure_headers()
+    e.cors("*")
+    e.gzip()
+    e.body_limit(131_072u64)
+    e.rate_limit(200u64, 400u64)
+    e.metrics("/metrics")
+    e.tracing("notes-api")
+    e.catcher(404u16, catcher_not_found)
+    e.get("/health", health)
+    e.get("/notes", list_notes)
+    e.handle("POST", "/notes", [require_auth, create_note])
+    e.get("/notes/:id", get_note)
+    e.handle("PATCH", "/notes/:id", [require_auth, update_note])
+    e.handle("DELETE", "/notes/:id", [require_auth, delete_note])
+    e
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let e: vein.Engine = app()
+        e.apply_env_config()
+        let port: str = std.sys.Env.var("PORT") ?? ":8080"
+        let result: Result<(), vein.Error> = try vein.run_on_signals(move e, port)
+        match result {
+            .Ok(_) => 0,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("vein notes_api: $err")
+                1
+            },
+        }
+    }
+}
+
+

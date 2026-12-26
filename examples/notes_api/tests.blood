@@ -1,0 +1,116 @@
+namespace vein.examples.notes_api.tests
+
+// In-memory tests for the notes API example: auth guard, validation/rejections, CRUD,
+// pagination/tag filtering, content negotiation, 404 catcher and observability middleware.
+
+priv fn auth_json() -> str {
+    "Authorization: Bearer demo-token\r\nContent-Type: application/json"
+}
+
+test "notes api: health, auth guard and typed rejections" {
+    let e = vein.examples.notes_api.app()
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let health = vein.get("/health")
+        assert health.status == 200
+        assert health.text() == r#"{"status":"ok"}"#
+        assert health.header("X-Request-Id") is .Some(_)
+        assert health.header("X-Content-Type-Options") == .Some("nosniff")
+        assert health.header("X-Frame-Options") == .Some("DENY")
+
+        let missing = vein.post_json("/notes", r#"{"title":"x"}"#)
+        assert missing.status == 401
+        assert missing.header("WWW-Authenticate") == .Some("Bearer")
+        assert missing.text() == r#"{"error":"missing bearer token"}"#
+
+        let wrong = vein.request("POST", "/notes",
+            headers: "Authorization: Bearer nope\r\nContent-Type: application/json",
+            body: r#"{"title":"x"}"#)
+        assert wrong.status == 401
+        assert wrong.header("WWW-Authenticate") == .Some("Bearer")
+        assert wrong.text() == r#"{"error":"invalid api token"}"#
+
+        let invalid = vein.request("POST", "/notes", headers: auth_json(), body: r#"{"title":""}"#)
+        assert invalid.status == 422
+        let invalid_text: str = invalid.text()
+        assert invalid_text.contains("validation failed")
+        assert invalid_text.contains("\"field\":\"title\"")
+        assert invalid_text.contains("is required")
+        assert invalid_text.contains("length is out of range")
+
+        let too_many_tags = vein.request("POST", "/notes", headers: auth_json(),
+            body: r#"{"title":"ok","tags":["1","2","3","4","5","6","7","8","9"]}"#)
+        assert too_many_tags.status == 422
+        assert too_many_tags.text().contains("\"field\":\"tags\"")
+
+        let bad_json = vein.request("POST", "/notes", headers: auth_json(), body: r#"{"title":"#)
+        assert bad_json.status == 400
+        assert bad_json.text() == r#"{"error":"invalid JSON body"}"#
+    }
+}
+
+test "notes api: CRUD, pagination, tag filter, negotiation, catcher and metrics" {
+    let e = vein.examples.notes_api.app()
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let created = vein.request("POST", "/notes", headers: auth_json(),
+            body: r#"{"title":" buy milk ","body":"2%","tags":["home","shopping"]}"#)
+        assert created.status == 201
+        assert created.text() == r#"{"id":1,"title":"buy milk","body":"2%","tags":["home","shopping"],"done":false}"#
+
+        let second = vein.request("POST", "/notes", headers: auth_json(),
+            body: r#"{"title":"ship it","tags":["work"],"done":true}"#)
+        assert second.status == 201
+        assert second.text() == r#"{"id":2,"title":"ship it","body":"","tags":["work"],"done":true}"#
+
+        let all = vein.get("/notes")
+        assert all.status == 200
+        assert all.text() == r#"{"items":[{"id":1,"title":"buy milk","body":"2%","tags":["home","shopping"],"done":false},{"id":2,"title":"ship it","body":"","tags":["work"],"done":true}],"total":2,"limit":20,"offset":0}"#
+
+        let page = vein.get("/notes?limit=1&offset=1")
+        assert page.text() == r#"{"items":[{"id":2,"title":"ship it","body":"","tags":["work"],"done":true}],"total":2,"limit":1,"offset":1}"#
+
+        let tagged = vein.get("/notes?tag=home")
+        assert tagged.text() == r#"{"items":[{"id":1,"title":"buy milk","body":"2%","tags":["home","shopping"],"done":false}],"total":1,"limit":20,"offset":0}"#
+
+        let as_text = vein.request("GET", "/notes?tag=home", headers: "Accept: text/plain")
+        assert as_text.status == 200
+        assert as_text.text() == "1\tbuy milk\tfalse\n"
+
+        let bad_limit = vein.get("/notes?limit=0")
+        assert bad_limit.status == 400
+        assert bad_limit.text() == r#"{"error":"limit must be between 1 and 100"}"#
+
+        let bad_query = vein.get("/notes?limit=abc")
+        assert bad_query.status == 400
+        assert bad_query.text() == r#"{"error":"invalid query"}"#
+
+        let one = vein.get("/notes/1")
+        assert one.status == 200
+        assert one.text() == r#"{"id":1,"title":"buy milk","body":"2%","tags":["home","shopping"],"done":false}"#
+        let missing = vein.get("/notes/999")
+        assert missing.status == 404
+        assert missing.text() == r#"{"error":"not found","status":404,"path":"/notes/999"}"#
+        let bad_id = vein.get("/notes/abc")
+        assert bad_id.status == 400
+        assert bad_id.text() == r#"{"error":"invalid uri"}"#
+
+        let patched = vein.request("PATCH", "/notes/1", headers: auth_json(),
+            body: r#"{"done":true,"title":"buy oat milk"}"#)
+        assert patched.status == 200
+        assert patched.text() == r#"{"id":1,"title":"buy oat milk","body":"2%","tags":["home","shopping"],"done":true}"#
+        let patched_missing = vein.request("PATCH", "/notes/999", headers: auth_json(), body: r#"{"done":true}"#)
+        assert patched_missing.status == 404
+        assert patched_missing.text() == r#"{"error":"not found","status":404,"path":"/notes/999"}"#
+
+        let deleted = vein.request("DELETE", "/notes/2", headers: "Authorization: Bearer demo-token")
+        assert deleted.status == 204
+        let after_delete = vein.get("/notes")
+        assert after_delete.text() == r#"{"items":[{"id":1,"title":"buy oat milk","body":"2%","tags":["home","shopping"],"done":true}],"total":1,"limit":20,"offset":0}"#
+        let delete_missing = vein.request("DELETE", "/notes/2", headers: "Authorization: Bearer demo-token")
+        assert delete_missing.status == 404
+
+        let metrics = vein.get("/metrics")
+        assert metrics.status == 200
+        assert metrics.text().contains("http_requests_total")
+        assert metrics.text().contains("method=\"GET\"")
+    }
+}

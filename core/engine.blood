@@ -1,0 +1,521 @@
+/// The `Engine`: a Gin-style router with groups, middleware chains, 404/405 handlers, and the
+/// shared JSON-backed application state store.
+namespace vein
+
+/// Route-config key holding the host pattern set by `Engine.host` (snapshotted per route).
+priv const HOST_CFG_KEY: str = "vein.route.host";
+
+/// Engine-wide key/value state shared across requests. Values are stored as JSON text by
+/// `Context.store_set` and decoded by `Context.store_get`.
+pub struct Store {
+    priv slots: Map<str, str>,
+    /// Set by any store mutation; cleared by a successful snapshot flush (`Engine.set_store_file`).
+    priv dirty: bool = false,
+    /// WebSocket text broadcasts queued by `Context.ws_broadcast` / `WsConn.broadcast`.
+    priv ws_outbox: Vec<WsBroadcast> = [],
+    /// SSE events queued by cron callbacks (`CronTask.publish_event`); drained by the layer.
+    priv cron_outbox: Vec<PublishedEvent> = [],
+}
+
+/// One registered route.
+pub struct Route {
+    pub method: http.Method,
+    /// Gin-style pattern, e.g. `"/users/:id"`.
+    pub path: str,
+    /// Pattern translated for `pkg/http`'s router, e.g. `"/users/{id}"`.
+    pub router_path: str,
+    /// Parameter names from `:name` and `*name` segments, in capture order.
+    pub params: Vec<str>,
+    /// Middleware (snapshotted at registration time) followed by the route handler(s).
+    pub handlers: Vec<fn(mut Context) -> ()>,
+    /// Route kind for the Exchange layer: `.Reply` (normal), `.Sse` (`Engine.sse`) or
+    /// `.Upgrade` (`Engine.websocket`). The `VeinApp` layer treats every route as `.Reply`.
+    pub kind: http.RouteKind = .Reply,
+    /// WebSocket message handler for `.Upgrade` routes.
+    priv ws_handler: Option<fn(mut WsConn) -> ()> = .None,
+    /// Subprotocol to select from `Sec-WebSocket-Protocol` for `.Upgrade` routes (`""` = none).
+    priv ws_protocol: str = "",
+    priv config: Map<str, str>,
+    /// Filesystem root for a static-file route (`Engine.static_dir` / `Engine.static_file`).
+    priv static_root: Option<str> = .None,
+    /// URL prefix stripped from the request path before resolving a file under `static_root`.
+    priv static_prefix: str = "",
+    /// Fixed relative path for a single-file route (empty for directory mounts).
+    priv static_raw: str = "",
+    /// Route name for `Engine.url` / `Engine.url_with` URL building (`""` = unnamed).
+    pub name: str = "",
+    /// Free-form route description (`Engine.describe_route`).
+    pub summary: str = "",
+    /// Typed / regex constraints from `:name<constraint>` segments, keyed by parameter name.
+    pub constraints: Vec<(str, str)> = [],
+    /// Producer for a lazily streamed route (`Engine.route_stream` / `Engine.get_stream`).
+    priv producer: Option<fn(u64, mut StreamSink) -> bool> = .None,
+    /// HTTP status for a producer route's response head (default `200`).
+    priv producer_status: u16 = 200u16,
+    /// Default `Content-Type` for a producer route (`""` leaves it unset).
+    priv producer_content_type: str = "",
+}
+
+/// Public description of a registered route (from `Engine.route_list` / `Engine.route_info`).
+@derive(std.Eq, std.Show)
+pub struct RouteInfo {
+    pub method: str,
+    pub path: str,
+    /// `"reply"`, `"sse"` or `"websocket"`.
+    pub kind: str = "reply",
+    /// Name registered for URL building (`""` when unnamed).
+    pub name: str = "",
+    /// Host pattern from `Engine.host` (`""` matches every host).
+    pub host: str = "",
+    /// Description set with `Engine.describe_route`.
+    pub summary: str = "",
+    /// Parameter names in capture order.
+    pub params: Vec<str> = [],
+    /// `(name, constraint)` pairs from `:name<constraint>` segments.
+    pub constraints: Vec<(str, str)> = [],
+}
+
+/// The vein router. Create with `vein.new()` (no middleware) or `vein.default()` (with the
+/// access logger), register routes, then serve with `engine.run(addr)` or drive in tests through
+/// the `VeinApp` layer.
+pub struct Engine {
+    priv route_table: Vec<Route>,
+    priv middleware: Vec<fn(mut Context) -> ()>,
+    priv prefix: str = "",
+    priv saved_prefix: Vec<str>,
+    priv saved_mw: Vec<u64>,
+    priv saved_cfg: Vec<Map<str, str>>,
+    priv no_route_handlers: Vec<fn(mut Context) -> ()>,
+    priv no_method_handlers: Vec<fn(mut Context) -> ()>,
+    priv store: std.sync.Shared<std.sync.Mutex<Store>>,
+    priv shutdown: std.sync.Shared<std.sync.Mutex<ShutdownFlag>>,
+    priv telemetry: std.sync.Shared<std.sync.Mutex<TelemetryState>>,
+    priv server_cfg: ServerConfig = ServerConfig {},
+    priv cfg: Map<str, str>,
+    priv method_not_allowed: bool = false,
+    priv max_body_bytes: u64 = 0u64,
+    priv redirect_trailing_slash: bool = false,
+    priv redirect_fixed_path: bool = false,
+    priv ws_max_message: u64 = 1_048_576u64,
+    /// Proxy lane configuration for `Engine.run_exchange*` (`None` uses the proxy default).
+    priv pipe_config: Option<http.PipeConfig> = .None,
+    /// Status-code error catchers registered with `Engine.catcher` (`(status, handler)`).
+    priv status_catchers: Vec<(u16, fn(mut Context) -> ())>,
+    /// Fallback error catcher registered with `Engine.catcher_default`.
+    priv default_catcher: Option<fn(mut Context) -> ()>,
+    /// Hooks run once when a serving layer starts / stops (`Engine.on_startup` / `on_shutdown`).
+    priv startup_hooks: Vec<fn(mut Lifecycle)>,
+    priv shutdown_hooks: Vec<fn(mut Lifecycle)>,
+    /// Optional snapshot file for the store (`Engine.set_store_file`; "" = off).
+    priv store_file: str = "",
+    /// Whether mutating requests also flush the snapshot file (`Engine.set_store_autosave`).
+    priv store_autosave: bool = false,
+    /// Registered cron jobs (`Engine.cron` / `cron_job`) and their next-fire state.
+    priv cron_jobs: Vec<CronEntry>,
+    priv cron: std.sync.Shared<std.sync.Mutex<CronState>>,
+}
+
+/// Creates an engine with no middleware.
+pub fn Engine.new() -> Engine {
+    Engine {
+        route_table: [],
+        middleware: [],
+        prefix: "",
+        saved_prefix: [],
+        saved_mw: [],
+        saved_cfg: [],
+        no_route_handlers: [],
+        no_method_handlers: [],
+        store: std.sync.Shared.new_mutex<Store>(Store { slots: Map.new() }),
+        shutdown: std.sync.Shared.new_mutex<ShutdownFlag>(ShutdownFlag { requested: false }),
+        telemetry: std.sync.Shared.new_mutex<TelemetryState>(new_telemetry_state()),
+        cron_jobs: [],
+        cron: std.sync.Shared.new_mutex<CronState>(CronState { next: [] }),
+        server_cfg: ServerConfig {},
+        cfg: Map.new(),
+        method_not_allowed: false,
+        max_body_bytes: 0u64,
+        redirect_trailing_slash: false,
+        redirect_fixed_path: false,
+        ws_max_message: 1_048_576u64,
+        pipe_config: .None,
+        status_catchers: [],
+        default_catcher: .None,
+        startup_hooks: [],
+        shutdown_hooks: [],
+    }
+}
+
+/// `Engine.new()`, callable as `vein.new()`.
+pub fn new() -> Engine {
+    Engine.new()
+}
+
+/// Creates an engine with the access logger middleware installed (`vein.logger`).
+/// (Blood has no recoverable panics, so Gin's `Recovery` middleware has no vein counterpart;
+/// invalid request data is answered with `4xx` responses by the helpers instead of trapping.)
+pub fn Engine.default() -> Engine {
+    let e: Engine = Engine.new()
+    e.use(logger)
+    e
+}
+
+/// `Engine.default()`, callable as `vein.default()`.
+pub fn default() -> Engine {
+    Engine.default()
+}
+
+priv fn add_route(mut e: Engine, method: http.Method, path: str, hs: [fn(mut Context) -> ()]) {
+    add_route_kind(mut e, method, path, hs, .Reply, .None)
+}
+
+priv fn add_route_kind(
+    mut e: Engine,
+    method: http.Method,
+    path: str,
+    hs: [fn(mut Context) -> ()],
+    kind: http.RouteKind,
+    ws_h: Option<fn(mut WsConn) -> ()>,
+    ws_proto: str = "",
+) {
+    let full: str = join_paths(e.prefix, path)
+    let chain: Vec<fn(mut Context) -> ()> = []
+    for mw in e.middleware { chain.push(mw) }
+    for h in hs { chain.push(h) }
+    let r: Route = Route {
+        method,
+        path: full.clone(),
+        router_path: to_router_pattern(full),
+        params: parse_param_names(full),
+        handlers: move chain,
+        kind,
+        ws_handler: ws_h,
+        ws_protocol: ws_proto.clone(),
+        config: e.cfg.clone(),
+        constraints: parse_param_constraints(full),
+    }
+    e.route_table.push(move r)
+}
+
+/// Placeholder final handler for WebSocket routes; the real work happens in the upgrade session.
+priv fn ws_noop(mut _c: Context) {
+}
+
+/// Registers a Server-Sent Events route, served by the `VeinExchange` layer
+/// (`Engine.run_exchange`). On each connection the current middleware stack and `h` run once;
+/// if the chain is aborted or answers a non-`200` status that response is returned as usual.
+/// Otherwise the connection becomes a live `text/event-stream` subscribed to the topic chosen
+/// with `Context.sse_topic` (default: the route pattern, e.g. `"/events/:room"` — usually you
+/// want `c.sse_topic("room/$room")`). Publish events with `vein.publish(topic, event, data)`.
+/// Headers set on `c` (for example `Set-Cookie` or `X-Stream`) are copied onto the stream head.
+///
+///     e.sse("/events/:room", func)   // func: c.sse_topic("room/${c.param("room")}")
+pub fn Engine.sse(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    add_route_kind(mut e, http.Method.Get, path, [h], .Sse, .None)
+}
+
+/// Registers a WebSocket route, served by the `VeinExchange` layer (`Engine.run_exchange`).
+/// Current middleware runs during the HTTP handshake and may reject the upgrade by aborting
+/// (`basic_auth` answers `401`, for example). On success the connection is upgraded with
+/// `101 Switching Protocols` and `h` is called with a `WsConn` for the `Open` event and then
+/// once for each complete text or binary message until the close handshake completes.
+///
+///     e.websocket("/ws/chat/:room", chat_session)
+pub fn Engine.websocket(mut e: Engine, path: str, h: fn(mut WsConn) -> ()) {
+    add_route_kind(mut e, http.Method.Get, path, [ws_noop], .Upgrade, .Some(h))
+}
+
+/// Like `Engine.websocket`, negotiating the WebSocket subprotocol `protocol`: when the client
+/// offers it in `Sec-WebSocket-Protocol` (comma-separated list), the `101` handshake response
+/// includes `Sec-WebSocket-Protocol: <protocol>`; otherwise the handshake proceeds without a
+/// selected subprotocol.
+///
+///     e.websocket_protocol("/ws/chat", "chat.v1", chat_session)
+pub fn Engine.websocket_protocol(mut e: Engine, path: str, protocol: str, h: fn(mut WsConn) -> ()) {
+    add_route_kind(mut e, http.Method.Get, path, [ws_noop], .Upgrade, .Some(h), protocol)
+}
+
+/// Sets the largest WebSocket message (frame payload) accepted by `Engine.websocket` sessions;
+/// larger messages close the connection with status `1009`. Defaults to 1 MiB.
+pub fn Engine.set_websocket_max_message(mut e: Engine, bytes: u64) {
+    e.ws_max_message = bytes
+}
+
+/// Whether `set_handle_method_not_allowed(true)` is currently enabled.
+pub fn Engine.method_not_allowed_enabled(e: Engine) -> bool {
+    e.method_not_allowed
+}
+
+/// Registers `method` (any case: `"GET"`, `"post"`, ...) on `path` with the handler chain `hs`
+/// (middlewares first, final handler last). The chain is appended after the engine's current
+/// middleware stack.
+pub fn Engine.handle(mut e: Engine, method: str, path: str, hs: [fn(mut Context) -> ()]) {
+    match method_from_name(method) {
+        .Some(m) => add_route(mut e, m, path, hs),
+        .None => (),
+    }
+}
+
+/// Registers `h` for `GET path`.
+pub fn Engine.get(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    add_route(mut e, http.Method.Get, path, [h])
+}
+
+/// Registers `h` for `POST path`.
+pub fn Engine.post(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    add_route(mut e, http.Method.Post, path, [h])
+}
+
+/// Registers `h` for `PUT path`.
+pub fn Engine.put(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    add_route(mut e, http.Method.Put, path, [h])
+}
+
+/// Registers `h` for `PATCH path`.
+pub fn Engine.patch(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    add_route(mut e, http.Method.Patch, path, [h])
+}
+
+/// Registers `h` for `DELETE path`.
+pub fn Engine.delete(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    add_route(mut e, http.Method.Delete, path, [h])
+}
+
+/// Registers `h` for `OPTIONS path`.
+pub fn Engine.options(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    add_route(mut e, http.Method.Options, path, [h])
+}
+
+/// Registers `h` for `HEAD path`.
+pub fn Engine.head(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    add_route(mut e, http.Method.Head, path, [h])
+}
+
+/// Registers `h` for `TRACE path`.
+pub fn Engine.trace(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    add_route(mut e, http.Method.Trace, path, [h])
+}
+
+/// Registers `h` for `CONNECT path`.
+pub fn Engine.connect(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    add_route(mut e, http.Method.Connect, path, [h])
+}
+
+/// Registers `h` for every standard method (GET, POST, PUT, PATCH, HEAD, OPTIONS, DELETE, TRACE,
+/// CONNECT) on `path`.
+pub fn Engine.any(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    add_route(mut e, http.Method.Get, path, [h])
+    add_route(mut e, http.Method.Post, path, [h])
+    add_route(mut e, http.Method.Put, path, [h])
+    add_route(mut e, http.Method.Patch, path, [h])
+    add_route(mut e, http.Method.Head, path, [h])
+    add_route(mut e, http.Method.Options, path, [h])
+    add_route(mut e, http.Method.Delete, path, [h])
+    add_route(mut e, http.Method.Trace, path, [h])
+    add_route(mut e, http.Method.Connect, path, [h])
+}
+
+/// Appends middleware `h` to the engine's current stack. Applies to routes registered after it,
+/// and inside a `group` block only to routes of that group.
+pub fn Engine.use(mut e: Engine, h: fn(mut Context) -> ()) {
+    e.middleware.push(h)
+}
+
+/// Appends every middleware in `hs` to the engine's current stack.
+pub fn Engine.use_all(mut e: Engine, hs: [fn(mut Context) -> ()]) {
+    for h in hs { e.middleware.push(h) }
+}
+
+/// Scoped route group: inside `f`, routes get `prefix`, and middleware added with `use` applies
+/// only to routes registered inside the block. Groups nest.
+///
+///     e.group("/api") { mut g =>
+///         g.use(auth)
+///         g.get("/users/:id", get_user)
+///     }
+pub fn Engine.group(mut e: Engine, prefix: str, f: (mut Engine) -> ()) {
+    let next_prefix: str = join_paths(e.prefix, prefix)
+    e.saved_prefix.push(e.prefix.clone())
+    e.saved_mw.push(e.middleware.len())
+    e.saved_cfg.push(e.cfg.clone())
+    e.prefix = move next_prefix
+    f(mut e)
+    e.prefix = e.saved_prefix.pop() ?? ""
+    let saved_len: u64 = e.saved_mw.pop() ?? 0u64
+    e.middleware.truncate(saved_len)
+    e.cfg = e.saved_cfg.pop() ?? Map.new()
+}
+
+/// Registers `h` as a 404 (no route matched) handler. All registered no-route handlers run in
+/// order after the default `404 page not found` response has been set up.
+pub fn Engine.no_route(mut e: Engine, h: fn(mut Context) -> ()) {
+    e.no_route_handlers.push(h)
+}
+
+/// Registers `h` as a 405 (path matched, method did not) handler. Only used when
+/// `set_handle_method_not_allowed(true)` is set.
+pub fn Engine.no_method(mut e: Engine, h: fn(mut Context) -> ()) {
+    e.no_method_handlers.push(h)
+}
+
+/// When `true`, a request whose path matches a route under another method is answered `405`
+/// (with `Allow`) instead of `404`. Off by default, like Gin.
+pub fn Engine.set_handle_method_not_allowed(mut e: Engine, on: bool) {
+    e.method_not_allowed = on
+}
+
+/// When `true`, a request that misses every route but would match with a trailing slash toggled
+/// (`/users` vs `/users/`) is redirected there (`301` for `GET`, `307` otherwise), keeping the
+/// query string. Off by default (route matching stays literal); Gin has the same option on by
+/// default. Enable it with `set_redirect_trailing_slash(true)`.
+pub fn Engine.set_redirect_trailing_slash(mut e: Engine, on: bool) {
+    e.redirect_trailing_slash = on
+}
+
+/// When `true` (Gin's `RedirectFixedPath`), a missed path is redirected to the closest route it
+/// would match after cleaning: collapsing repeated slashes and removing `.`/`..` segments, plus
+/// toggling a trailing slash. Redirects are `301` for `GET` and `307` otherwise, with the query
+/// string kept. Off by default.
+pub fn Engine.set_redirect_fixed_path(mut e: Engine, on: bool) {
+    e.redirect_fixed_path = on
+}
+
+/// No-op final handler for static-file routes; the `VeinApp` layer produces the file response
+/// after the middleware chain runs.
+priv fn static_noop(mut _c: Context) {
+}
+
+/// Serves files from directory `dir` under `url_prefix` (Gin's `Static` / `StaticFS`).
+/// Registers `GET /<prefix>/*filepath` (HEAD falls back to GET) with the current middleware
+/// stack; the final handler is replaced by the static file responder, so middleware (auth,
+/// logger, CORS, ...) still runs and may abort before the file is sent.
+///
+///     e.static_dir("/assets", "./public")
+///
+/// Path traversal, symlinks, directory index (`index.html`), ETag/Last-Modified, conditional and
+/// Range requests are handled by `pkg/http`'s `serve_file`.
+pub fn Engine.static_dir(mut e: Engine, url_prefix: str, dir: str) {
+    let base: str = join_paths(e.prefix, url_prefix)
+    let mount: str = if base == "/" { "" } else { base.clone() }
+    let pattern: str = if mount.len() == 0u64 { "/*filepath" } else { "$mount/*filepath" }
+    let chain: Vec<fn(mut Context) -> ()> = []
+    for mw in e.middleware { chain.push(mw) }
+    chain.push(static_noop)
+    let r: Route = Route {
+        method: http.Method.Get,
+        path: pattern.clone(),
+        router_path: to_router_pattern(pattern),
+        params: parse_param_names(pattern),
+        handlers: move chain,
+        config: e.cfg.clone(),
+        static_root: .Some(dir.clone()),
+        static_prefix: mount.clone(),
+        static_raw: "",
+    }
+    e.route_table.push(move r)
+    if mount.len() > 0u64 {
+        // Also serve the bare mount path (`/assets`), which the catch-all route does not match:
+        // resolves to the directory index (`index.html`).
+        let chain2: Vec<fn(mut Context) -> ()> = []
+        for mw in e.middleware { chain2.push(mw) }
+        chain2.push(static_noop)
+        let exact: Route = Route {
+            method: http.Method.Get,
+            path: mount.clone(),
+            router_path: to_router_pattern(mount),
+            params: [],
+            handlers: move chain2,
+            config: e.cfg.clone(),
+            static_root: .Some(dir.clone()),
+            static_prefix: mount,
+            static_raw: "/",
+        }
+        e.route_table.push(move exact)
+    }
+}
+
+/// Serves one file `file_path` at `url_path` (Gin's `StaticFile`). The path is split into its
+/// parent directory (the static root) and file name at registration time. Middleware runs as for
+/// `static_dir`.
+pub fn Engine.static_file(mut e: Engine, url_path: str, file_path: str) {
+    let full: str = join_paths(e.prefix, url_path)
+    let (dir, name): (str, str) = split_file_path(file_path)
+    let chain: Vec<fn(mut Context) -> ()> = []
+    for mw in e.middleware { chain.push(mw) }
+    chain.push(static_noop)
+    let r: Route = Route {
+        method: http.Method.Get,
+        path: full.clone(),
+        router_path: to_router_pattern(full),
+        params: parse_param_names(full),
+        handlers: move chain,
+        config: e.cfg.clone(),
+        static_root: .Some(dir),
+        static_prefix: full,
+        static_raw: "/$name",
+    }
+    e.route_table.push(move r)
+}
+
+/// Sets a string configuration entry shared with handlers and built-in middleware through
+/// `Context.config`. Inside a group block the previous map is restored on exit.
+pub fn Engine.set_config(mut e: Engine, key: str, value: str) {
+    e.cfg.insert(key.clone(), value.clone())
+}
+
+/// Reads a string configuration entry.
+pub fn Engine.config(e: Engine, key: str) -> Option<str> {
+    match e.cfg.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Sets the largest accepted request body in bytes (`0` keeps the server default of 1 MiB).
+/// Used by `Engine.run`.
+pub fn Engine.set_max_body(mut e: Engine, bytes: u64) {
+    e.max_body_bytes = bytes
+}
+
+/// Describes the registered routes in registration order.
+pub fn Engine.route_list(e: Engine) -> Vec<RouteInfo> {
+    let out: Vec<RouteInfo> = []
+    for r in e.route_table {
+        let kind_name: str = match r.kind {
+            .Reply => "reply",
+            .Sse => "sse",
+            .Upgrade => "websocket",
+        }
+        out.push(RouteInfo {
+            method: http.method_name(r.method),
+            path: r.path.clone(),
+            kind: kind_name,
+            name: r.name.clone(),
+            host: match r.config.get_view(HOST_CFG_KEY) {
+                .Some(h) => h.to_owned(),
+                .None => { let empty: str = ""; empty },
+            },
+            summary: r.summary.clone(),
+            params: r.params.clone(),
+            constraints: r.constraints.clone(),
+        })
+    }
+    out
+}
+
+/// Number of registered routes.
+pub fn Engine.route_count(e: Engine) -> u64 {
+    e.route_table.len()
+}
+
+/// Releases an engine that will not be served, freeing its shared state store. (`Engine` holds a
+/// linear shared store, so every engine must be consumed: by `Engine.run`, by `VeinApp`, or by
+/// `Engine.close`.)
+pub fn Engine.close(move e: Engine) {
+    drop_engine(move e)
+}
+
+/// Top-level form of `Engine.close`.
+pub fn close(move e: Engine) {
+    drop_engine(move e)
+}

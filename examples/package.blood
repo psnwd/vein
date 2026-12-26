@@ -1,0 +1,15 @@
+/// `vein.examples`: runnable programs for `vein`, one folder per example (`hello/`, `todo/`,
+/// `stream/`, `auth/`, `uploads/`, `sessions/`, `tls/`), each with `main.blood` plus an optional
+/// `tests.blood`. Kept as a nested package so external projects depending on `vein` do not need
+/// these programs' host access. Run with `blood run vein.examples.hello.main` (or
+/// `blood run examples/hello/main.blood`); tests are discovered automatically (`*_tests.blood` /
+/// `tests.blood`).
+Package {
+    name: "vein.examples"
+    deps: [
+        Dep { name: "vein", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}
+

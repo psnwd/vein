@@ -1,0 +1,258 @@
+namespace vein
+
+// Micro-benchmarks for vein's pure, service-free hot paths. Run from the workspace root with:
+//
+//   blood bench                 # every bench_* function in bench/
+//   blood bench -k context      # filter by name substring
+//   blood bench --save base && blood bench --compare base
+//
+// `blood bench` functions cannot declare `needs`, so the layer-based request path (`VeinApp` /
+// `VeinExchange` + `http.call_req`) is not benchmarked here. Instead these cover the pieces that
+// run inside handlers and setup: route registration, pattern translation/cleaning, method
+// lookup, JSON encode/decode, and building a `Context` and running a handler/middleware chain
+// directly (`Context.from_parts` + `Context.next`, the same work the layers do around routing).
+// Timing varies by machine; compare runs on the same host with `--save` / `--compare`.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BenchPong {
+    pub message: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BenchInput {
+    pub name: str,
+    pub count: u64,
+}
+
+pub fn bench_ping(mut c: Context) {
+    c.json(200u16, BenchPong { message: "pong" })
+}
+
+pub fn bench_user(mut c: Context) {
+    let id: str = c.param("id")
+    c.string(200u16, "user:$id")
+}
+
+pub fn bench_query(mut c: Context) {
+    let page: str = c.query_or("page", "1")
+    let q: str = c.query_or("q", "")
+    c.string(200u16, "page=$page q=$q")
+}
+
+pub fn bench_pass(mut c: Context) {
+    c.next()
+}
+
+pub fn bench_stamp(mut c: Context) {
+    c.header_set("X-Before", "1")
+    c.next()
+    c.header_set("X-After", "1")
+}
+
+// --- Setup: engine and route registration ------------------------------------------------
+
+pub fn bench_route_register(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let e = Engine.new()
+        for i in 0..100u64 {
+            let path: str = "/r/"
+            path.push_u64(i)
+            e.get(path, bench_ping)
+        }
+        acc = acc.wrapping_add(e.route_count())
+        Engine.close(move e)
+    }
+    acc
+}
+
+pub fn bench_group_register(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let e = Engine.new()
+        for g in 0..10u64 {
+            let prefix: str = "/g/"
+            prefix.push_u64(g)
+            e.group(prefix) { mut grp =>
+                grp.get("/ping", bench_ping)
+                grp.post("/echo", bench_ping)
+                grp.get("/users/:id", bench_user)
+                grp.delete("/users/:id", bench_user)
+            }
+        }
+        acc = acc.wrapping_add(e.route_count())
+        Engine.close(move e)
+    }
+    acc
+}
+
+pub fn bench_route_list(mut b: std.perf.Bencher) -> u64 {
+    let e = Engine.new()
+    for i in 0..100u64 {
+        let path: str = "/r/"
+        path.push_u64(i)
+        e.get(path, bench_ping)
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let routes: Vec<RouteInfo> = e.route_list()
+        acc = acc.wrapping_add(routes.len())
+        if routes.len() > 0u64 { acc = acc.wrapping_add(routes[99u64].path.len()) }
+    }
+    Engine.close(move e)
+    acc
+}
+
+// --- Routing helpers (core/pattern.blood) ------------------------------------------------
+
+pub fn bench_pattern_to_router(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let router: str = to_router_pattern("/api/v1/users/:id/posts/:pid/files/*path")
+        acc = acc.wrapping_add(router.len())
+    }
+    acc
+}
+
+pub fn bench_pattern_join(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let joined: str = join_paths("/api/v1", "/users/:id")
+        acc = acc.wrapping_add(joined.len())
+    }
+    acc
+}
+
+pub fn bench_clean_path(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let cleaned: str = clean_request_path("//api/./v1/../v1//users//42/")
+        acc = acc.wrapping_add(cleaned.len())
+    }
+    acc
+}
+
+pub fn bench_decode_segment(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let decoded: str = decode_segment("hello%20world%2Fusers%3F")
+        acc = acc.wrapping_add(decoded.len())
+    }
+    acc
+}
+
+pub fn bench_method_lookup(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let m: Option<http.Method> = method_from_name("GET")
+        acc = acc.wrapping_add(if m is .Some(_) { 1u64 } else { 0u64 })
+    }
+    acc
+}
+
+// --- JSON and Context dispatch -----------------------------------------------------------
+
+pub fn bench_json_encode(mut b: std.perf.Bencher) -> u64 {
+    let value: BenchPong = BenchPong { message: "pong" }
+    let acc: u64 = 0u64
+    while b.step() {
+        let text: str = std.json.encode(value)
+        acc = acc.wrapping_add(text.len())
+    }
+    acc
+}
+
+pub fn bench_json_decode(mut b: std.perf.Bencher) -> u64 {
+    let payload: str = r#"{"name":"ada","count":7}"#
+    let acc: u64 = 0u64
+    while b.step() {
+        let parsed: Result<BenchInput, std.json.Bad> = try std.json.decode<BenchInput>(payload)
+        let .Ok(input) = parsed else { continue }
+        acc = acc.wrapping_add(input.count).wrapping_add(input.name.len())
+    }
+    acc
+}
+
+priv fn bench_ctx(
+    e: Engine,
+    method: http.Method,
+    target: str,
+    move pattern: str,
+    move params: Vec<(str, str)>,
+    move handlers: Vec<fn(mut Context) -> ()>,
+) -> Context {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_str(target)
+    let tlen: u32 = target.len().to_u32()
+    let head: http.RequestHead = http.RequestHead {
+        method,
+        target: std.bytes.Span { off: 0u32, len: tlen },
+        path_len: tlen,
+        minor: 1u8,
+        headers: std.bytes.Span { off: 0u32, len: 0u32 },
+        header_count: 0u32,
+        content_length: 0u64,
+        chunked: false,
+        keep_alive: true,
+    }
+    let body: std.bytes.Span = std.bytes.Span { off: tlen, len: 0u32 }
+    let req: http.Request = http.Request { head, body_span: body, rx: move rx }
+    let query_pairs: Vec<(str, str)> = http.Form.parse("page=2&q=rust")
+    Context.from_parts(
+        move req,
+        e.store,
+        e.shutdown,
+        e.telemetry,
+        0u64,
+        Map.new(),
+        method,
+        target.clone(),
+        pattern,
+        move params,
+        move query_pairs,
+        move handlers,
+    )
+}
+
+pub fn bench_context_handler(mut b: std.perf.Bencher) -> u64 {
+    let e = Engine.new()
+    let handlers: Vec<fn(mut Context) -> ()> = [bench_ping]
+    let params: Vec<(str, str)> = []
+    let acc: u64 = 0u64
+    while b.step() {
+        let c: Context = bench_ctx(e, http.Method.Get, "/ping", "/ping", params.clone(), handlers.clone())
+        c.next()
+        acc = acc.wrapping_add(c.status.to_u64()).wrapping_add(c.body.len())
+    }
+    Engine.close(move e)
+    acc
+}
+
+pub fn bench_context_middleware(mut b: std.perf.Bencher) -> u64 {
+    let e = Engine.new()
+    let handlers: Vec<fn(mut Context) -> ()> = [bench_pass, bench_stamp, bench_pass, bench_ping]
+    let params: Vec<(str, str)> = []
+    let acc: u64 = 0u64
+    while b.step() {
+        let c: Context = bench_ctx(e, http.Method.Get, "/ping", "/ping", params.clone(), handlers.clone())
+        c.next()
+        acc = acc.wrapping_add(c.status.to_u64()).wrapping_add(c.body.len())
+    }
+    Engine.close(move e)
+    acc
+}
+
+pub fn bench_context_param_query(mut b: std.perf.Bencher) -> u64 {
+    let e = Engine.new()
+    let handlers: Vec<fn(mut Context) -> ()> = [bench_pass, bench_user]
+    let params: Vec<(str, str)> = [("id", "42")]
+    let acc: u64 = 0u64
+    while b.step() {
+        let c: Context = bench_ctx(e, http.Method.Get, "/users/42", "/users/:id", params.clone(), handlers.clone())
+        c.next()
+        let extra: str = c.query_or("page", "1")
+        acc = acc.wrapping_add(c.status.to_u64()).wrapping_add(c.body.len()).wrapping_add(extra.len())
+    }
+    Engine.close(move e)
+    acc
+}

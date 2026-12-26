@@ -1,0 +1,173 @@
+/// Reverse-proxy support through `http.Outcome.Pipe`: a handler calls `Context.proxy` (or
+/// `Context.proxy_with`) to hand the request to an upstream `http.ClientRequest`; the
+/// `VeinExchange` layer answers `Outcome.Pipe` and `pkg/http`'s `PipeLane` splices the upstream
+/// response back on the server's shared poller. `Engine.run_exchange*` wires `http.PipeLane.Live`
+/// (with `http.DnsLookup`), so piped replies require no extra caller setup beyond the host
+/// services it already needs; tests and custom servers can still provide `PipeLane.None` (for
+/// example `http.call_exchange`) where `Outcome.Pipe` answers `501 Not Implemented`.
+namespace vein
+
+/// Upstream request description queued by `Context.proxy_with` and materialized as an
+/// `http.ClientRequest` by the `VeinExchange` layer.
+pub struct ProxyRequest {
+    /// Absolute upstream URL (`http://...` or `https://...`).
+    pub url: str,
+    /// Upstream method; `None` keeps the incoming request's method.
+    pub method: Option<http.Method> = .None,
+    /// Extra request headers, merged over forwarded incoming headers (same name replaces).
+    pub headers: Vec<(str, str)> = [],
+    /// Explicit request body; `None` forwards the incoming body when `forward_body` is true.
+    pub body: Option<Vec<u8>> = .None,
+    /// Forward the incoming request's end-to-end headers (hop-by-hop headers are always dropped).
+    pub forward_headers: bool = true,
+    /// Forward the incoming request body when `body` is `None`.
+    pub forward_body: bool = true,
+}
+
+/// Proxies this request to `url` through `Outcome.Pipe`: the incoming method, end-to-end
+/// headers (except hop-by-hop headers such as `Host`, `Connection`, `Transfer-Encoding`,
+/// `Content-Length`, `Upgrade`, `TE`, `Trailer`, `Proxy-*`, `Keep-Alive`, `Expect` and
+/// `Accept-Encoding`) and body are forwarded. Available on the `VeinExchange` layer
+/// (`run_exchange*`); on the buffered `VeinApp` layer it answers `501`.
+///
+///     fn proxy_api(mut c: vein.Context) {
+///         let id: str = c.param("id")
+///         c.proxy("http://127.0.0.1:9000/api/items/$id")
+///     }
+pub fn Context.proxy(mut c: Context, url: str) {
+    c.proxy_request = .Some(ProxyRequest { url: url.clone() })
+}
+
+/// Proxies this request using a full `ProxyRequest` (custom upstream method, headers or body,
+/// or selective header/body forwarding).
+pub fn Context.proxy_with(mut c: Context, request: ProxyRequest) {
+    c.proxy_request = .Some(request.clone())
+}
+
+/// Default upstream lane configuration used by `Engine.run_exchange*` when
+/// `Engine.set_pipe_config` was not called: plain HTTP and private-IP targets are allowed (a
+/// reverse proxy usually targets a localhost / private upstream), keep-alive pooling on, and
+/// the `pkg/http` in-flight pipe limit. Tighten it with `Engine.set_pipe_config` when proxying
+/// client-influenced targets.
+pub fn default_proxy_pipe_config() -> http.PipeConfig {
+    http.PipeConfig {
+        client: http.ClientReactorConfig { allow_http: true, allow_private_ips: true },
+        max_in_flight: http.DEFAULT_PIPE_MAX_IN_FLIGHT,
+    }
+}
+
+/// Overrides the `http.PipeConfig` (for example `allow_http`, `allow_private_ips`, connection
+/// pool limits or `max_in_flight`) used by the next `Engine.run_exchange*` call when it wires
+/// `http.PipeLane.Live`. Pass `http.PipeConfig { max_in_flight: 0u64, .. }` to reject every pipe
+/// with `503`.
+pub fn Engine.set_pipe_config(mut e: Engine, config: http.PipeConfig) {
+    e.pipe_config = .Some(config)
+}
+
+/// The configured pipe lane settings, or `None` when the proxy default is used.
+pub fn Engine.pipe_config(e: Engine) -> Option<http.PipeConfig> {
+    e.pipe_config
+}
+
+// ---------------------------------------------------------------------------
+// Materializing a ProxyRequest as http.ClientRequest (used by the Exchange layer)
+// ---------------------------------------------------------------------------
+
+priv fn px_is_token_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\''
+        || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_'
+        || b == '`' || b == '|' || b == '~'
+}
+
+priv fn px_valid_header_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 128u64 { return false }
+    for i in 0..name.len() {
+        if !px_is_token_char(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn px_valid_header_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if b == 13u8 || b == 10u8 || b == 0u8 { return false }
+    }
+    true
+}
+
+priv fn px_header_allowed(name: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(name)
+    if lower == "connection" || lower == "keep-alive" || lower == "proxy-authenticate"
+        || lower == "proxy-authorization" || lower == "proxy-connection" || lower == "te"
+        || lower == "trailer" || lower == "transfer-encoding" || lower == "upgrade"
+        || lower == "host" || lower == "content-length" || lower == "expect"
+        || lower == "accept-encoding"
+    {
+        return false
+    }
+    true
+}
+
+/// Merges forwarded end-to-end headers with `extra` overrides; `None` when an override has an
+/// invalid header name/value.
+priv fn px_collect_headers(c: Context, p: ProxyRequest) -> Option<Vec<(str, str)>> {
+    let merged: Vec<(str, str)> = []
+    if p.forward_headers {
+        let incoming: Vec<(str, str)> = snapshot_request_headers(c.req)
+        for pair in incoming {
+            if px_header_allowed(pair.0) {
+                merged.push((pair.0.clone(), pair.1.clone()))
+            }
+        }
+    }
+    for extra in p.headers {
+        if !px_valid_header_name(extra.0) || !px_valid_header_value(extra.1) {
+            return .None
+        }
+        let kept: Vec<(str, str)> = []
+        for m in merged {
+            if !m.0.eq_ignore_ascii_case(extra.0) {
+                kept.push(m.clone())
+            }
+        }
+        merged = kept
+        merged.push((extra.0.clone(), extra.1.clone()))
+    }
+    .Some(merged)
+}
+
+/// Builds the upstream `http.ClientRequest` for `p` from the incoming request in `c`, or `None`
+/// for an invalid header / URL. Called by `VeinExchange.handle` when a handler queued a proxy.
+pub fn build_proxy_upstream(c: Context, p: ProxyRequest) -> Option<http.ClientRequest> {
+    if p.url.len() == 0u64 { return .None }
+    let .Some(headers) = px_collect_headers(c, p) else { return .None }
+    let method: http.Method = match p.method {
+        .Some(m) => m,
+        .None => c.method,
+    }
+    let req: http.ClientRequest = http.ClientRequest.new(method, p.url)
+    for pair in headers {
+        match try req.with_added_header(pair.0.clone(), pair.1.clone()) {
+            .Ok(next) => { req = next },
+            .Err(_) => { return .None },
+        }
+    }
+    let body_opt: Option<Vec<u8>> = p.body.clone()
+    let body_bytes: Vec<u8> = []
+    let custom_body: bool = body_opt is .Some(_)
+    if custom_body {
+        match body_opt {
+            .Some(b) => { body_bytes.push_bytes(b.view_of()) },
+            .None => {},
+        }
+    } else if p.forward_body {
+        body_bytes.push_bytes(c.req.body_bytes())
+    }
+    let out: http.ClientRequest = if custom_body || body_bytes.len() > 0u64 {
+        req.with_bytes_body(move body_bytes)
+    } else {
+        req
+    }
+    .Some(out)
+}

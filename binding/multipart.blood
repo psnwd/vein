@@ -1,0 +1,208 @@
+/// `multipart/form-data` parsing, uploaded-file accessors, and queued file writes
+/// (`Context.save_uploaded_file`).
+namespace vein
+
+/// One part of a `multipart/form-data` request body.
+pub struct FormPart {
+    /// Form field name (`name="..."` in `Content-Disposition`).
+    pub name: str,
+    /// Client-supplied file name (`filename="..."`), or `""` for a plain field.
+    pub filename: str,
+    /// The part's `Content-Type` header, or `""` when the part had none.
+    pub content_type: str,
+    /// Raw bytes of the part body.
+    pub data: Vec<u8>,
+}
+
+/// Queues upload `file` to be written to `dest_path` by the `VeinApp` layer after the handler
+/// chain finishes (Gin's `c.SaveUploadedFile`). Several calls queue several writes. If any write
+/// fails, the layer replaces the response with `500` and `failed to save uploaded file`.
+///
+///     let .Some(file) = c.form_file("avatar") else { c.string(400, "avatar required"); return }
+///     c.save_uploaded_file(move file, "uploads/avatar.png")
+///     c.string(200, "saved")
+pub fn Context.save_uploaded_file(mut c: Context, move file: FormPart, dest_path: str) {
+    let FormPart { data, .. } = move file
+    c.pending_writes.push((dest_path.clone(), move data))
+}
+
+/// First uploaded file part named `name` (a part with a non-empty `filename`), or `None`.
+pub fn Context.form_file(c: Context, name: str) -> Option<FormPart> {
+    let parts: Vec<FormPart> = multipart_parts(c)
+    for part in move parts {
+        if part.name == name && part.filename.len() > 0u64 {
+            return .Some(part)
+        }
+    }
+    .None
+}
+
+/// Every uploaded file part named `name` (parts with a non-empty `filename`), in body order.
+pub fn Context.form_files(c: Context, name: str) -> Vec<FormPart> {
+    let out: Vec<FormPart> = []
+    let parts: Vec<FormPart> = multipart_parts(c)
+    for i in 0..parts.len() {
+        if parts[i].name == name && parts[i].filename.len() > 0u64 {
+            out.push(parts[i].clone())
+        }
+    }
+    out
+}
+
+/// Value of a plain (non-file) `multipart/form-data` field, decoded as UTF-8.
+pub fn Context.multipart_value(c: Context, name: str) -> Option<str> {
+    let parts: Vec<FormPart> = multipart_parts(c)
+    for i in 0..parts.len() {
+        if parts[i].name == name && parts[i].filename.len() == 0u64 {
+            return .Some(std.bytes.to_str(parts[i].data.view_of()) ?? "")
+        }
+    }
+    .None
+}
+
+/// Text fields of the request body: urlencoded pairs, or the non-file parts of a multipart body.
+/// Other content types give an empty list.
+priv fn form_fields(c: Context) -> Vec<(str, str)> {
+    let ct: str = std.text.ascii_lower_str(c.content_type())
+    if ct.starts_with("application/x-www-form-urlencoded") {
+        return http.Form.parse(c.body_str())
+    }
+    if ct.starts_with("multipart/form-data") {
+        let out: Vec<(str, str)> = []
+        let parts: Vec<FormPart> = multipart_parts(c)
+        for i in 0..parts.len() {
+            if parts[i].filename.len() == 0u64 {
+                out.push((parts[i].name.clone(), std.bytes.to_str(parts[i].data.view_of()) ?? ""))
+            }
+        }
+        return out
+    }
+    []
+}
+
+/// All parts of a `multipart/form-data` body; empty for other content types or malformed input.
+priv fn multipart_parts(c: Context) -> Vec<FormPart> {
+    let ct: str = c.content_type()
+    if !std.text.ascii_lower_str(ct).starts_with("multipart/form-data") {
+        return []
+    }
+    let boundary: Option<str> = multipart_boundary(ct)
+    match boundary {
+        .Some(b) => {
+            if b.len() == 0u64 { return [] }
+            parse_multipart(c.req.body_bytes(), b)
+        },
+        .None => [],
+    }
+}
+
+/// Extracts the `boundary` parameter from a `Content-Type` header (quoted or bare).
+priv fn multipart_boundary(content_type: str) -> Option<str> {
+    let lower: str = std.text.ascii_lower_str(content_type)
+    let at: u64 = match try lower.find("boundary=") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let rest: str = content_type[at + 9u64..].trim()
+    let end: u64 = rest.find(";") ?? rest.len()
+    let val: str = rest[..end].trim().clone()
+    if val.len() >= 2u64 && val.byte(0) == '"' && val.byte(val.len() - 1u64) == '"' {
+        return .Some(val[1u64..val.len() - 1u64].clone())
+    }
+    .Some(val)
+}
+
+/// First index `>= from` where `needle` occurs in `hay`, or `None`.
+priv fn find_sub(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let n: u64 = hay.len
+    let m: u64 = needle.len
+    if m == 0u64 || m > n || from > n - m { return .None }
+    for i in from..=(n - m) {
+        let same: bool = for j in 0..m {
+            if hay[i + j] != needle[j] { break false }
+        } else {
+            true
+        }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+/// Reads a `key="value"` or `key=value` parameter from a `Content-Disposition` value.
+priv fn disposition_param(header: str, key: str) -> Option<str> {
+    let lower: str = std.text.ascii_lower_str(header)
+    let k: str = std.text.ascii_lower_str(key)
+    let from: u64 = 0u64
+    loop {
+        let at: u64 = match try lower.find_from(k, from) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        let before_ok: bool = at == 0u64 || lower.byte(at - 1u64) == ' ' || lower.byte(at - 1u64) == ';'
+        let after: u64 = at + k.len()
+        if before_ok && after < lower.len() && lower.byte(after) == '=' {
+            let vstart: u64 = after + 1u64
+            if vstart < header.len() && header.byte(vstart) == '"' {
+                let rest: str = header[vstart + 1u64..]
+                let qend: u64 = rest.find("\"") ?? rest.len()
+                return .Some(rest[..qend].clone())
+            }
+            let rest2: str = header[vstart..]
+            let semi: u64 = rest2.find(";") ?? rest2.len()
+            return .Some(rest2[..semi].trim().clone())
+        }
+        from = after
+        if from >= lower.len() { return .None }
+    }
+}
+
+/// Splits a `multipart/form-data` body into parts. Malformed input yields the parts parsed so
+/// far (empty for garbage).
+priv fn parse_multipart(body: [u8], boundary: str) -> Vec<FormPart> {
+    let out: Vec<FormPart> = []
+    let delim: str = "--$boundary"
+    let db: [u8] = delim
+    let crlfcrlf: [u8] = b"\r\n\r\n"
+    let n: u64 = body.len
+    let first: Option<u64> = find_sub(body, db, 0u64)
+    let .Some(start) = first else { return out }
+    let pos: u64 = start + db.len
+    loop {
+        if pos + 2u64 > n { break }
+        if body[pos] == '-' && body[pos + 1u64] == '-' { break }
+        if body[pos] != 13u8 || body[pos + 1u64] != 10u8 { break }
+        let hstart: u64 = pos + 2u64
+        let hend_rel: Option<u64> = find_sub(body, crlfcrlf, hstart)
+        let .Some(hrel) = hend_rel else { break }
+        let hend: u64 = hrel + 4u64
+        let htext: str = std.bytes.to_str(body[hstart..hrel]) ?? ""
+        let disp: str = ""
+        let ctype: str = ""
+        for line in htext.split("\r\n") {
+            let l: str = line.trim()
+            if l.len() == 0u64 { continue }
+            let colon: u64 = match try l.find(":") {
+                .Ok(v) => v,
+                .Err(_) => continue,
+            }
+            let hn: str = std.text.ascii_lower_str(l[..colon].trim())
+            let hv: str = l[colon + 1u64..].trim().clone()
+            if hn == "content-disposition" {
+                disp = hv
+            } else if hn == "content-type" {
+                ctype = hv
+            }
+        }
+        let name: str = disposition_param(disp, "name") ?? ""
+        let filename: str = disposition_param(disp, "filename") ?? ""
+        let needle: str = "\r\n--$boundary"
+        let nb: [u8] = needle
+        let next_rel: Option<u64> = find_sub(body, nb, hend)
+        let .Some(nxt) = next_rel else { break }
+        let data: Vec<u8> = []
+        data.push_bytes(body[hend..nxt])
+        out.push(FormPart { name, filename, content_type: ctype, data: move data })
+        pos = nxt + 2u64 + db.len
+    }
+    out
+}

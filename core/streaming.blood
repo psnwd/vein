@@ -1,0 +1,253 @@
+/// Streaming extras: lazily produced chunked responses (`Context.stream_from`), and SSE event
+/// ids + Last-Event-ID replay (`Engine.set_sse_replay`, `Engine.event_publisher`).
+namespace vein
+
+// ---------------------------------------------------------------------------
+// Producer-driven chunked streaming (`Context.stream_from`)
+// ---------------------------------------------------------------------------
+
+/// Chunk buffer handed to a `Context.stream_from` producer for one pull.
+pub struct StreamSink {
+    priv bytes: std.bytes.Bytes,
+}
+
+priv fn stream_sink_new() -> StreamSink {
+    StreamSink { bytes: std.bytes.Bytes.new() }
+}
+
+/// Appends UTF-8 text to the chunk being produced.
+pub fn StreamSink.write(mut s: StreamSink, text: str) {
+    s.bytes.push_str(text)
+}
+
+/// Appends raw bytes to the chunk being produced.
+pub fn StreamSink.write_bytes(mut s: StreamSink, data: [u8]) {
+    s.bytes.push_bytes(data)
+}
+
+/// Whether no bytes have been written to this chunk yet.
+pub fn StreamSink.is_empty(s: StreamSink) -> bool {
+    s.bytes.is_empty()
+}
+
+/// Moves the accumulated chunk bytes out of the sink.
+pub fn StreamSink.take(mut s: StreamSink) -> Vec<u8> {
+    let old: std.bytes.Bytes = std.mem.replace(mut s.bytes, std.bytes.Bytes.new())
+    old.into_vec()
+}
+
+/// One in-flight lazily produced response: the next step index and the route owning the
+/// producer callback (`Engine.route_stream`). Both fields are plain data, so `ExchangeState`
+/// stays `Portable` inside its mutex; the callback itself lives in the engine's route table.
+@derive(Copy)
+priv struct StreamFlight {
+    priv step: u64 = 0u64,
+    priv route_id: u32 = 0u32,
+}
+
+/// Final no-op handler for producer routes; the Exchange layer answers with `Outcome.Pull` and
+/// calls the route's producer from `Exchange.pull`.
+priv fn stream_noop(mut _c: Context) {
+}
+
+/// Registers a lazily produced chunked response for `method` on `path`. The middleware chain
+/// runs for the request (and may abort it, for example with `basic_auth`); when accepted, the
+/// `VeinExchange` layer answers with status `code`, `content_type`, headers set by middleware,
+/// and pulls chunks on demand: `producer(step, sink)` writes the chunk for step `0`, `1`, ... and
+/// returns `true` to continue or `false` to finish. Nothing is queued up front.
+///
+///     fn ticks(step: u64, mut sink: vein.StreamSink) -> bool {
+///         if step >= 3u64 { return false }
+///         sink.write("tick\n")
+///         true
+///     }
+///     e.get_stream("/ticks", 200u16, "text/plain; charset=utf-8", ticks)
+///
+/// A producer is a top-level function pointer (stored closures cannot capture), so keep state
+/// in the `step` index or in the shared store. On the buffered `VeinApp` layer the body is
+/// empty. The `VeinExchange` layer needs no extra services for producer routes.
+pub fn Engine.route_stream(
+    mut e: Engine,
+    method: str,
+    path: str,
+    code: u16,
+    content_type: str,
+    producer: fn(u64, mut StreamSink) -> bool,
+) {
+    match method_from_name(method) {
+        .Some(m) => add_route_kind(mut e, m, path, [stream_noop], .Reply, .None),
+        .None => return,
+    }
+    let n: u64 = e.route_table.len()
+    if n > 0u64 {
+        e.route_table[n - 1u64].producer = .Some(producer)
+        e.route_table[n - 1u64].producer_status = code
+        e.route_table[n - 1u64].producer_content_type = content_type.clone()
+    }
+}
+
+/// Registers a lazily produced `GET` stream; see `Engine.route_stream`.
+pub fn Engine.get_stream(
+    mut e: Engine,
+    path: str,
+    code: u16,
+    content_type: str,
+    producer: fn(u64, mut StreamSink) -> bool,
+) {
+    e.route_stream("GET", path, code, content_type, producer)
+}
+
+// ---------------------------------------------------------------------------
+// SSE replay log (Last-Event-ID)
+// ---------------------------------------------------------------------------
+
+/// One deliverable Server-Sent Event with a monotonically increasing numeric `id`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SseEvent {
+    pub id: u64,
+    pub event: str,
+    pub data: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct SseLog {
+    priv events: Vec<SseEvent>,
+}
+
+/// Store key prefix for a topic's replay log: `v.sse.log.<topic>`.
+priv const SSE_LOG_PREFIX: str = "v.sse.log."
+/// Route/engine config key holding the replay capacity (`0` = replay disabled).
+priv const SSE_REPLAY_CFG: str = "vein.sse.replay_max"
+
+priv fn sse_u64_text(v: u64) -> str {
+    let out: str = ""
+    out.push_u64(v)
+    out
+}
+
+priv fn sse_parse_u64(text: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Enables retention of the most recent `max_events` events per SSE topic and replays events a
+/// reconnecting client missed: publish through an `EventPublisher` (see
+/// `Engine.event_publisher`) and a connection that sends `Last-Event-ID: <n>` receives every
+/// retained event of its topic with id greater than `n` right after subscribing. `0` disables
+/// replay (the default). Call before registering routes so routes snapshot the option.
+pub fn Engine.set_sse_replay(mut e: Engine, max_events: u64) {
+    e.set_config(SSE_REPLAY_CFG.clone(), sse_u64_text(max_events))
+}
+
+/// Current SSE replay capacity (`0` when disabled).
+pub fn Engine.sse_replay_max(e: Engine) -> u64 {
+    match e.cfg.get_view(SSE_REPLAY_CFG) {
+        .Some(v) => sse_parse_u64(v.to_owned()) ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+/// Handle for publishing Server-Sent Events with ids and replay retention; obtain one with
+/// `Engine.event_publisher`. Share it across tasks with `EventPublisher.share` and release each
+/// handle with `EventPublisher.release`.
+pub linear struct EventPublisher {
+    priv store: std.sync.Shared<std.sync.Mutex<Store>>,
+    priv max_events: u64,
+}
+
+/// Creates a publisher for the engine's SSE topics. Each `EventPublisher.publish(topic, event,
+/// data)` assigns the next numeric id for `topic`, appends the event to the topic's replay log
+/// (bounded by `Engine.set_sse_replay`), publishes it as `SseFrame { id, event, data }`, and
+/// returns the id. With replay disabled (`max_events == 0`) events are published without an id.
+pub fn Engine.event_publisher(e: Engine) -> EventPublisher {
+    EventPublisher {
+        store: std.sync.Shared.share<std.sync.Mutex<Store>>(e.store),
+        max_events: e.sse_replay_max(),
+    }
+}
+
+/// Creates another handle to the same store / replay capacity.
+pub fn EventPublisher.share(p: EventPublisher) -> EventPublisher {
+    EventPublisher {
+        store: std.sync.Shared.share<std.sync.Mutex<Store>>(p.store),
+        max_events: p.max_events,
+    }
+}
+
+/// Releases this handle (the engine keeps the store alive until it is closed).
+pub fn EventPublisher.release(move p: EventPublisher) {
+    let EventPublisher { store, .. } = move p
+    std.sync.Shared.release_mutex<Store>(move store)
+}
+
+/// Publishes one event on `topic`, retaining it for `Last-Event-ID` replay when enabled; returns
+/// the assigned event id (`0` when replay is disabled).
+pub fn EventPublisher.publish(p: EventPublisher, topic: str, event: str, data: str) -> u64 needs { http.SseHub } {
+    if p.max_events == 0u64 {
+        let frame: http.SseFrame = http.SseFrame { event: event.clone(), id: "", data: data.clone() }
+        let _ = http.SseHub.publish(topic, frame)
+        return 0u64
+    }
+    let key: str = "$SSE_LOG_PREFIX$topic"
+    let max_events: u64 = p.max_events
+    let id: u64 = std.sync.Shared.with_mutex<Store, u64>(p.store, |mut s: Store| -> u64 {
+        let existing: Vec<SseEvent> = match s.slots.get_view(key.clone()) {
+            .Some(raw) => match try std.json.decode<SseLog>(raw.to_owned()) {
+                .Ok(log) => log.events.clone(),
+                .Err(_) => [],
+            },
+            .None => [],
+        }
+        let last_id: u64 = if existing.len() > 0u64 { existing[existing.len() - 1u64].id } else { 0u64 }
+        let next_id: u64 = last_id + 1u64
+        existing.push(SseEvent { id: next_id, event: event.clone(), data: data.clone() })
+        let kept: Vec<SseEvent> = if existing.len() > max_events {
+            existing.slice(existing.len() - max_events, existing.len())
+        } else {
+            existing.clone()
+        }
+        let log: SseLog = SseLog { events: kept }
+        s.slots.insert(key.clone(), std.json.encode(log))
+        s.dirty = true
+        next_id
+    })
+    let frame: http.SseFrame = http.SseFrame { event: event.clone(), id: sse_u64_text(id), data: data.clone() }
+    let _ = http.SseHub.publish(topic, frame)
+    id
+}
+
+/// Replays retained events for `topic` with id greater than `last_event_id` directly to the
+/// freshly subscribed connection `conn`; used by the Exchange layer when an SSE request carries
+/// `Last-Event-ID`.
+pub fn sse_replay_missed(e: Engine, conn: http.ConnId, topic: str, last_event_id: str) needs { http.SseHub } {
+    let max_events: u64 = e.sse_replay_max()
+    if max_events == 0u64 { return }
+    let trimmed: str = last_event_id.trim().clone()
+    if trimmed.len() == 0u64 { return }
+    let .Some(last_id) = sse_parse_u64(trimmed) else { return }
+    let key: str = "$SSE_LOG_PREFIX$topic"
+    let raw_opt: Option<str> = std.sync.Shared.with_mutex<Store, Option<str>>(e.store, |mut s: Store| -> Option<str> {
+        match s.slots.get_view(key.clone()) {
+            .Some(raw) => .Some(raw.to_owned()),
+            .None => .None,
+        }
+    })
+    let .Some(raw) = raw_opt else { return }
+    let raw: str = raw_opt ?? ""
+    let log_opt: Option<SseLog> = try {
+        .Some(std.json.decode<SseLog>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(log) = log_opt else { return }
+    for ev in log.events {
+        if ev.id > last_id {
+            let frame: http.SseFrame = http.SseFrame { event: ev.event.clone(), id: sse_u64_text(ev.id), data: ev.data.clone() }
+            let _ = http.SseHub.push_to(conn, frame)
+        }
+    }
+}

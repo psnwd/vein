@@ -1,0 +1,622 @@
+/// Transport variants: TLS 1.3 (`Engine.run_tls*`), Unix-domain sockets (`Engine.run_unix*`),
+/// and cleartext HTTP/2 prior knowledge (`Engine.run_h2*`). These wrap `pkg/http`'s
+/// `BoundServer.run_tls` / `run_unix` and `H2Socket` server socket APIs with the same
+/// `VeinExchange` pipeline (`Engine`, routes, middleware, catchers, uploads, SSE, WebSocket on
+/// TLS/unix where supported by `pkg/http`).
+namespace vein
+
+/// Base tick used by transport wrappers when no tick hook is supplied.
+priv fn transport_default_tick(_now_ms: u64) -> http.TickAction {
+    http.TickAction.Continue
+}
+
+/// `http.Ticker` layer used by the BoundServer-backed transports (`run_tls*` / `run_unix*`):
+/// returns `Stop` when the engine's `Shutdown` handle has been requested, otherwise forwards to
+/// `hook`. Ticker `Stop` triggers BoundServer's graceful drain.
+priv layer VeinTicker(stop: view Shutdown, hook: fn(u64) -> http.TickAction): http.Ticker {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        if Shutdown.is_requested(stop) {
+            http.TickAction.Stop
+        } else {
+            hook(now_ms)
+        }
+    }
+}
+
+/// Shared `http.ServerConfig` for `BoundServer.bind` / `bind_unix`, derived from the engine's
+/// `ServerConfig` + parsed listen address.
+priv fn bound_config(e: Engine, bind_any: bool, port: u16) -> http.ServerConfig {
+    let options: http.ServeOptions = serve_options(e, bind_any)
+    http.ServerConfig {
+        addr: options.addr,
+        port,
+        config: options.config,
+        max_conns: options.max_conns,
+        tick_ms: options.tick_ms,
+        drain_ms: options.drain_ms,
+    }
+}
+
+priv fn transport_pipe_config(e: Engine) -> http.PipeConfig {
+    match e.pipe_config {
+        .Some(c) => c,
+        .None => default_proxy_pipe_config(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TLS 1.3 (`BoundServer.run_tls*`)
+// ---------------------------------------------------------------------------
+
+priv fn run_tls_app(move e: Engine, addr: str, move server: tls.TlsServer, use_signals: bool, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    let stop: Shutdown = e.shutdown_handle()
+    defer Shutdown.release(move stop)
+    let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
+    let bind_any: bool = false
+    let port: u16 = 0u16
+    match parsed {
+        .Ok(v) => {
+            bind_any = v.0
+            port = v.1
+        },
+        .Err(err) => {
+            tls.TlsServer.close(move server)
+            drop_engine(move e)
+            fail err
+        },
+    }
+    let sc: http.ServerConfig = bound_config(e, bind_any, port)
+    let pipe_cfg: http.PipeConfig = transport_pipe_config(e)
+    let sig_opt: Option<std.sys.SignalWatcher> = if use_signals { open_stop_signals() } else { .None }
+    let outcome: Result<(), Error> = provide { VeinExchange(move e), VeinTicker(stop, on_tick), http.WorkerLane.None, http.DnsLookup, http.PipeLane.Live(pipe_cfg) } {
+        let pair_res: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try http.BoundServer.bind(move sc)
+        match pair_res {
+            .Ok(pair) => {
+                let (bound, handle) = pair
+                defer http.ServerHandle.release(move handle)
+                match sig_opt {
+                    .Some(signals) => {
+                        defer { std.sys.Signals.close(move signals) ?? () }
+                        try {
+                            let _ = bound.run_tls_on_signals(move server, signals)?
+                            Result<(), Error>.Ok(())
+                        } catch {
+                            std.sys.IoError { .. } => Result<(), Error>.Err(Error.ServeFailed {}),
+                            _ => Result<(), Error>.Err(Error.RouteConflict {}),
+                        }
+                    },
+                    .None => {
+                        try {
+                            let _ = bound.run_tls(move server)?
+                            Result<(), Error>.Ok(())
+                        } catch {
+                            std.sys.IoError { .. } => Result<(), Error>.Err(Error.ServeFailed {}),
+                            _ => Result<(), Error>.Err(Error.RouteConflict {}),
+                        }
+                    },
+                }
+            },
+            .Err(_) => {
+                tls.TlsServer.close(move server)
+                match sig_opt {
+                    .Some(signals) => { std.sys.Signals.close(move signals) ?? () },
+                    .None => {},
+                }
+                Result<(), Error>.Err(Error.ServeFailed {})
+            },
+        }
+    }
+    match outcome {
+        .Ok(_) => {},
+        .Err(err) => fail err,
+    }
+}
+
+/// Serves the engine over HTTPS (TLS 1.3 HTTP/1.1) using `pkg/http`'s `BoundServer.run_tls`.
+/// `server` is a configured `tls.TlsServer`; `pkg/tls` is pre-alpha and unaudited. Needs the
+/// host services (`std.sys.Host` provides them) and an `http.SseHub`.
+///
+///     provide { std.sys.Host, http.SseHub.None } {
+///         e.run_tls("127.0.0.1:8443", tls_server)?
+///     }
+pub fn Engine.run_tls(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    run_tls_app(move e, addr, move server, false, transport_default_tick)?
+}
+
+/// Like `Engine.run_tls`, with a tick hook (a plain function pointer; returns
+/// `http.TickAction.Stop` to begin the graceful drain). The `Shutdown` handle and `SIGINT`/
+/// `SIGTERM` (on the `_on_signals` forms) also stop the server.
+pub fn Engine.run_tls_with(move e: Engine, addr: str, move server: tls.TlsServer, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    run_tls_app(move e, addr, move server, false, on_tick)?
+}
+
+/// Like `Engine.run_tls`, also watching `SIGINT`/`SIGTERM` to start the graceful drain.
+pub fn Engine.run_tls_on_signals(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    run_tls_app(move e, addr, move server, true, transport_default_tick)?
+}
+
+/// `Engine.run_tls_on_signals` with a tick hook.
+pub fn Engine.run_tls_on_signals_with(move e: Engine, addr: str, move server: tls.TlsServer, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    run_tls_app(move e, addr, move server, true, on_tick)?
+}
+
+/// Top-level form of `Engine.run_tls`.
+pub fn run_tls(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    e.run_tls(addr, move server)?
+}
+
+/// Top-level form of `Engine.run_tls_with`.
+pub fn run_tls_with(move e: Engine, addr: str, move server: tls.TlsServer, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    e.run_tls_with(addr, move server, on_tick)?
+}
+
+/// Top-level form of `Engine.run_tls_on_signals`.
+pub fn run_tls_on_signals(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    e.run_tls_on_signals(addr, move server)?
+}
+
+// ---------------------------------------------------------------------------
+// Unix-domain sockets (`BoundServer.bind_unix` + `run_unix*`)
+// ---------------------------------------------------------------------------
+
+priv fn run_unix_app(move e: Engine, path: str, use_signals: bool, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    let stop: Shutdown = e.shutdown_handle()
+    defer Shutdown.release(move stop)
+    let sc: http.ServerConfig = bound_config(e, false, 0u16)
+    let pipe_cfg: http.PipeConfig = transport_pipe_config(e)
+    let sig_opt: Option<std.sys.SignalWatcher> = if use_signals { open_stop_signals() } else { .None }
+    let outcome: Result<(), Error> = provide { VeinExchange(move e), VeinTicker(stop, on_tick), http.WorkerLane.None, http.DnsLookup, http.PipeLane.Live(pipe_cfg) } {
+        let pair_res: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try http.BoundServer.bind_unix(path, move sc)
+        match pair_res {
+            .Ok(pair) => {
+                let (bound, handle) = pair
+                defer http.ServerHandle.release(move handle)
+                match sig_opt {
+                    .Some(signals) => {
+                        defer { std.sys.Signals.close(move signals) ?? () }
+                        try {
+                            let _ = bound.run_unix_on_signals(signals)?
+                            Result<(), Error>.Ok(())
+                        } catch {
+                            std.sys.IoError { .. } => Result<(), Error>.Err(Error.ServeFailed {}),
+                            _ => Result<(), Error>.Err(Error.RouteConflict {}),
+                        }
+                    },
+                    .None => {
+                        try {
+                            let _ = bound.run_unix()?
+                            Result<(), Error>.Ok(())
+                        } catch {
+                            std.sys.IoError { .. } => Result<(), Error>.Err(Error.ServeFailed {}),
+                            _ => Result<(), Error>.Err(Error.RouteConflict {}),
+                        }
+                    },
+                }
+            },
+            .Err(_) => {
+                match sig_opt {
+                    .Some(signals) => { std.sys.Signals.close(move signals) ?? () },
+                    .None => {},
+                }
+                Result<(), Error>.Err(Error.ServeFailed {})
+            },
+        }
+    }
+    match outcome {
+        .Ok(_) => {},
+        .Err(err) => fail err,
+    }
+}
+
+/// Serves the engine on a Unix-domain stream socket at `path` via `BoundServer.bind_unix` /
+/// `run_unix` (needs `std.sys.Unix`; unavailable or failing on platforms without Unix sockets).
+/// The caller removes any stale socket file at `path` before binding and cleans it up after exit.
+pub fn Engine.run_unix(move e: Engine, path: str) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    run_unix_app(move e, path, false, transport_default_tick)?
+}
+
+/// Like `Engine.run_unix`, with a tick hook (`Stop` starts the graceful drain).
+pub fn Engine.run_unix_with(move e: Engine, path: str, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    run_unix_app(move e, path, false, on_tick)?
+}
+
+/// Like `Engine.run_unix`, also watching `SIGINT`/`SIGTERM` to start the graceful drain.
+pub fn Engine.run_unix_on_signals(move e: Engine, path: str) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    run_unix_app(move e, path, true, transport_default_tick)?
+}
+
+/// `Engine.run_unix_on_signals` with a tick hook.
+pub fn Engine.run_unix_on_signals_with(move e: Engine, path: str, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    run_unix_app(move e, path, true, on_tick)?
+}
+
+/// Top-level form of `Engine.run_unix`.
+pub fn run_unix(move e: Engine, path: str) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    e.run_unix(path)?
+}
+
+/// Top-level form of `Engine.run_unix_with`.
+pub fn run_unix_with(move e: Engine, path: str, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    e.run_unix_with(path, on_tick)?
+}
+
+/// Top-level form of `Engine.run_unix_on_signals`.
+pub fn run_unix_on_signals(move e: Engine, path: str) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+    e.run_unix_on_signals(path)?
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/2 (h2c prior knowledge + TLS ALPN h2) over `H2Socket`
+// ---------------------------------------------------------------------------
+
+priv enum H2Read {
+    Event { event: http.H2Event },
+    Idle,
+    Eof,
+    Failed,
+}
+
+@derive(Copy)
+priv enum H2Pump {
+    Keep,
+    Close,
+}
+
+priv fn h2_pseudo(headers: Vec<http.H2Field>, name: str) -> Option<str> {
+    for f in headers {
+        if f.named(name) {
+            return .Some(std.bytes.to_str(f.value.view_of()) ?? "")
+        }
+    }
+    .None
+}
+
+priv fn h2_dispatch(move message: http.H2Message) -> http.TestRes needs { http.Exchange } {
+    let method_text: str = h2_pseudo(message.headers, ":method") ?? "GET"
+    let target: str = h2_pseudo(message.headers, ":path") ?? "/"
+    let m: http.Method = match method_from_name(method_text) {
+        .Some(v) => v,
+        .None => return http.TestRes { status: 405u16, headers: [], body: [], saw_continue: false, closed: false },
+    }
+    let req: http.TestReq = http.TestReq.new(m, target)
+    for f in message.headers {
+        let name: str = std.bytes.to_str(f.name.view_of()) ?? ""
+        if name.len() == 0u64 || name.byte(0) == ':' { continue }
+        let lower: str = std.text.ascii_lower_str(name)
+        if lower == "host" || lower == "connection" || lower == "keep-alive" || lower == "transfer-encoding"
+            || lower == "upgrade" || lower == "te" || lower == "content-length"
+        {
+            continue
+        }
+        let value: str = std.bytes.to_str(f.value.view_of()) ?? ""
+        req = req.header(lower, value)
+    }
+    req = req.body_bytes(message.body.view_of())
+    http.call_exchange(req)
+}
+
+priv fn h2_reply_of(res: http.TestRes) -> http.H2Message {
+    let status: u16 = res.status
+    let body: Vec<u8> = res.body.clone()
+    let msg: http.H2Message = http.H2Message.response(status, body.view_of())
+    for pair in res.headers {
+        let name: str = std.text.ascii_lower_str(pair.0)
+        if name == "content-length" || name == "connection" || name == "transfer-encoding" || name == "date" {
+            continue
+        }
+        let nb: Vec<u8> = std.bytes.of_str(name)
+        let vb: Vec<u8> = std.bytes.of_str(pair.1)
+        msg.headers.push(http.H2Field.new(nb.view_of(), vb.view_of()))
+    }
+    msg
+}
+
+priv fn h2_read_next(mut sock: http.H2Socket, deadline: u64) -> H2Read needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        match sock.next(deadline)? {
+            .Some(ev) => H2Read.Event { event: ev },
+            .None => H2Read.Eof,
+        }
+    } catch {
+        http.H2Error { .. } => H2Read.Failed,
+        http.FetchError.Timeout { .. } => H2Read.Idle,
+        http.FetchError.BadUrl { .. }
+            | http.FetchError.Insecure { .. }
+            | http.FetchError.Downgrade { .. }
+            | http.FetchError.BadRedirect { .. }
+            | http.FetchError.TooManyRedirects { .. }
+            | http.FetchError.NoAddress { .. }
+            | http.FetchError.BadAddress { .. }
+            | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. }
+            | http.FetchError.Cancelled { .. }
+            | http.FetchError.Network { .. }
+            | http.FetchError.Tls { .. }
+            | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. }
+            | http.FetchError.Short { .. } => H2Read.Failed,
+    }
+}
+
+
+/// Reads and answers one available event on `sock` without blocking, flushing a queued reply
+/// with a generous write deadline. Returns `.Keep` when the connection is still usable, `.Close`
+/// on EOF, protocol or transport failure, GOAWAY, or a failed send.
+priv fn h2_pump_conn(mut sock: http.H2Socket, poll_deadline: u64) -> H2Pump needs { http.Exchange, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match h2_read_next(mut sock, poll_deadline) {
+        .Event { event } => {
+            match event {
+                .Message { stream, message } => {
+                    let res: http.TestRes = h2_dispatch(move message)
+                    let reply: http.H2Message = h2_reply_of(res)
+                    let queued: bool = try {
+                        sock.respond(stream, move reply)?
+                        true
+                    } catch {
+                        http.H2Error { .. } => false,
+                    }
+                    if !queued { return H2Pump.Close }
+                    let flush_deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5000u64)
+                    let flushed: bool = try {
+                        sock.flush(flush_deadline)?
+                        true
+                    } catch {
+                        http.FetchError.BadUrl { .. }
+                            | http.FetchError.Insecure { .. }
+                            | http.FetchError.Downgrade { .. }
+                            | http.FetchError.BadRedirect { .. }
+                            | http.FetchError.TooManyRedirects { .. }
+                            | http.FetchError.NoAddress { .. }
+                            | http.FetchError.BadAddress { .. }
+                            | http.FetchError.UnsupportedAddress { .. }
+                            | http.FetchError.PrivateAddress { .. }
+                            | http.FetchError.Timeout { .. }
+                            | http.FetchError.Cancelled { .. }
+                            | http.FetchError.Network { .. }
+                            | http.FetchError.Tls { .. }
+                            | http.FetchError.Reply { .. }
+                            | http.FetchError.TooLarge { .. }
+                            | http.FetchError.Short { .. } => false,
+                    }
+                    if flushed { H2Pump.Keep } else { H2Pump.Close }
+                },
+                .Informational { .. } => H2Pump.Keep,
+                .Reset { .. } => H2Pump.Keep,
+                .GoAway { .. } => H2Pump.Close,
+            }
+        },
+        .Idle => H2Pump.Keep,
+        .Eof => H2Pump.Close,
+        .Failed => H2Pump.Close,
+    }
+}
+
+/// Serves the engine over cleartext HTTP/2 with prior knowledge (h2c, RFC 7540 §3.4) using
+/// `pkg/http`'s `H2Socket` server socket API. Each request stream is dispatched through the same
+/// `VeinExchange` pipeline (`TestReq`/`call_exchange`); multiple concurrent connections and
+/// multiplexed streams per connection are serviced by a non-blocking accept + poll loop.
+///
+/// Needs `std.tasks.Tasks` (for the loop sleep, e.g. `PoolTasks` / `std.sys.Host`) and an
+/// `http.SseHub` (`http.SseHub.None` when no SSE routes are used). Stops when the surrounding
+/// task scope is cancelled.
+pub fn Engine.run_h2(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.tasks.Tasks } fails { Error } {
+    let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
+    let bind_any: bool = false
+    let port: u16 = 0u16
+    match parsed {
+        .Ok(v) => {
+            bind_any = v.0
+            port = v.1
+        },
+        .Err(err) => {
+            drop_engine(move e)
+            fail err
+        },
+    }
+    let options: http.ServeOptions = serve_options(e, bind_any)
+    let shutdown: Shutdown = e.shutdown_handle()
+    defer Shutdown.release(move shutdown)
+    let outcome: Result<(), Error> = provide { VeinExchange(move e) } {
+        let listener_res: Result<std.os.Fd, std.sys.IoError> = try http.listen_on(options.addr, port)
+        match listener_res {
+            .Ok(listener) => {
+                defer std.sys.Net.close_quiet(move listener)
+                let nb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(listener, true)
+                match nb {
+                    .Err(_) => Result<(), Error>.Err(Error.ServeFailed {}),
+                    .Ok(_) => {
+                        let sockets: Vec<http.H2Socket> = Vec.new_linear<http.H2Socket>()
+                        let stop: bool = false
+                        while !stop {
+                            if std.tasks.scope_cancelled() || Shutdown.is_requested(shutdown) { stop = true; break }
+                            // Drain pending accepts (non-blocking listener).
+                            let accepting: bool = true
+                            while accepting {
+                                let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+                                match acc {
+                                    .Ok(fd) => {
+                                        let accepted: Result<http.H2Socket, http.FetchError> = try http.H2Socket.accept(move fd, http.H2Config {})
+                                        match accepted {
+                                            .Ok(sock) => {
+                                                sockets.push_linear(move sock)
+                                            },
+                                            .Err(_) => {},
+                                        }
+                                    },
+                                    .Err(err) => {
+                                        if err.kind is .WouldBlock {
+                                            accepting = false
+                                        } else {
+                                            stop = true
+                                            accepting = false
+                                        }
+                                    },
+                                }
+                            }
+                            if stop { break }
+                            // Service every live connection with a non-blocking poll.
+                            let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10u64)
+                            let active: u64 = sockets.len_linear()
+                            let keep: Vec<http.H2Socket> = Vec.new_linear<http.H2Socket>()
+                            for _ in 0..active {
+                                let popped: Result<http.H2Socket, std.NotFound> = try sockets.pop_linear()
+                                match popped {
+                                    .Ok(sock_val) => {
+                                        let sock: http.H2Socket = sock_val
+                                        let pump_result: H2Pump = h2_pump_conn(mut sock, deadline)
+                                        match pump_result {
+                                            .Keep => { keep.push_linear(move sock) },
+                                            .Close => { http.H2Socket.close(move sock) },
+                                        }
+                                    },
+                                    .Err(_) => break,
+                                }
+                            }
+                            Vec.drain_with<http.H2Socket>(move keep, |move sock: http.H2Socket| {
+                                sockets.push_linear(move sock)
+                            })
+                            let slept: Result<(), std.tasks.Cancelled> = try std.tasks.sleep(std.time.millis(1i64))
+                            if slept is .Err(_) { stop = true }
+                        }
+                        // Close remaining live connections on shutdown.
+                        Vec.drain_with<http.H2Socket>(move sockets, |move sock: http.H2Socket| {
+                            http.H2Socket.close(move sock)
+                        })
+                        Result<(), Error>.Ok(())
+                    },
+                }
+            },
+            .Err(_) => Result<(), Error>.Err(Error.ServeFailed {}),
+        }
+    }
+    match outcome {
+        .Ok(_) => {},
+        .Err(err) => fail err,
+    }
+}
+
+/// Top-level form of `Engine.run_h2`.
+pub fn run_h2(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.tasks.Tasks } fails { Error } {
+    e.run_h2(addr)?
+}
+
+/// Serves the engine over HTTPS with ALPN-negotiated HTTP/2 (`pkg/http`'s `http.accept_tls` +
+/// `H2Socket`). `server` must be configured with ALPN including `"h2"`; connections that
+/// negotiate HTTP/1.1 are closed (use `Engine.run_tls*` for HTTP/1.1 over TLS). Dispatches
+/// buffered request/reply streams through `VeinExchange` exactly like `Engine.run_h2`;
+/// established TLS connections are serviced concurrently in a non-blocking poll loop. SSE and
+/// WebSocket upgrades are not supported on this path. Stops when the surrounding task scope is
+/// cancelled. `pkg/tls` is pre-alpha and unaudited.
+pub fn Engine.run_h2_tls(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    defer tls.TlsServer.close(move server)
+    let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
+    let bind_any: bool = false
+    let port: u16 = 0u16
+    match parsed {
+        .Ok(v) => {
+            bind_any = v.0
+            port = v.1
+        },
+        .Err(err) => {
+            drop_engine(move e)
+            fail err
+        },
+    }
+    let options: http.ServeOptions = serve_options(e, bind_any)
+    let shutdown: Shutdown = e.shutdown_handle()
+    defer Shutdown.release(move shutdown)
+    let outcome: Result<(), Error> = provide { VeinExchange(move e) } {
+        let listener_res: Result<std.os.Fd, std.sys.IoError> = try http.listen_on(options.addr, port)
+        match listener_res {
+            .Ok(listener) => {
+                defer std.sys.Net.close_quiet(move listener)
+                let nb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(listener, true)
+                match nb {
+                    .Err(_) => Result<(), Error>.Err(Error.ServeFailed {}),
+                    .Ok(_) => {
+                        let sockets: Vec<http.H2Socket> = Vec.new_linear<http.H2Socket>()
+                        let stop: bool = false
+                        while !stop {
+                            if std.tasks.scope_cancelled() || Shutdown.is_requested(shutdown) { stop = true; break }
+                            let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+                            match acc {
+                                .Ok(fd) => {
+                                    let hs_deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10000u64)
+                                    let neg_res: Result<http.Negotiated, http.FetchError> = try http.accept_tls(move fd, server, http.H2Config {}, hs_deadline)
+                                    match neg_res {
+                                        .Ok(neg) => {
+                                            match neg {
+                                                .Http2 { peer } => {
+                                                    let sock: http.H2Socket = peer
+                                                    sockets.push_linear(move sock)
+                                                },
+                                                .Http1 { peer } => { http.H1Server.close(move peer) },
+                                            }
+                                        },
+                                        .Err(_) => {},
+                                    }
+                                },
+                                .Err(err) => {
+                                    if err.kind is .WouldBlock {
+                                        let slept: Result<(), std.tasks.Cancelled> = try std.tasks.sleep(std.time.millis(1i64))
+                                        if slept is .Err(_) { stop = true }
+                                    } else {
+                                        stop = true
+                                    }
+                                },
+                            }
+                            if stop { break }
+                            // Service every accepted TLS connection with a non-blocking poll.
+                            let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10u64)
+                            let active: u64 = sockets.len_linear()
+                            let keep: Vec<http.H2Socket> = Vec.new_linear<http.H2Socket>()
+                            for _ in 0..active {
+                                let popped: Result<http.H2Socket, std.NotFound> = try sockets.pop_linear()
+                                match popped {
+                                    .Ok(sock_val) => {
+                                        let sock: http.H2Socket = sock_val
+                                        match h2_pump_conn(mut sock, deadline) {
+                                            .Keep => { keep.push_linear(move sock) },
+                                            .Close => { http.H2Socket.close(move sock) },
+                                        }
+                                    },
+                                    .Err(_) => break,
+                                }
+                            }
+                            Vec.drain_with<http.H2Socket>(move keep, |move sock: http.H2Socket| {
+                                sockets.push_linear(move sock)
+                            })
+                        }
+                        Vec.drain_with<http.H2Socket>(move sockets, |move sock: http.H2Socket| {
+                            http.H2Socket.close(move sock)
+                        })
+                        Result<(), Error>.Ok(())
+                    },
+                }
+            },
+            .Err(_) => Result<(), Error>.Err(Error.ServeFailed {}),
+        }
+    }
+    match outcome {
+        .Ok(_) => {},
+        .Err(err) => fail err,
+    }
+}
+
+/// Top-level form of `Engine.run_h2_tls`.
+pub fn run_h2_tls(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    e.run_h2_tls(addr, move server)?
+}
+
+
+
+
+
+
+
+
+
+
+
+
+

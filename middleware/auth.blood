@@ -1,0 +1,312 @@
+/// Authentication middleware: multi-account HTTP Basic, API keys, and JWT Bearer tokens.
+namespace vein
+
+/// Config key holding newline-separated Base64 `user:password` tokens for `require_basic_accounts`.
+pub const BASIC_ACCOUNTS_CONFIG: str = "vein.basic_accounts"
+
+/// Config key holding the JSON array of accepted API keys.
+pub const API_KEYS_CONFIG: str = "vein.api_keys"
+
+/// Config key holding the request header name read by `api_key_guard` (default `X-API-Key`).
+pub const API_KEY_HEADER_CONFIG: str = "vein.api_key_header"
+
+/// Config key holding the JSON `JwtAuthConfig` for `require_bearer_jwt`.
+pub const JWT_AUTH_CONFIG: str = "vein.jwt"
+
+/// One account accepted by `Engine.basic_accounts`.
+@derive(std.Eq, std.Show)
+pub struct BasicAccount {
+    pub user: str,
+    pub password: str,
+}
+
+/// Configuration for the JWT Bearer middleware (`Engine.jwt_auth`).
+///
+/// `secret` is the raw UTF-8 HMAC secret for `HS256`/`HS384`/`HS512` (32/48/64 bytes minimum)
+/// or the standard-Base64 encoded 32-byte Ed25519 public key for `EdDSA`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct JwtAuthConfig {
+    pub secret: str,
+    pub algorithm: str = "HS256",
+    pub issuer: str = "",
+    pub audience: str = "",
+    pub leeway_secs: u64 = 0u64,
+    pub required_typ: str = "",
+}
+
+/// Adds HTTP Basic authentication that accepts any account in `accounts` to the current
+/// middleware stack. Accepted requests store the matched username under the `"user"` context
+/// key and `"basic"` under `"auth_method"`.
+///
+///     e.group("/admin") { mut g =>
+///         g.basic_accounts([
+///             vein.BasicAccount { user: "admin", password: "s3cret" },
+///             vein.BasicAccount { user: "ops", password: "hunter2" },
+///         ])
+///         g.get("/stats", stats)
+///     }
+pub fn Engine.basic_accounts(mut e: Engine, accounts: [BasicAccount]) {
+    let spec: str = ""
+    let first: bool = true
+    for acct in accounts {
+        let raw: str = "${acct.user}:${acct.password}"
+        let token: str = base64_standard(raw)
+        if !first { spec.push("\n") }
+        first = false
+        spec.push(token)
+    }
+    e.set_config(BASIC_ACCOUNTS_CONFIG, spec)
+    e.use(require_basic_accounts)
+}
+
+/// Multi-account Basic auth middleware; see `Engine.basic_accounts`.
+pub fn require_basic_accounts(mut c: Context) {
+    let spec: str = cfg_get(c, BASIC_ACCOUNTS_CONFIG) ?? ""
+    if spec.trim().len() == 0u64 {
+        basic_accounts_reject(mut c)
+        return
+    }
+    let auth: str = c.get_header("Authorization").trim().clone()
+    let lower: str = std.text.ascii_lower_str(auth)
+    if !lower.starts_with("basic ") {
+        basic_accounts_reject(mut c)
+        return
+    }
+    let token: str = auth[6u64..].trim().clone()
+    if token.len() == 0u64 {
+        basic_accounts_reject(mut c)
+        return
+    }
+    let got: Vec<u8> = std.bytes.of_str(token)
+    let matched_token: str = ""
+    for line in spec.split("\n") {
+        let candidate: str = line.trim().clone()
+        if candidate.len() == 0u64 { continue }
+        let want: Vec<u8> = std.bytes.of_str(candidate)
+        if std.crypto.ct_eq(got.view_of(), want.view_of()) {
+            matched_token = candidate
+            break
+        }
+    }
+    if matched_token.len() == 0u64 {
+        basic_accounts_reject(mut c)
+        return
+    }
+    let creds: str = base64_standard_decode(matched_token) ?? ""
+    let colon: u64 = creds.find(":") ?? creds.len()
+    let user: str = creds[..colon].clone()
+    c.set("user", user)
+    c.set("auth_method", "basic")
+    c.next()
+}
+
+priv fn basic_accounts_reject(mut c: Context) {
+    c.header_set("WWW-Authenticate", "Basic realm=\"Authorization Required\"")
+    c.abort_with_status(401u16)
+}
+
+/// Adds API-key authentication reading the `X-API-Key` request header.
+///
+///     e.api_keys(["key-one", "key-two"])
+pub fn Engine.api_keys(mut e: Engine, keys: [str]) {
+    e.api_keys_header("X-API-Key", keys)
+}
+
+/// Like `Engine.api_keys`, reading the key from custom header `header_name`. Accepted requests
+/// store the presented key under `"api_key"` and `"api_key"` under `"auth_method"`.
+pub fn Engine.api_keys_header(mut e: Engine, header_name: str, keys: [str]) {
+    let list: Vec<str> = []
+    for k in keys { list.push(k.clone()) }
+    e.set_config(API_KEYS_CONFIG, std.json.encode(list))
+    e.set_config(API_KEY_HEADER_CONFIG, header_name)
+    e.use(api_key_guard)
+}
+
+/// API-key middleware; see `Engine.api_keys`.
+pub fn api_key_guard(mut c: Context) {
+    let raw: str = cfg_get(c, API_KEYS_CONFIG) ?? ""
+    if raw.len() == 0u64 {
+        auth_reject_unauthorized(mut c)
+        return
+    }
+    let keys: Vec<str> = match try std.json.decode<Vec<str>>(raw) {
+        .Ok(v) => v,
+        .Err(_) => {
+            auth_reject_unauthorized(mut c)
+            return
+        },
+    }
+    let header_name: str = cfg_get(c, API_KEY_HEADER_CONFIG) ?? "X-API-Key"
+    let got: str = c.get_header(header_name).trim().clone()
+    if got.len() == 0u64 || keys.len() == 0u64 {
+        auth_reject_unauthorized(mut c)
+        return
+    }
+    let got_bytes: Vec<u8> = std.bytes.of_str(got)
+    let matched: bool = false
+    for k in keys {
+        let kb: Vec<u8> = std.bytes.of_str(k)
+        if std.crypto.ct_eq(got_bytes.view_of(), kb.view_of()) {
+            matched = true
+            break
+        }
+    }
+    if !matched {
+        auth_reject_unauthorized(mut c)
+        return
+    }
+    c.set("api_key", got)
+    c.set("auth_method", "api_key")
+    c.next()
+}
+
+/// Adds JWT Bearer authentication to the current middleware stack using `config`. Requests must
+/// carry `Authorization: Bearer <jwt>` with a valid signature, allowed algorithm, `exp`, and any
+/// configured `issuer`/`audience`/`required_typ`. Verified requests get `"user"` (the `sub` claim
+/// when present), `"jwt.sub"`, `"jwt.iss"`, `"jwt.aud"`, `"jwt.jti"`, and `"auth_method"`.
+/// Failures answer `401` with a Bearer `WWW-Authenticate` challenge and `{"error":"unauthorized"}`.
+///
+///     e.jwt_hs256("a-32-byte-or-longer-hmac-secret...", "https://auth.example", "api.example")
+pub fn Engine.jwt_auth(mut e: Engine, config: JwtAuthConfig) {
+    e.set_config(JWT_AUTH_CONFIG, std.json.encode(config))
+    e.use(require_bearer_jwt)
+}
+
+/// Convenience for `Engine.jwt_auth` with `HS256` and the given `secret`, `issuer`, `audience`.
+pub fn Engine.jwt_hs256(mut e: Engine, secret: str, issuer: str, audience: str) {
+    e.jwt_auth(JwtAuthConfig {
+        secret: secret.clone(),
+        algorithm: "HS256",
+        issuer: issuer.clone(),
+        audience: audience.clone(),
+    })
+}
+
+/// JWT Bearer middleware; see `Engine.jwt_auth`.
+pub fn require_bearer_jwt(mut c: Context) {
+    let raw: str = cfg_get(c, JWT_AUTH_CONFIG) ?? ""
+    if raw.len() == 0u64 {
+        jwt_reject(mut c, "invalid_token")
+        return
+    }
+    let config: JwtAuthConfig = match try std.json.decode<JwtAuthConfig>(raw) {
+        .Ok(v) => v,
+        .Err(_) => {
+            jwt_reject(mut c, "invalid_token")
+            return
+        },
+    }
+    let auth: str = c.get_header("Authorization").trim().clone()
+    let lower: str = std.text.ascii_lower_str(auth)
+    if !lower.starts_with("bearer ") {
+        jwt_reject(mut c, "invalid_request")
+        return
+    }
+    let token: str = auth[7u64..].trim().clone()
+    if token.len() == 0u64 {
+        jwt_reject(mut c, "invalid_request")
+        return
+    }
+    let alg: jwt.Algorithm = match try jwt.Algorithm.parse(config.algorithm.trim()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            jwt_reject(mut c, "invalid_token")
+            return
+        },
+    }
+    let vk_opt: Option<jwt.VerifyingKey> = jwt_verifying_key(alg, config.secret)
+    let .Some(vk) = vk_opt else {
+        jwt_reject(mut c, "invalid_token")
+        return
+    }
+    let policy: jwt.Validation = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.only(alg),
+        now: c.now_unix(),
+        leeway: config.leeway_secs,
+        issuer: if config.issuer.len() > 0u64 { .Some(config.issuer.clone()) } else { .None },
+        audience: if config.audience.len() > 0u64 { .Some(config.audience.clone()) } else { .None },
+        required_typ: if config.required_typ.len() > 0u64 { .Some(config.required_typ.clone()) } else { .None },
+    }
+    let verified: jwt.VerifiedClaims = match try jwt.verify_claims(token, vk, policy) {
+        .Ok(v) => v,
+        .Err(_) => {
+            jwt_reject(mut c, "invalid_token")
+            return
+        },
+    }
+    let claims: jwt.Claims = verified.claims
+    if claims.sub is .Some(sub) {
+        c.set("jwt.sub", sub.clone())
+        c.set("user", sub.clone())
+    }
+    if claims.iss is .Some(iss) {
+        c.set("jwt.iss", iss.clone())
+    }
+    if claims.aud is .Some(aud) {
+        let aud_text: str = match aud {
+            .Single(s) => s.clone(),
+            .Many(xs) => {
+                let out: str = ""
+                let first: bool = true
+                for x in xs {
+                    if !first { out.push(",") }
+                    first = false
+                    out.push(x.clone())
+                }
+                out
+            },
+        }
+        c.set("jwt.aud", aud_text)
+    }
+    if claims.jti is .Some(jti) {
+        c.set("jwt.jti", jti.clone())
+    }
+    c.set("auth_method", "bearer")
+    c.next()
+}
+
+/// Builds the algorithm-pinned verifying key from a `JwtAuthConfig.secret`.
+priv fn jwt_verifying_key(alg: jwt.Algorithm, secret: str) -> Option<jwt.VerifyingKey> {
+    match alg {
+        .HS256 => {
+            let bytes: Vec<u8> = std.bytes.of_str(secret)
+            match try jwt.VerifyingKey.hs256(bytes.view_of()) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        },
+        .HS384 => {
+            let bytes: Vec<u8> = std.bytes.of_str(secret)
+            match try jwt.VerifyingKey.hs384(bytes.view_of()) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        },
+        .HS512 => {
+            let bytes: Vec<u8> = std.bytes.of_str(secret)
+            match try jwt.VerifyingKey.hs512(bytes.view_of()) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        },
+        .EdDSA => {
+            let decoded: Vec<u8> = match try std.enc.base64_decode_vec(std.bytes.of_str(secret), std.enc.Base64.Standard) {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            match try jwt.VerifyingKey.ed25519_public(decoded.view_of()) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        },
+    }
+}
+
+priv fn jwt_reject(mut c: Context, error_code: str) {
+    c.header_set("WWW-Authenticate", "Bearer realm=\"Authorization Required\", error=\"$error_code\"")
+    c.abort_with_json<BindError>(401u16, BindError { error: "unauthorized" })
+}
+
+priv fn auth_reject_unauthorized(mut c: Context) {
+    c.abort_with_json<BindError>(401u16, BindError { error: "unauthorized" })
+}

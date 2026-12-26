@@ -1,0 +1,394 @@
+/// Cron jobs: register 5-field POSIX cron schedules (parsed by `pkg/schedule`) whose callbacks
+/// run inside the serving loop (or on manual `Engine.cron_tick` calls in tests). Callbacks get a
+/// `CronTask` handle with the engine store, job queue, SSE publishing and WebSocket broadcasts,
+/// so a cron job can enqueue work for a worker that holds host services.
+namespace vein
+
+/// Status of one registered cron job (`Engine.cron_list`).
+@derive(std.Eq, std.Show)
+pub struct CronInfo {
+    /// Name given to `Engine.cron` (or the job kind for `Engine.cron_job`).
+    pub name: str,
+    /// Cron expression as registered (trimmed input).
+    pub expr: str,
+    /// Job kind enqueued automatically (`""` for callback jobs).
+    pub kind: str = "",
+    /// Next scheduled fire time in Unix milliseconds (`None` before the first tick or when the
+    /// expression has no future occurrence within range).
+    pub next_ms: Option<u64> = .None,
+}
+
+/// One registered cron job (stored in `Engine.cron_jobs`; immutable once serving starts).
+priv struct CronEntry {
+    priv name: str,
+    priv expr: str,
+    priv handler: Option<fn(mut CronTask) -> ()> = .None,
+    priv job_kind: str = "",
+    priv job_payload: str = "",
+}
+
+/// Shared per-job schedule state stored on the `Engine`: `next[i]` is the next fire time of
+/// `Engine.cron_jobs[i]` in Unix milliseconds (UTC). `-1` = not initialized by a tick yet, `0` =
+/// no future occurrence, otherwise the next matching minute. Kept free of function pointers so
+/// `Mutex<CronState>` stays `Portable`.
+priv struct CronState {
+    priv next: Vec<i64> = [],
+}
+
+/// One due job copied out of `CronState` before its callback runs (no lock held while calling it).
+priv struct CronFire {
+    priv name: str,
+    priv expr: str,
+    priv handler: Option<fn(mut CronTask) -> ()> = .None,
+    priv job_kind: str = "",
+    priv job_payload: str = "",
+}
+
+/// Control plane implemented by `VeinApp` / `VeinExchange` for their serving loops: checks due
+/// cron jobs on every reactor turn and exposes the earliest next fire time so the loop can wake
+/// even when the server is idle. Layer implementations also flush events queued by cron
+/// callbacks (through `http.SseHub` in `VeinExchange`; dropped in buffered `VeinApp`).
+pub service CronControl {
+    /// Runs due cron jobs for `now_ms` (Unix milliseconds) and returns how many fired.
+    fn tick(now_ms: u64) -> u64
+    /// Earliest next fire time in Unix milliseconds (`Some(0)` while any job is still
+    /// uninitialized; `None` when there are no jobs or none has a future occurrence).
+    fn next_ms() -> Option<u64>
+}
+
+/// Handle passed to a cron callback (`Engine.cron`). It exposes the handler-safe subset of the
+/// framework: the engine store, job enqueueing, SSE publishing (`publish_event`, flushed by the
+/// Exchange layer) and WebSocket broadcasts. Host services (`std.sys.Fs`, `sql.Db`,
+/// `http.Client`, ...) remain available only to the job worker that drains the queue
+/// (`Engine.job_queue`).
+pub struct CronTask {
+    priv name: str,
+    priv expr: str,
+    priv fired_at_ms: u64,
+    priv store: view std.sync.Shared<std.sync.Mutex<Store>>,
+    priv published_count: u64 = 0u64,
+}
+
+/// Name of the cron job being run.
+pub fn CronTask.name(t: CronTask) -> str {
+    t.name.clone()
+}
+
+/// Cron expression of the job being run.
+pub fn CronTask.expr(t: CronTask) -> str {
+    t.expr.clone()
+}
+
+/// Scheduled fire time of this run in Unix milliseconds (UTC).
+pub fn CronTask.fired_at_ms(t: CronTask) -> u64 {
+    t.fired_at_ms
+}
+
+/// Scheduled fire time of this run in Unix seconds.
+pub fn CronTask.fired_at_unix(t: CronTask) -> i64 {
+    (t.fired_at_ms / 1000u64).to_i64()
+}
+
+/// How many SSE events this run queued with `CronTask.publish_event`.
+pub fn CronTask.published_event_count(t: CronTask) -> u64 {
+    t.published_count
+}
+
+/// Writes `value` as JSON under `key` in the engine-wide store.
+pub fn CronTask.store_set<T: std.Json>(mut t: CronTask, key: str, value: T) {
+    let text: str = std.json.encode(value)
+    std.sync.Shared.with_mutex<Store, ()>(t.store, |mut s: Store| -> () {
+        s.slots.insert(key.clone(), text.clone())
+        s.dirty = true
+    })
+}
+
+/// Reads and decodes the JSON value under `key`, or `None` when missing or invalid.
+pub fn CronTask.store_get<T: std.Json>(t: CronTask, key: str) -> Option<T> {
+    let found: Option<str> = std.sync.Shared.with_mutex<Store, Option<str>>(t.store, |mut s: Store| -> Option<str> {
+        match s.slots.get_view(key) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        }
+    })
+    let .Some(raw) = found else { return .None }
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Reads `key` from the store, or returns `fallback` when missing or invalid.
+pub fn CronTask.store_get_or<T: std.Json>(t: CronTask, key: str, move fallback: T) -> T {
+    let found: Option<T> = t.store_get<T>(key)
+    let .Some(v) = found else { return fallback }
+    v
+}
+
+/// Removes `key` from the engine-wide store.
+pub fn CronTask.store_delete(mut t: CronTask, key: str) {
+    std.sync.Shared.with_mutex<Store, ()>(t.store, |mut s: Store| -> () {
+        let _ = s.slots.remove(key)
+        s.dirty = true
+    })
+}
+
+/// Whether `key` exists in the engine-wide store.
+pub fn CronTask.store_has(t: CronTask, key: str) -> bool {
+    std.sync.Shared.with_mutex<Store, bool>(t.store, |mut s: Store| -> bool {
+        s.slots.contains(key)
+    })
+}
+
+/// Every store key currently present.
+pub fn CronTask.store_keys(t: CronTask) -> Vec<str> {
+    std.sync.Shared.with_mutex<Store, Vec<str>>(t.store, |mut s: Store| -> Vec<str> {
+        let out: Vec<str> = []
+        for k in s.slots.keys_view() {
+            out.push(k.clone())
+        }
+        out
+    })
+}
+
+/// Enqueues a background job on the engine queue (`Engine.job_queue`) with `fired_at_unix` as
+/// its creation time; returns the job id.
+pub fn CronTask.enqueue_job(t: CronTask, kind: str, payload: str) -> u64 {
+    jobs_push_store(t.store, kind, payload, t.fired_at_unix())
+}
+
+/// Number of pending jobs in the engine queue.
+pub fn CronTask.job_count(t: CronTask) -> u64 {
+    jobs_len_store(t.store)
+}
+
+/// Queues one SSE event on `topic`; `VeinExchange` flushes queued cron events through its
+/// `http.SseHub` when the tick returns (with ids/replay when `Engine.set_sse_replay` is on).
+pub fn CronTask.publish_event(mut t: CronTask, topic: str, event: str, data: str) {
+    let msg: PublishedEvent = PublishedEvent { topic: topic.clone(), event: event.clone(), data: data.clone() }
+    std.sync.Shared.with_mutex<Store, ()>(t.store, |mut s: Store| -> () {
+        s.cron_outbox.push(msg.clone())
+    })
+    t.published_count += 1u64
+}
+
+/// Queues a text broadcast for every WebSocket session subscribed to `topic`
+/// (`WsConn.subscribe` / `Context.ws_broadcast`); delivered on the Exchange loop's next turn.
+pub fn CronTask.ws_broadcast(t: CronTask, topic: str, text: str) {
+    let msg: WsBroadcast = WsBroadcast { topic: topic.clone(), text: text.clone() }
+    std.sync.Shared.with_mutex<Store, ()>(t.store, |mut s: Store| -> () {
+        s.ws_outbox.push(msg.clone())
+    })
+}
+
+priv fn cron_parse(expr: str) -> Result<schedule.CronSchedule, str> {
+    let text: str = expr.trim().clone()
+    let res: Result<schedule.CronSchedule, schedule.CronError> = try schedule.CronSchedule.parse(text)
+    match res {
+        .Ok(s) => .Ok(s),
+        .Err(err) => .Err("invalid cron expression '$text': ${std.text.show(err)}"),
+    }
+}
+
+/// Converts `now_ms` (Unix milliseconds, saturating at the `i64` nanosecond range) to the next
+/// matching cron time in Unix milliseconds (UTC). Returns `0` when there is no future
+/// occurrence; callers use `-1` only as the uninitialized sentinel.
+priv fn cron_next_after_ms(expr: str, now_ms: u64) -> i64 {
+    let parsed: Result<schedule.CronSchedule, str> = cron_parse(expr)
+    let sched: schedule.CronSchedule = match parsed {
+        .Ok(s) => s,
+        .Err(_) => return 0i64,
+    }
+    let max_ms: u64 = 9_223_372_036_853u64
+    let clamped: u64 = if now_ms > max_ms { max_ms } else { now_ms }
+    let now_ns: i64 = clamped.to_i64() * 1_000_000i64
+    match sched.next_after_utc(now_ns) {
+        .Some(ns) => {
+            if ns <= 0i64 {
+                0i64
+            } else {
+                let ms: i64 = ns / 1_000_000i64
+                if ms > 0i64 { ms } else { 0i64 }
+            }
+        },
+        .None => 0i64,
+    }
+}
+
+/// Registers a cron job: `expr` is a 5-field POSIX cron expression (`min hour dom month dow`, or
+/// an `@`-preset like `@daily`; see `pkg/schedule`) evaluated in **UTC**. `name` labels the job in
+/// `Engine.cron_list` and `CronTask.name`. Returns `.Err(message)` (leaving the engine unchanged)
+/// when `expr` is invalid.
+///
+/// The callback runs on the serving loop's thread (or via `Engine.cron_tick`) when the scheduled
+/// minute is reached. Each due job fires at most once per tick; missed occurrences (for example
+/// while the server was busy) are coalesced, and the next fire is computed after the current
+/// time. `run` / `run_exchange` servers check cron jobs automatically; in-memory tests can call
+/// `Engine.cron_tick(e, now_ms)` directly. Register jobs before serving starts.
+///
+///     fn daily_cleanup(mut t: vein.CronTask) {
+///         let _ = t.enqueue_job("cleanup.expired", "{}")
+///         t.publish_event("system", "maintenance.started", "daily")
+///     }
+///     let _ = e.cron("0 3 * * *", "daily-cleanup", daily_cleanup)
+pub fn Engine.cron(mut e: Engine, expr: str, name: str, h: fn(mut CronTask) -> ()) -> Result<(), str> {
+    let parsed: Result<schedule.CronSchedule, str> = cron_parse(expr)
+    match parsed {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    e.cron_jobs.push(CronEntry {
+        name: name.trim().clone(),
+        expr: expr.trim().clone(),
+        handler: .Some(h),
+    })
+    std.sync.Shared.with_mutex<CronState, ()>(e.cron, |mut st: CronState| -> () {
+        st.next.push(-1i64)
+    })
+    .Ok(())
+}
+
+/// Registers a cron job that enqueues a background job (`kind`, opaque text `payload`) on the
+/// engine job queue (`Engine.job_queue`) every time `expr` is due. Same expression rules and
+/// error behavior as `Engine.cron`; the name reported by `Engine.cron_list` is `kind`.
+///
+///     let _ = e.cron_job("*/15 * * * *", "reports.refresh", "{}")
+pub fn Engine.cron_job(mut e: Engine, expr: str, kind: str, payload: str) -> Result<(), str> {
+    let parsed: Result<schedule.CronSchedule, str> = cron_parse(expr)
+    match parsed {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    e.cron_jobs.push(CronEntry {
+        name: kind.trim().clone(),
+        expr: expr.trim().clone(),
+        handler: .None,
+        job_kind: kind.clone(),
+        job_payload: payload.clone(),
+    })
+    std.sync.Shared.with_mutex<CronState, ()>(e.cron, |mut st: CronState| -> () {
+        st.next.push(-1i64)
+    })
+    .Ok(())
+}
+
+/// Number of registered cron jobs.
+pub fn Engine.cron_count(e: Engine) -> u64 {
+    e.cron_jobs.len()
+}
+
+/// Describes every registered cron job in registration order.
+pub fn Engine.cron_list(e: Engine) -> Vec<CronInfo> {
+    let nexts: Vec<i64> = std.sync.Shared.with_mutex<CronState, Vec<i64>>(e.cron, |mut st: CronState| -> Vec<i64> {
+        let out: Vec<i64> = []
+        for i in 0..st.next.len() {
+            out.push(st.next[i])
+        }
+        out
+    })
+    let out: Vec<CronInfo> = []
+    for i in 0..e.cron_jobs.len() {
+        let entry = e.cron_jobs[i]
+        let next: i64 = if i < nexts.len() { nexts[i] } else { -1i64 }
+        let next_opt: Option<u64> = if next > 0i64 { .Some(next.to_u64()) } else { .None }
+        out.push(CronInfo {
+            name: entry.name.clone(),
+            expr: entry.expr.clone(),
+            kind: entry.job_kind.clone(),
+            next_ms: next_opt,
+        })
+    }
+    out
+}
+
+/// Removes every registered cron job.
+pub fn Engine.cron_clear(mut e: Engine) {
+    e.cron_jobs.clear()
+    std.sync.Shared.with_mutex<CronState, ()>(e.cron, |mut st: CronState| -> () {
+        st.next.clear()
+    })
+}
+
+/// Earliest next cron fire time in Unix milliseconds for the serving loop's wait timer:
+/// `Some(0)` while any registered job has not been initialized by a tick yet, `None` when there
+/// are no jobs or no job has a future occurrence.
+pub fn Engine.cron_next_ms(e: Engine) -> Option<u64> {
+    std.sync.Shared.with_mutex<CronState, Option<u64>>(e.cron, |mut st: CronState| -> Option<u64> {
+        let best: Option<u64> = .None
+        for i in 0..st.next.len() {
+            let next: i64 = st.next[i]
+            if next < 0i64 {
+                return .Some(0u64)
+            }
+            if next > 0i64 {
+                let t: u64 = next.to_u64()
+                match best {
+                    .Some(cur) => if t < cur { best = .Some(t) },
+                    .None => best = .Some(t),
+                }
+            }
+        }
+        best
+    })
+}
+
+/// Runs every cron job due at `now_ms` (Unix milliseconds, UTC): the first call for a job only
+/// initializes its next fire time (strictly after `now_ms`); later calls fire jobs whose
+/// `next_ms <= now_ms` once, enqueueing their job / invoking their callback and advancing the
+/// schedule to the next matching time after `now_ms`. Returns how many jobs fired. The serving
+/// loops call this automatically; tests can drive it with chosen timestamps.
+pub fn Engine.cron_tick(e: Engine, now_ms: u64) -> u64 {
+    let jobs_len: u64 = e.cron_jobs.len()
+    let fires: Vec<CronFire> = std.sync.Shared.with_mutex<CronState, Vec<CronFire>>(e.cron, |mut st: CronState| -> Vec<CronFire> {
+        let due: Vec<CronFire> = []
+        for i in 0..jobs_len {
+            if i >= e.cron_jobs.len() || i >= st.next.len() { continue }
+            let next: i64 = st.next[i]
+            if next < 0i64 {
+                let expr: str = e.cron_jobs[i].expr.clone()
+                let new_next: i64 = cron_next_after_ms(expr, now_ms)
+                st.next[i] = new_next
+            } else if next > 0i64 && next.to_u64() <= now_ms {
+                let expr: str = e.cron_jobs[i].expr.clone()
+                let new_next: i64 = cron_next_after_ms(expr, now_ms)
+                due.push(CronFire {
+                    name: e.cron_jobs[i].name.clone(),
+                    expr: e.cron_jobs[i].expr.clone(),
+                    handler: e.cron_jobs[i].handler,
+                    job_kind: e.cron_jobs[i].job_kind.clone(),
+                    job_payload: e.cron_jobs[i].job_payload.clone(),
+                })
+                st.next[i] = new_next
+            }
+        }
+        due
+    })
+    let fired: u64 = fires.len()
+    for f in fires {
+        let task: CronTask = CronTask {
+            name: f.name.clone(),
+            expr: f.expr.clone(),
+            fired_at_ms: now_ms,
+            store: e.store,
+        }
+        match f.handler {
+            .Some(h) => h(mut task),
+            .None => {
+                if f.job_kind.len() > 0u64 {
+                    let _ = task.enqueue_job(f.job_kind.clone(), f.job_payload.clone())
+                }
+            },
+        }
+    }
+    fired
+}
+
+/// Drains SSE events queued by cron callbacks (`CronTask.publish_event`) since the last call.
+/// `VeinExchange` drains and publishes them through `http.SseHub` after each cron tick; in-memory
+/// tests can inspect them directly.
+pub fn Engine.take_cron_events(e: Engine) -> Vec<PublishedEvent> {
+    std.sync.Shared.with_mutex<Store, Vec<PublishedEvent>>(e.store, |mut s: Store| -> Vec<PublishedEvent> {
+        let empty: Vec<PublishedEvent> = []
+        std.mem.replace(mut s.cron_outbox, move empty)
+    })
+}

@@ -1,0 +1,251 @@
+/// Shared request telemetry: Prometheus metrics (`pkg/metrics`), OpenTelemetry tracing
+/// (`pkg/otel`), and the wall-clock time sampled when each request starts.
+namespace vein
+
+/// Engine-wide telemetry state shared with every request `Context`. Metrics and tracing are set
+/// up lazily so an engine that uses neither pays only a mutex lock when a handler never asks.
+pub struct TelemetryState {
+    priv registry: Option<metrics.Registry> = .None,
+    priv requests: Option<metrics.CounterVec> = .None,
+    priv duration: Option<metrics.HistogramVec> = .None,
+    priv tracer: Option<otel.Tracer> = .None,
+    priv batch: Option<otel.BatchProcessor> = .None,
+    priv service: str = "",
+    /// Token-bucket limiters shared by the rate-limit middleware, keyed by limit config + client.
+    priv limiters: Map<str, ratelimit.Limiter>,
+}
+
+/// Creates the empty telemetry state stored in `Engine.new`.
+priv fn new_telemetry_state() -> TelemetryState {
+    TelemetryState { limiters: Map.new() }
+}
+
+/// Wall-clock nanoseconds since the Unix epoch, clamped to `0` before 1970. Layers sample this
+/// once per request and stash it on the `Context` so service-free middleware (`jwt`, structured
+/// logging, tracing) can read wall time without declaring `needs { std.sys.Clock }`.
+pub fn wall_unix_ns() -> u64 needs { std.sys.Clock } {
+    let w: i64 = std.time.wall_ns()
+    if w <= 0i64 { 0u64 } else { w.to_u64() }
+}
+
+/// Wall-clock time sampled when this request started, in nanoseconds since the Unix epoch.
+pub fn Context.now_unix_ns(c: Context) -> u64 {
+    c.now_unix_ns
+}
+
+/// Wall-clock time sampled when this request started, in seconds since the Unix epoch.
+pub fn Context.now_unix(c: Context) -> i64 {
+    (c.now_unix_ns / 1_000_000_000u64).to_i64()
+}
+
+/// Milliseconds since the Unix epoch for this request.
+pub fn Context.now_unix_ms(c: Context) -> u64 {
+    c.now_unix_ns / 1_000_000u64
+}
+
+/// Creates and registers the HTTP metric families on first use.
+priv fn ensure_metrics(mut st: TelemetryState) {
+    if st.registry is .Some(_) { return }
+    let reg: metrics.Registry = metrics.Registry.new()
+    let reqs: metrics.CounterVec = match try reg.counter_vec(
+        "http_requests_total",
+        "Total HTTP requests handled by vein.",
+        ["method", "route", "status"],
+    ) {
+        .Ok(v) => v,
+        .Err(_) => {
+            reg.close()
+            return
+        },
+    }
+    let durs: metrics.HistogramVec = match try reg.histogram_vec(
+        "http_request_duration_seconds",
+        "HTTP request latency in seconds.",
+        ["method", "route"],
+        metrics.default_buckets(),
+    ) {
+        .Ok(v) => v,
+        .Err(_) => {
+            reqs.close()
+            reg.close()
+            return
+        },
+    }
+    let old_reg: Option<metrics.Registry> = std.mem.replace(mut st.registry, Option.Some(move reg))
+    match move old_reg {
+        .Some(v) => v.close(),
+        .None => (),
+    }
+    let old_reqs: Option<metrics.CounterVec> = std.mem.replace(mut st.requests, Option.Some(move reqs))
+    match move old_reqs {
+        .Some(v) => v.close(),
+        .None => (),
+    }
+    let old_durs: Option<metrics.HistogramVec> = std.mem.replace(mut st.duration, Option.Some(move durs))
+    match move old_durs {
+        .Some(v) => v.close(),
+        .None => (),
+    }
+}
+
+/// Records one completed request in the engine's Prometheus registry.
+pub fn Context.metrics_observe(c: Context, method: str, route: str, status: u16, seconds: f64) {
+    let status_text: str = ""
+    status_text.push_u64(status.to_u64())
+    std.sync.Shared.with_mutex<TelemetryState, ()>(c.telemetry, |mut st: TelemetryState| -> () {
+        ensure_metrics(mut st)
+        let reqs_opt: Option<metrics.CounterVec> = std.mem.replace(mut st.requests, Option.None)
+        match move reqs_opt {
+            .Some(reqs) => {
+                reqs.inc([method.clone(), route.clone(), status_text.clone()]) ?? ()
+                let old_reqs: Option<metrics.CounterVec> = std.mem.replace(mut st.requests, Option.Some(move reqs))
+                match move old_reqs {
+                    .Some(v) => v.close(),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        let durs_opt: Option<metrics.HistogramVec> = std.mem.replace(mut st.duration, Option.None)
+        match move durs_opt {
+            .Some(durs) => {
+                durs.observe([method.clone(), route.clone()], seconds) ?? ()
+                let old_durs: Option<metrics.HistogramVec> = std.mem.replace(mut st.duration, Option.Some(move durs))
+                match move old_durs {
+                    .Some(v) => v.close(),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    })
+}
+
+/// Exports the engine's Prometheus text exposition, or `None` when metrics are unavailable.
+pub fn Context.metrics_scrape(c: Context) -> Option<(str, str)> {
+    std.sync.Shared.with_mutex<TelemetryState, Option<(str, str)>>(c.telemetry, |mut st: TelemetryState| -> Option<(str, str)> {
+        ensure_metrics(mut st)
+        let reg_opt: Option<metrics.Registry> = std.mem.replace(mut st.registry, Option.None)
+        let .Some(reg) = reg_opt else { return .None }
+        let text: str = reg.export_prometheus()
+        let old_reg: Option<metrics.Registry> = std.mem.replace(mut st.registry, Option.Some(move reg))
+        match move old_reg {
+            .Some(v) => v.close(),
+            .None => (),
+        }
+        .Some((metrics.CONTENT_TYPE_PROMETHEUS.clone(), text))
+    })
+}
+
+/// Exports the engine's Prometheus text exposition (for tests and custom `/metrics` handlers).
+pub fn Engine.metrics_text(e: Engine) -> str {
+    std.sync.Shared.with_mutex<TelemetryState, str>(e.telemetry, |mut st: TelemetryState| -> str {
+        ensure_metrics(mut st)
+        let reg_opt: Option<metrics.Registry> = std.mem.replace(mut st.registry, Option.None)
+        let .Some(reg) = reg_opt else { return "" }
+        let text: str = reg.export_prometheus()
+        let old_reg: Option<metrics.Registry> = std.mem.replace(mut st.registry, Option.Some(move reg))
+        match move old_reg {
+            .Some(v) => v.close(),
+            .None => (),
+        }
+        text
+    })
+}
+
+/// Sets up the OTel tracer and span batch for `service_name` if not configured yet.
+priv fn ensure_tracing(mut st: TelemetryState, service_name: str) {
+    if st.tracer is .Some(_) { return }
+    let seed: u64 = std.perf.now_ns() ^ 0x9e37_79b9_7f4a_7c15u64
+    let tr: otel.Tracer = otel.Tracer.seeded(otel.TracerConfig {
+        scope: otel.Scope.new("vein", "0.1.0"),
+    }, seed)
+    let batch: otel.BatchProcessor = otel.BatchProcessor.new(
+        otel.Resource.with_service_name(service_name),
+        otel.BatchConfig.default(),
+    )
+    st.tracer = .Some(move tr)
+    st.batch = .Some(move batch)
+    st.service = service_name.clone()
+}
+
+/// Configures tracing for the engine with a service name (called by `Engine.tracing`).
+priv fn configure_tracing(mut e: Engine, service_name: str) {
+    std.sync.Shared.with_mutex<TelemetryState, ()>(e.telemetry, |mut st: TelemetryState| -> () {
+        ensure_tracing(mut st, service_name.clone())
+    })
+}
+
+/// Starts a server span for this request when tracing is enabled, using the wall-clock start time
+/// sampled by the layer. Returns `None` when no tracer was configured.
+pub fn Context.trace_start(c: Context, name: str, kind: otel.SpanKind, parent: otel.SpanContext) -> Option<otel.Span> {
+    let start_ns: u64 = c.now_unix_ns
+    std.sync.Shared.with_mutex<TelemetryState, Option<otel.Span>>(c.telemetry, |mut st: TelemetryState| -> Option<otel.Span> {
+        let tracer_opt: Option<otel.Tracer> = st.tracer.take()
+        let .Some(tr) = tracer_opt else { return .None }
+        let span: otel.Span = tr.start_span(name.clone(), kind, parent, start_ns)
+        st.tracer = .Some(move tr)
+        .Some(move span)
+    })
+}
+
+/// Ends `span`, sets its status from the HTTP response code, queues it into the batch, and
+/// writes the W3C `traceparent` response header for the finished span.
+pub fn Context.trace_finish(mut c: Context, move span: otel.Span, status: u16) {
+    let end_ns: u64 = c.now_unix_ns
+    if status >= 500u16 {
+        span.set_status(.Error, "server error")
+    } else {
+        span.set_status(.Ok, "")
+    }
+    let finished: Option<otel.SpanData> = span.finish(end_ns)
+    let .Some(data) = finished else { return }
+    let traceparent: str = otel.format_traceparent(data.context)
+    c.header_set("traceparent", traceparent)
+    std.sync.Shared.with_mutex<TelemetryState, ()>(c.telemetry, |mut st: TelemetryState| -> () {
+        let batch_opt: Option<otel.BatchProcessor> = st.batch.take()
+        let .Some(bp) = batch_opt else { return }
+        let _ = bp.on_end(move data)
+        st.batch = .Some(move bp)
+    })
+}
+
+/// Drains the completed spans buffered by the tracing middleware (for tests and custom
+/// exporters). Returns an empty list when tracing is not configured.
+pub fn Engine.take_spans(e: Engine) -> Vec<otel.SpanData> {
+    take_spans_from(e.telemetry)
+}
+
+/// Drains completed spans from inside a handler (for a custom spans endpoint or tests).
+pub fn Context.take_spans(c: Context) -> Vec<otel.SpanData> {
+    take_spans_from(c.telemetry)
+}
+
+priv fn take_spans_from(shared: view std.sync.Shared<std.sync.Mutex<TelemetryState>>) -> Vec<otel.SpanData> {
+    std.sync.Shared.with_mutex<TelemetryState, Vec<otel.SpanData>>(shared, |mut st: TelemetryState| -> Vec<otel.SpanData> {
+        let batch_opt: Option<otel.BatchProcessor> = st.batch.take()
+        let .Some(bp) = batch_opt else { return [] }
+        let spans: Vec<otel.SpanData> = bp.drain_all()
+        st.batch = .Some(move bp)
+        spans
+    })
+}
+
+/// Releases the shared telemetry state and closes every registered metric handle.
+priv fn drop_telemetry(move shared: std.sync.Shared<std.sync.Mutex<TelemetryState>>) {
+    std.sync.Shared.release_mutex_with<TelemetryState>(move shared, |move st: TelemetryState| -> () {
+        let TelemetryState { registry, requests, duration, .. } = move st
+        match move duration {
+            .Some(v) => v.close(),
+            .None => (),
+        }
+        match move requests {
+            .Some(v) => v.close(),
+            .None => (),
+        }
+        match move registry {
+            .Some(v) => v.close(),
+            .None => (),
+        }
+    })
+}

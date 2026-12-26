@@ -1,0 +1,489 @@
+namespace vein.tests
+
+// Coverage for the production-readiness fixes: store persistence/snapshots/keys, handler
+// randomness, SSE publish from handlers, WebSocket broadcast, job queue, ETag/idempotency/JSON
+// text helpers, nested body limits, catcher status, Rejection challenge headers and template
+// data conflict detection.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FxValue {
+    pub v: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FxJobInput {
+    pub kind: str,
+    pub payload: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FxJobReply {
+    pub id: u64,
+    pub pending: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FxErr {
+    pub error: str,
+    pub status: u16,
+}
+
+pub fn fx_set(mut c: vein.Context) {
+    c.store_set("fx.key", FxValue { v: "stored" })
+    c.string(200u16, "ok")
+}
+
+pub fn fx_get(mut c: vein.Context) {
+    let v: FxValue = c.store_get_or("fx.key", move FxValue { v: "" })
+    c.string(200u16, v.v)
+}
+
+pub fn fx_put_tmp(mut c: vein.Context) {
+    c.store_set("tmp/a", 1u64)
+    c.store_set("tmp/b", 2u64)
+    c.store_set("keep", 3u64)
+    c.string(200u16, "ok")
+}
+
+pub fn fx_clear_prefix(mut c: vein.Context) {
+    c.store_clear_prefix("tmp/")
+    c.string(200u16, "cleared")
+}
+
+pub fn fx_keys(mut c: vein.Context) {
+    let ks: Vec<str> = c.store_keys()
+    let out: str = "count="
+    out.push_u64(c.store_count())
+    out.push("|")
+    out.push(std.text.join(ks, ","))
+    c.string(200u16, out)
+}
+
+pub fn fx_random(mut c: vein.Context) {
+    let h: str = c.random_hex(16u64)
+    let n: u64 = c.random_u64()
+    let nt: str = ""
+    nt.push_u64(n)
+    c.string(200u16, "$h:$nt")
+}
+
+pub fn fx_sse_news(mut c: vein.Context) {
+    c.sse_topic("news")
+    c.header_set("X-News", "1")
+}
+
+pub fn fx_emit(mut c: vein.Context) {
+    c.publish_event("news", "update", "42")
+    c.publish_event("news", "second", "43")
+    let out: str = "emitted="
+    out.push_u64(c.published_event_count())
+    c.string(200u16, out)
+}
+
+pub fn fx_emit_other(mut c: vein.Context) {
+    c.publish_event("other", "update", "nobody")
+    c.string(200u16, "ok")
+}
+
+pub fn fx_ws_chat(mut ws: vein.WsConn) {
+    if ws.kind() is .Open {
+        let room: str = ws.param("room")
+        ws.subscribe("room/$room")
+        ws.send_text("ready:$room")
+    } else if ws.kind() is .Text {
+        let t: str = ws.text()
+        if t.starts_with("say:") {
+            let room: str = ws.param("room")
+            let rest: str = t[4u64..].clone()
+            ws.broadcast("room/$room", "bcast:$rest")
+        }
+    }
+}
+
+priv fn fx_announce_inner(mut c: vein.Context, topic: str, text: str) {
+    c.ws_broadcast("room/$topic", text)
+}
+
+pub fn fx_announce(mut c: vein.Context) {
+    let topic: str = c.param("topic")
+    let text: str = c.query_or("text", "announcement")
+    fx_announce_inner(mut c, topic, text)
+    c.string(200u16, "sent")
+}
+
+fn fx_ws_build() -> vein.Engine {
+    let e = vein.new()
+    e.websocket("/ws/:room", fx_ws_chat)
+    e.post("/announce/:topic", fx_announce)
+    e
+}
+
+pub fn fx_enqueue(mut c: vein.Context) {
+    let .Some(body) = c.bind_json<FxJobInput>() else { return }
+    let id: u64 = c.enqueue_job(body.kind, body.payload)
+    c.json(202u16, FxJobReply { id, pending: c.job_count() })
+}
+
+pub fn fx_doc_get(mut c: vein.Context) {
+    let etag: str = vein.etag_quote("d-1")
+    c.set_etag(etag)
+    if c.if_none_match(etag) {
+        c.send_not_modified(etag)
+        return
+    }
+    c.json_text(200u16, "{\"v\":1}")
+}
+
+pub fn fx_doc_patch(mut c: vein.Context) {
+    let etag: str = vein.etag_quote("d-1")
+    if !c.if_match(etag) {
+        c.json_text(412u16, "{\"error\":\"precondition failed\"}")
+        return
+    }
+    c.json_text(200u16, "{\"updated\":true}")
+}
+
+pub fn fx_idem(mut c: vein.Context) {
+    let key_opt: Option<str> = c.idempotency_key()
+    if key_opt is .Some(k) {
+        if c.idempotency_replay(k, 3600u64) { return }
+    }
+    let n: u64 = (c.store_get<u64>("fx.idem.count") ?? 0u64) + 1u64
+    c.store_set("fx.idem.count", n)
+    let body: str = ""
+    body.push("{\"n\":")
+    body.push_u64(n)
+    body.push("}")
+    if key_opt is .Some(k) {
+        c.idempotency_save(k, 201u16, body.clone())
+    }
+    c.json_text(201u16, body)
+}
+
+pub fn fx_tmpl_conflict(mut c: vein.Context) {
+    let data: vein.TemplateData = vein.TemplateData.new()
+    data.text("title", "conflict")
+    data.text("error", "message")
+    data.flag("error", true)
+    c.render_template(200u16, "fx_tmpl", data)
+}
+
+pub fn fx_tmpl_ok(mut c: vein.Context) {
+    let data: vein.TemplateData = vein.TemplateData.new()
+    data.text("title", "first")
+    data.text("title", "second")
+    c.render_template(200u16, "fx_tmpl_ok", data)
+}
+
+pub fn fx_catcher(mut c: vein.Context) {
+    c.catcher_json(FxErr { error: "nope", status: c.catcher_status() })
+}
+
+pub fn fx_unauth(mut c: vein.Context) {
+    c.reject(vein.Rejection.unauthorized("login required"))
+}
+
+pub fn fx_unauth_custom(mut c: vein.Context) {
+    c.reject(vein.Rejection.unauthorized("basic needed").with_header("WWW-Authenticate", "Basic realm=\"fx\""))
+}
+
+pub fn fx_hello(mut c: vein.Context) {
+    c.string(200u16, "ok")
+}
+
+// ---------------------------------------------------------------------------
+
+test "production fixes: store snapshot file, autosave, snapshots and key iteration" {
+    let e1 = vein.new()
+    e1.set_store_file("/state.json")
+    e1.get("/set", fx_set)
+    let e_auto = vein.new()
+    e_auto.set_store_file("/auto.json")
+    e_auto.set_store_autosave(true)
+    e_auto.get("/set", fx_set)
+    let e2 = vein.new()
+    e2.set_store_file("/state.json")
+    e2.get("/get", fx_get)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live } {
+        provide { vein.VeinApp(move e1) } {
+            assert vein.get("/set").status == 200
+            // not autosaved: the file appears when the layer stops (provider exits)
+            assert !(std.sys.Fs.exists("/state.json") ?? false)
+        }
+        assert std.sys.Fs.exists("/state.json") ?? false
+        assert (std.sys.Fs.read_text("/state.json") ?? "").contains("fx.key")
+        // restored by the next layer
+        provide { vein.VeinApp(move e2) } {
+            assert vein.get("/get").text() == "stored"
+        }
+        // autosave writes after the mutating request, while the layer is still running
+        provide { vein.VeinApp(move e_auto) } {
+            assert vein.get("/set").status == 200
+            assert std.sys.Fs.exists("/auto.json") ?? false
+            assert (std.sys.Fs.read_text("/auto.json") ?? "").contains("fx.key")
+        }
+    }
+
+    // engine-level snapshot / restore / keys / clear
+    let a = vein.new()
+    a.manage("a/b", 1u64)
+    a.manage("a/c", 2u64)
+    a.manage("z", 3u64)
+    assert vein.Engine.store_count(a) == 3u64
+    assert vein.Engine.store_keys(a).len() == 3u64
+    let snap: str = vein.Engine.store_snapshot_json(a)
+    let b = vein.new()
+    assert vein.Engine.store_restore_json(b, snap)
+    assert (vein.Engine.managed<u64>(b, "a/b") ?? 0u64) == 1u64
+    assert (vein.Engine.managed<u64>(b, "z") ?? 0u64) == 3u64
+    assert !vein.Engine.store_restore_json(b, "not json")
+    assert vein.Engine.store_count(b) == 3u64
+    vein.Engine.store_clear(b)
+    assert vein.Engine.store_count(b) == 0u64
+    vein.close(move a)
+    vein.close(move b)
+
+    // handler view: store_keys / store_count / store_clear_prefix
+    let e3 = vein.new()
+    e3.get("/put", fx_put_tmp)
+    e3.get("/keys", fx_keys)
+    e3.get("/clear", fx_clear_prefix)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e3) } {
+        assert vein.get("/put").status == 200
+        assert vein.get("/keys").text() == "count=3|tmp/a,tmp/b,keep"
+        assert vein.get("/clear").status == 200
+        assert vein.get("/keys").text() == "count=1|keep"
+    }
+}
+
+test "production fixes: handler randomness is unique per call and accepts OS entropy" {
+    let e = vein.new()
+    e.get("/rand", fx_random)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let a = vein.get("/rand").text()
+        let b = vein.get("/rand").text()
+        assert a.len() > 34u64
+        assert a != b
+        let hex: str = a.split(":")[0u64].clone()
+        assert hex.len() == 32u64
+    }
+    let e2 = vein.new()
+    provide { std.sys.Random.Live } {
+        e2.seed_entropy()
+    }
+    e2.set_entropy_seed("extra-deterministic-seed")
+    e2.get("/rand", fx_random)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e2) } {
+        assert vein.get("/rand").text().len() > 34u64
+    }
+}
+
+test "production fixes: handler publish_event delivers SSE frames through the Exchange layer" {
+    let e = vein.new()
+    e.sse("/events", fx_sse_news)
+    e.get("/emit", fx_emit)
+    e.get("/emit-other", fx_emit_other)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([5u8; 16]), http.SseHubConfig {}), vein.VeinExchange(move e) } {
+        let router: http.Router = http.compile_exchange()?
+        let raw: str = "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let req_opt: Option<http.Request> = route_raw_request(raw, router)
+        let .Some(req) = req_opt else { assert false; return }
+        let conn: http.ConnId = http.ConnId { slot: 3u32, gen: 1u32 }
+        let meta: http.RequestMeta = http.RequestMeta.from_request(req, conn, 7u64, 0u64, http.BodyPlan.Buffer {})
+        let _outcome: http.Outcome = http.Exchange.handle(meta, mut req, http.CompletedBody.Empty)
+        assert http.SseHub.subscriber_count("news") == 1u64
+
+        let emitted = vein.xget("/emit")
+        assert emitted.status == 200
+        assert emitted.text() == "emitted=2"
+        let deliveries: Vec<http.SseDelivery> = http.SseHub.drain_pending()
+        assert deliveries.len() == 2u64
+        assert deliveries[0u64].conn == conn
+        assert deliveries[0u64].frame.event == "update"
+        assert deliveries[0u64].frame.data == "42"
+        assert deliveries[1u64].frame.event == "second"
+        assert deliveries[1u64].frame.data == "43"
+
+        // events for a topic nobody subscribed to are simply dropped
+        assert vein.xget("/emit-other").status == 200
+        assert http.SseHub.drain_pending().len() == 0u64
+    }
+}
+
+test "production fixes: WebSocket subscribe + broadcast from handlers reaches subscribed sessions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([5u8; 16]), http.SseHubConfig {}) } {
+        let ok = vein.live_serve_exchange(fx_ws_build, |srv: vein.LiveServer| -> bool {
+            let a_opt: Option<http.WsConn> = match vein.ws_dial(srv, "/ws/r1") { .Ok(c) => .Some(c), .Err(_) => .None }
+            let .Some(ws_a) = a_opt else { assert false; return false }
+            defer vein.ws_close(move ws_a, 1000u16, "done")
+            let b_opt: Option<http.WsConn> = match vein.ws_dial(srv, "/ws/r1") { .Ok(c) => .Some(c), .Err(_) => .None }
+            let .Some(ws_b) = b_opt else { assert false; return false }
+            defer vein.ws_close(move ws_b, 1000u16, "done")
+            let c_opt: Option<http.WsConn> = match vein.ws_dial(srv, "/ws/r2") { .Ok(c) => .Some(c), .Err(_) => .None }
+            let .Some(ws_c) = c_opt else { assert false; return false }
+            defer vein.ws_close(move ws_c, 1000u16, "done")
+            assert vein.ws_recv_text(mut ws_a, 2_000u64) == .Some("ready:r1")
+            assert vein.ws_recv_text(mut ws_b, 2_000u64) == .Some("ready:r1")
+            assert vein.ws_recv_text(mut ws_c, 2_000u64) == .Some("ready:r2")
+
+            // HTTP handler broadcasts to room r1: both subscribed sockets receive, r2 does not.
+            let ann = vein.live_post_json(srv, "/announce/r1?text=from-http", "{}")
+            assert ann.status == 200
+            assert vein.ws_recv_text(mut ws_a, 2_000u64) == .Some("from-http")
+            assert vein.ws_recv_text(mut ws_b, 2_000u64) == .Some("from-http")
+            assert vein.ws_recv_text(mut ws_c, 150u64) is .None
+
+            // WebSocket handler broadcasts (WsConn.broadcast) to its room.
+            assert vein.ws_send_text(mut ws_a, "say:hello")
+            assert vein.ws_recv_text(mut ws_b, 2_000u64) == .Some("bcast:hello")
+            assert vein.ws_recv_text(mut ws_a, 2_000u64) == .Some("bcast:hello")
+            assert vein.ws_recv_text(mut ws_c, 150u64) is .None
+            true
+        })
+        assert ok == .Some(true)
+    }
+}
+
+test "production fixes: job queue enqueue from handlers, drain and retry from owner code" {
+    let e = vein.new()
+    let jobs = e.job_queue()
+    e.post("/jobs", fx_enqueue)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r1 = vein.post_json("/jobs", r#"{"kind":"email","payload":"a@example.com"}"#)
+        assert r1.status == 202
+        assert r1.text().contains("\"id\":1")
+        assert r1.text().contains("\"pending\":1")
+        let r2 = vein.post_json("/jobs", r#"{"kind":"webhook","payload":"{\"url\":\"x\"}"}"#)
+        assert r2.text().contains("\"id\":2")
+        assert r2.text().contains("\"pending\":2")
+    }
+    assert vein.JobQueue.len(jobs) == 2u64
+    let first_opt: Option<vein.Job> = vein.JobQueue.pop(jobs)
+    let .Some(first) = first_opt else { assert false; return }
+    assert first.id == 1u64
+    assert first.kind == "email"
+    assert first.payload == "a@example.com"
+    assert first.attempts == 0u32
+    assert vein.JobQueue.len(jobs) == 1u64
+    // failed job goes back to the tail with attempts incremented
+    vein.JobQueue.retry(jobs, first)
+    assert vein.JobQueue.len(jobs) == 2u64
+    let next_opt: Option<vein.Job> = vein.JobQueue.pop(jobs)
+    let .Some(second) = next_opt else { assert false; return }
+    assert second.id == 2u64
+    assert second.kind == "webhook"
+    let retried_opt: Option<vein.Job> = vein.JobQueue.pop(jobs)
+    let .Some(retried) = retried_opt else { assert false; return }
+    assert retried.id == 1u64
+    assert retried.attempts == 1u32
+    assert vein.JobQueue.pop(jobs) is .None
+    assert vein.JobQueue.len(jobs) == 0u64
+    vein.JobQueue.push(jobs, "extra", "p", 1000i64)
+    assert vein.JobQueue.len(jobs) == 1u64
+    vein.JobQueue.clear(jobs)
+    assert vein.JobQueue.len(jobs) == 0u64
+    vein.JobQueue.release(move jobs)
+}
+
+test "production fixes: ETag, If-Match, idempotency and json_text helpers" {
+    let e = vein.new()
+    e.get("/doc", fx_doc_get)
+    e.patch("/doc", fx_doc_patch)
+    e.post("/idem", fx_idem)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let plain = vein.get("/doc")
+        assert plain.status == 200
+        assert plain.header("ETag") == .Some("\"d-1\"")
+        assert plain.text() == "{\"v\":1}"
+        assert vein.request("GET", "/doc", headers: "If-None-Match: \"d-1\"").status == 304
+        assert vein.request("GET", "/doc", headers: "If-None-Match: W/\"d-1\", \"other\"").status == 304
+        assert vein.request("GET", "/doc", headers: "If-None-Match: \"nope\"").status == 200
+        let weak = vein.request("GET", "/doc", headers: "If-None-Match: *")
+        assert weak.status == 304
+        assert weak.text() == ""
+
+        assert vein.request("PATCH", "/doc", body: "").status == 200
+        assert vein.request("PATCH", "/doc", headers: "If-Match: \"d-1\"", body: "").status == 200
+        assert vein.request("PATCH", "/doc", headers: "If-Match: *", body: "").status == 200
+        let stale = vein.request("PATCH", "/doc", headers: "If-Match: \"d-0\"", body: "")
+        assert stale.status == 412
+        assert stale.text() == "{\"error\":\"precondition failed\"}"
+
+        // idempotency: first call runs and saves, replay returns the same body without running again
+        let a = vein.request("POST", "/idem", headers: "Idempotency-Key: order-1", body: "{}")
+        assert a.status == 201
+        assert a.text() == "{\"n\":1}"
+        assert a.header("Idempotent-Replayed") is .None
+        let b = vein.request("POST", "/idem", headers: "Idempotency-Key: order-1", body: "{}")
+        assert b.status == 201
+        assert b.text() == "{\"n\":1}"
+        assert b.header("Idempotent-Replayed") == .Some("true")
+        let c = vein.request("POST", "/idem", headers: "Idempotency-Key: order-2", body: "{}")
+        assert c.text() == "{\"n\":2}"
+        let d = vein.request("POST", "/idem", body: "{}")
+        assert d.text() == "{\"n\":3}"
+    }
+}
+
+test "production fixes: body_limit nesting, catcher_json status, unauthorized challenge, template conflicts" {
+    // nested body_limit: the inner (later) group's limit wins for its routes
+    let eb = vein.new()
+    eb.group("") { mut g =>
+        g.body_limit(10u64)
+        g.post("/small", fx_hello)
+        g.group("") { mut up =>
+            up.body_limit(1_000u64)
+            up.post("/big", fx_hello)
+        }
+    }
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move eb) } {
+        assert vein.request("POST", "/small", body: "0123456789").status == 200
+        assert vein.request("POST", "/small", body: "0123456789012345").status == 413
+        assert vein.request("POST", "/big", body: "0123456789012345").status == 200
+    }
+
+    // catcher_json keeps the triggering status (404 and 405 through the same catcher)
+    let ec = vein.new()
+    ec.set_handle_method_not_allowed(true)
+    ec.catcher(404u16, fx_catcher)
+    ec.catcher(405u16, fx_catcher)
+    ec.get("/only-get", fx_hello)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move ec) } {
+        let nf = vein.get("/missing")
+        assert nf.status == 404
+        assert nf.text() == r#"{"error":"nope","status":404}"#
+        let nm = vein.request("POST", "/only-get")
+        assert nm.status == 405
+        assert nm.text() == r#"{"error":"nope","status":405}"#
+    }
+
+    // Rejection.unauthorized sends a Bearer challenge by default; with_header overrides it
+    let eu = vein.new()
+    eu.get("/unauth", fx_unauth)
+    eu.get("/unauth-custom", fx_unauth_custom)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move eu) } {
+        let a = vein.get("/unauth")
+        assert a.status == 401
+        assert a.header("WWW-Authenticate") == .Some("Bearer")
+        let b = vein.get("/unauth-custom")
+        assert b.status == 401
+        assert b.header("WWW-Authenticate") == .Some("Basic realm=\"fx\"")
+    }
+
+    // TemplateData conflicts (flag vs message on one key) fail loudly; same-kind overwrite is fine
+    let et = vein.new()
+    et.template("fx_tmpl", "{{#if error}}{{ error }}{{/if}}")
+    et.template("fx_tmpl_ok", "<h1>{{ title }}</h1>")
+    et.get("/conflict", fx_tmpl_conflict)
+    et.get("/ok", fx_tmpl_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move et) } {
+        let bad = vein.get("/conflict")
+        assert bad.status == 500
+        assert bad.text().contains("conflicting template data")
+        assert bad.text().contains("error")
+        let good = vein.get("/ok")
+        assert good.status == 200
+        assert good.text() == "<h1>second</h1>"
+    }
+}
+

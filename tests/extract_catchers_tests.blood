@@ -1,0 +1,402 @@
+namespace vein.tests
+
+// Typed extractors + rejections, error catchers, lifecycle hooks, typed state/extensions,
+// and TOML config files.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ExTodo {
+    pub title: str,
+}
+
+@derive(std.Json, std.Eq, std.Show, http.Query)
+pub struct ExPage {
+    pub page: u64 = 1u64,
+    pub q: str = "",
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show, http.Query)
+pub struct ExId {
+    pub id: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show, http.Query)
+pub struct ExHeaders {
+    pub x_api_key: str,
+}
+
+@derive(std.Json, std.Eq, std.Show, http.Query, vein.Validate)
+pub struct ExValid {
+    @vein.Validate(required, min_len: 3) pub name: str,
+}
+
+@derive(vein.Form, std.Eq, std.Show)
+pub struct ExForm {
+    pub name: str,
+    pub age: u64 = 0u64,
+}
+
+pub struct ExUser {
+    pub token: str,
+}
+
+impl vein.FromRequestParts for ExUser {
+    fn from_request_parts(c: vein.Context) -> Result<ExUser, vein.Rejection> {
+        match c.header("Authorization") {
+            .Some(v) => {
+                if v.starts_with("Bearer ") {
+                    .Ok(ExUser { token: v[7..].trim().clone() })
+                } else {
+                    .Err(vein.Rejection.unauthorized("bad bearer token").with_header("WWW-Authenticate", "Bearer realm=\"v\""))
+                }
+            },
+            .None => .Err(vein.Rejection.unauthorized("missing bearer token").with_header("WWW-Authenticate", "Bearer realm=\"v\"")),
+        }
+    }
+}
+
+pub fn ex_json(mut c: vein.Context) {
+    let .Some(body) = c.extract_body<vein.Json<ExTodo>>() else { return }
+    c.json(201u16, body.value)
+}
+
+pub fn ex_query(mut c: vein.Context) {
+    let .Some(q) = c.extract<vein.Query<ExPage>>() else { return }
+    c.string(200u16, "page=${q.value.page}|q=${q.value.q}")
+}
+
+pub fn ex_uri(mut c: vein.Context) {
+    let .Some(id) = c.extract<vein.Uri<ExId>>() else { return }
+    c.string(200u16, "id=${id.value.id}")
+}
+
+pub fn ex_headers(mut c: vein.Context) {
+    let .Some(h) = c.extract<vein.Headers<ExHeaders>>() else { return }
+    c.string(200u16, "key=${h.value.x_api_key}")
+}
+
+pub fn ex_valid(mut c: vein.Context) {
+    let .Some(v) = c.extract_body<vein.Validated<ExValid>>() else { return }
+    c.string(200u16, "ok:${v.value.name}")
+}
+
+pub fn ex_form(mut c: vein.Context) {
+    let .Some(f) = c.extract_body<vein.MappedForm<ExForm>>() else { return }
+    c.string(200u16, "form:${f.value.name}:${f.value.age}")
+}
+
+pub fn ex_guard(mut c: vein.Context) {
+    let .Some(u) = c.extract<ExUser>() else { return }
+    c.string(200u16, "token:${u.token}")
+}
+
+pub fn ex_ok(mut c: vein.Context) {
+    c.string(200u16, "ok")
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ExCatcherBody {
+    pub error: str,
+    pub status: u16,
+    pub path: str,
+}
+
+pub fn ex_catcher_404(mut c: vein.Context) {
+    c.json(404u16, ExCatcherBody { error: "custom not found", status: c.catcher_status(), path: c.full_path() })
+}
+
+pub fn ex_catcher_401(mut c: vein.Context) {
+    c.json(401u16, ExCatcherBody { error: "custom unauthorized", status: c.catcher_status(), path: c.full_path() })
+}
+
+pub fn ex_catcher_500(mut c: vein.Context) {
+    let out: str = "boom:${c.errors().len()}"
+    c.string(500u16, out)
+}
+
+pub fn ex_catcher_default(mut c: vein.Context) {
+    let st: u16 = c.catcher_status()
+    let out: str = "default:$st"
+    c.string(st, out)
+}
+
+pub fn ex_teapot(mut c: vein.Context) {
+    c.abort_with_status(418u16)
+}
+
+pub fn ex_fail(mut c: vein.Context) {
+    c.abort_with_error(500u16, "db down")
+}
+
+test "extractors: JSON, query, URI, headers, mapped form" {
+    let e = vein.new()
+    e.post("/json", ex_json)
+    e.get("/query", ex_query)
+    e.get("/users/:id", ex_uri)
+    e.get("/headers", ex_headers)
+    e.get("/valid", ex_valid)
+    e.post("/valid", ex_valid)
+    e.post("/form", ex_form)
+    e.get("/guard", ex_guard)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let created = vein.request_json("POST", "/json", r#"{"title":"write tests"}"#)
+        assert created.status == 201
+        assert created.text() == r#"{"title":"write tests"}"#
+
+        let bad_json = vein.request_json("POST", "/json", r#"{"title":"#)
+        assert bad_json.status == 400
+        assert bad_json.text() == r#"{"error":"invalid JSON body"}"#
+
+        let page = vein.get("/query?page=3&q=hi")
+        assert page.status == 200
+        assert page.text() == "page=3|q=hi"
+        let bad_page = vein.get("/query?page=abc")
+        assert bad_page.status == 400
+        assert bad_page.text() == r#"{"error":"invalid query"}"#
+
+        let user = vein.get("/users/42")
+        assert user.status == 200
+        assert user.text() == "id=42"
+
+        let hdr = vein.request("GET", "/headers", headers: "X-API-Key: secret-1")
+        assert hdr.status == 200
+        assert hdr.text() == "key=secret-1"
+        let bad_hdr = vein.get("/headers")
+        assert bad_hdr.status == 400
+        assert bad_hdr.text() == r#"{"error":"invalid header"}"#
+
+        let good_valid = vein.request_json("POST", "/valid", r#"{"name":"abc"}"#)
+        assert good_valid.status == 200
+        assert good_valid.text() == "ok:abc"
+        let bad_valid = vein.request_json("POST", "/valid", r#"{"name":"ab"}"#)
+        assert bad_valid.status == 422
+        assert bad_valid.text() == r#"{"error":"validation failed","fields":[{"field":"name","message":"length is out of range"}]}"#
+
+        let form = vein.request("POST", "/form",
+            headers: "Content-Type: application/x-www-form-urlencoded", body: "name=Ada&age=36")
+        assert form.status == 200
+        assert form.text() == "form:Ada:36"
+        let bad_form = vein.request("POST", "/form",
+            headers: "Content-Type: application/x-www-form-urlencoded", body: "age=36")
+        assert bad_form.status == 400
+        assert bad_form.text() == r#"{"error":"invalid form body"}"#
+
+        let no_guard = vein.get("/guard")
+        assert no_guard.status == 401
+        assert no_guard.text() == r#"{"error":"missing bearer token"}"#
+        assert no_guard.header("WWW-Authenticate") == .Some("Bearer realm=\"v\"")
+        let bad_guard = vein.request("GET", "/guard", headers: "Authorization: Basic abc")
+        assert bad_guard.status == 401
+        assert bad_guard.text() == r#"{"error":"bad bearer token"}"#
+        let ok_guard = vein.request("GET", "/guard", headers: "Authorization: Bearer tok-9")
+        assert ok_guard.status == 200
+        assert ok_guard.text() == "token:tok-9"
+    }
+}
+
+test "catchers: status-specific, default, abort errors, rejection headers, no recursion" {
+    let e = vein.new()
+    e.catcher(404u16, ex_catcher_404)
+    e.catcher(500u16, ex_catcher_500)
+    e.catcher(401u16, ex_catcher_401)
+    e.catcher_default(ex_catcher_default)
+    e.get("/ok", ex_ok)
+    e.get("/guard", ex_guard)
+    e.get("/fail", ex_fail)
+    e.get("/teapot", ex_teapot)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let ok = vein.get("/ok")
+        assert ok.status == 200
+        assert ok.text() == "ok"
+
+        let missing = vein.get("/missing")
+        assert missing.status == 404
+        assert missing.text() == r#"{"error":"custom not found","status":404,"path":"/missing"}"#
+
+        let guard = vein.get("/guard")
+        assert guard.status == 401
+        assert guard.text() == r#"{"error":"custom unauthorized","status":401,"path":"/guard"}"#
+        assert guard.header("WWW-Authenticate") == .Some("Bearer realm=\"v\"")
+
+        let fail = vein.get("/fail")
+        assert fail.status == 500
+        assert fail.text() == "boom:1"
+
+        let teapot = vein.get("/teapot")
+        assert teapot.status == 418
+        assert teapot.text() == "default:418"
+    }
+}
+
+test "catchers also run on the Exchange layer" {
+    let e = vein.new()
+    e.catcher(404u16, ex_catcher_404)
+    e.catcher_default(ex_catcher_default)
+    e.get("/ok", ex_ok)
+    e.get("/teapot", ex_teapot)
+    provide {
+        std.sys.Stdio.Null,
+        std.sys.MemFs(),
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        http.SseHub.None,
+        vein.VeinExchange(move e),
+    } {
+        let missing = vein.xget("/missing")
+        assert missing.status == 404
+        assert missing.text() == r#"{"error":"custom not found","status":404,"path":"/missing"}"#
+        let teapot = vein.xget("/teapot")
+        assert teapot.status == 418
+        assert teapot.text() == "default:418"
+        let ok = vein.xget("/ok")
+        assert ok.status == 200
+        assert ok.text() == "ok"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle hooks, typed extensions and managed state
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ExProfile {
+    pub id: u64,
+    pub name: str,
+}
+
+pub fn lc_boot(mut l: vein.Lifecycle) {
+    let name: str = l.config("app.name") ?? "nameless"
+    l.set("booted", "yes:$name")
+    l.set("count", 41u64)
+}
+
+pub fn lc_boot2(mut l: vein.Lifecycle) {
+    l.set("boot2", true)
+}
+
+pub fn lc_stop(mut l: vein.Lifecycle) {
+    l.remove("booted")
+}
+
+pub fn lc_status(mut c: vein.Context) {
+    let booted: str = c.managed<str>("booted") ?? "no"
+    let count: u64 = c.managed<u64>("count") ?? 0u64
+    let second: bool = c.managed<bool>("boot2") ?? false
+    c.string(200u16, "$booted|$count|$second")
+}
+
+pub fn lc_mw_ext(mut c: vein.Context) {
+    c.set_extension("user", ExProfile { id: 7u64, name: "ada" })
+    c.next()
+}
+
+pub fn lc_use_ext(mut c: vein.Context) {
+    match c.extension<ExProfile>("user") {
+        .Some(p) => c.string(200u16, "ext:${p.id}:${p.name}"),
+        .None => c.string(200u16, "ext:none"),
+    }
+}
+
+pub fn lc_set_ext(mut c: vein.Context) {
+    c.set_extension("n", 9u64)
+    let n: u64 = c.extension<u64>("n") ?? 0u64
+    c.string(200u16, "n:$n")
+}
+
+pub fn lc_managed(mut c: vein.Context) {
+    let limit: u64 = c.managed<u64>("limit") ?? 0u64
+    c.string(200u16, "limit:$limit")
+}
+
+pub fn lc_bump(mut c: vein.Context) {
+    let limit: u64 = c.managed<u64>("limit") ?? 0u64
+    c.set_managed("limit", limit + 1u64)
+    c.string(200u16, "bumped")
+}
+
+test "lifecycle hooks seed state and typed state/extensions round-trip" {
+    let e = vein.new()
+    e.set_config("app.name", "demo")
+    vein.Engine.on_startup(mut e, lc_boot)
+    vein.Engine.on_startup(mut e, lc_boot2)
+    vein.Engine.on_shutdown(mut e, lc_stop)
+    assert e.startup_hook_count() == 2u64
+    assert e.shutdown_hook_count() == 1u64
+    e.manage("limit", 25u64)
+    e.get("/boot", lc_status)
+    e.handle("GET", "/ext", [lc_mw_ext, lc_use_ext])
+    e.get("/setext", lc_set_ext)
+    e.get("/managed", lc_managed)
+    e.get("/bump", lc_bump)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let boot = vein.get("/boot")
+        assert boot.status == 200
+        assert boot.text() == "yes:demo|41|true"
+        let ext = vein.get("/ext")
+        assert ext.text() == "ext:7:ada"
+        let setext = vein.get("/setext")
+        assert setext.text() == "n:9"
+        let managed = vein.get("/managed")
+        assert managed.text() == "limit:25"
+        let _ = vein.get("/bump")
+        let bumped = vein.get("/managed")
+        assert bumped.text() == "limit:26"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TOML config files + profiles
+// ---------------------------------------------------------------------------
+
+priv fn ex_config_text() -> str {
+    "max_body = 12345\nmax_conns = 64\ndrain_ms = 2000\nmethod_not_allowed = true\n[config]\napp_name = \"demo\"\n[profiles.production]\nmax_body = 99999\n[profiles.production.config]\napp_name = \"prod\"\n"
+}
+
+test "config TOML applies base settings and profile overrides" {
+    let e = vein.new()
+    let res = e.load_config_toml(ex_config_text())
+    assert res is .Ok(_)
+    let sc = e.server_config()
+    assert sc.max_body == 12345u64
+    assert sc.max_conns == 64u64
+    assert sc.drain_ms == 2000u64
+    assert e.config("app_name") == .Some("demo")
+    e.close()
+
+    let p = vein.new()
+    let res2 = p.load_config_toml(ex_config_text(), "production")
+    assert res2 is .Ok(_)
+    assert p.server_config().max_body == 99999u64
+    assert p.config("app_name") == .Some("prod")
+    p.close()
+
+    let missing = vein.new()
+    let res3 = missing.load_config_toml(ex_config_text(), "staging")
+    assert res3 is .Err(_)
+    missing.close()
+    let bad = vein.new()
+    let res4 = bad.load_config_toml("not = [valid")
+    assert res4 is .Err(_)
+    bad.close()
+}
+
+test "config file loads through std.sys.Fs" {
+    let text: str = ex_config_text()
+    provide { std.sys.MemFs() } {
+        std.sys.write_text("/vein.toml", text)?
+        let e = vein.new()
+        let res = e.load_config_file("/vein.toml", "production")
+        assert res is .Ok(_)
+        assert e.server_config().max_body == 99999u64
+        assert e.config("app_name") == .Some("prod")
+        e.close()
+        let e2 = vein.new()
+        let missing = e2.load_config_file("/nope.toml", "")
+        assert missing is .Err(_)
+        e2.close()
+    }
+}
+
+
+
+
+

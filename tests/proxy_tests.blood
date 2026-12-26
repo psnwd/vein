@@ -1,0 +1,373 @@
+namespace vein
+
+// Handler-level Outcome.Pipe reverse proxying: Context.proxy materializes an upstream
+// ClientRequest, the Exchange layer answers Outcome.Pipe, and run_exchange-style PipeLane.Live
+// splices the upstream response back.
+
+pub fn px_items(mut c: Context) {
+    let id: str = c.param("id")
+    let base: str = c.config("px.target") ?? ""
+    let url: str = "$base/items/$id?q=1"
+    if c.query_or("custom", "") == "1" {
+        let hdrs: Vec<(str, str)> = [("X-Injected", "yes"), ("X-Trace", "override")]
+        c.proxy_with(ProxyRequest {
+            url,
+            method: Option.Some(http.Method.Put),
+            headers: hdrs,
+            body: Option.Some(std.bytes.of_str("replacement")),
+            forward_headers: true,
+            forward_body: false,
+        })
+    } else {
+        c.proxy(url)
+    }
+}
+
+pub fn px_bad_header(mut c: Context) {
+    c.proxy_with(ProxyRequest {
+        url: "http://backend.test/x",
+        headers: [("Bad Name", "v")],
+    })
+}
+
+priv fn px_bad_body_header(mut c: Context) {
+    c.proxy_with(ProxyRequest {
+        url: "http://backend.test/x",
+        headers: [("X-Ok", "line1\r\nInjected: 1")],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unit-level: Exchange.handle returns Outcome.Pipe with the expected upstream request
+// ---------------------------------------------------------------------------
+
+priv fn px_route_raw(raw: str, router: http.Router) -> Option<http.Request> {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    let parsed: http.Parsed = http.next_request(rx.view_of(), mut scan, rx.len())
+    match parsed {
+        .Whole { req: wire } => {
+            let req: http.Request = http.Request.from_wire(wire, move rx)
+            let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+            let path_off: u64 = req.head.target.off.to_u64()
+            match router.match_bytes(req.head.method, req.path(), mut spans) {
+                .Found { index, param_count } => {
+                    req.route_id = index.to_u32()
+                    req.match_status = 200u16
+                    req.param_count = param_count
+                    for i in 0..param_count.to_u64() {
+                        let sp: http.ParamSpan = spans[i]
+                        req.params[i] = std.bytes.Span { off: (path_off + sp.off.to_u64()).to_u32(), len: sp.len }
+                    }
+                    .Some(req)
+                },
+                _ => {
+                    req.match_status = 404u16
+                    .Some(req)
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn px_call(raw: str, router: http.Router, conn: http.ConnId, req_id: u64) -> Option<http.Outcome> needs { http.Exchange } {
+    let .Some(req) = px_route_raw(raw, router) else { return .None }
+    let meta: http.RequestMeta = http.RequestMeta.from_request(req, conn, req_id, 0u64, http.BodyPlan.Buffer {})
+    .Some(http.Exchange.handle(meta, mut req, http.CompletedBody.Empty))
+}
+
+test "proxy: Context.proxy builds an upstream ClientRequest and answers Outcome.Pipe" {
+    let e = Engine.new()
+    e.set_config("px.target", "http://backend.test")
+    e.get("/items/:id", px_items)
+    e.post("/items/:id", px_items)
+    e.get("/bad", px_bad_header)
+    e.get("/bad-body", px_bad_body_header)
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([5u8; 16])
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Net.Live, std.sys.Clock.Live, http.SseHub.None, VeinExchange(move e) } {
+        let router: http.Router = http.compile_exchange()?
+        let raw: str = "GET /items/42?custom=0 HTTP/1.1\r\nHost: public.test\r\nX-Trace: t1\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n\r\n"
+        let .Some(out) = px_call(raw, router, http.ConnId { slot: 1u32, gen: 1u32 }, 1u64) else { assert false; return }
+        match out {
+            .Pipe { upstream, .. } => {
+                assert upstream.url == "http://backend.test/items/42?q=1"
+                assert upstream.method is .Get
+                assert upstream.headers.get("x-trace") == .Some("t1")
+                assert upstream.headers.get("host") is .None
+                assert upstream.headers.get("accept-encoding") is .None
+                assert upstream.headers.get("connection") is .None
+                assert upstream.body is .Empty
+            },
+            _ => assert false,
+        }
+
+        // Custom method, merged headers, explicit body, no forwarded incoming body.
+        let raw2: str = "POST /items/7?custom=1 HTTP/1.1\r\nHost: public.test\r\nX-Trace: original\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"
+        let .Some(out2) = px_call(raw2, router, http.ConnId { slot: 2u32, gen: 1u32 }, 2u64) else { assert false; return }
+        match out2 {
+            .Pipe { upstream, .. } => {
+                assert upstream.url == "http://backend.test/items/7?q=1"
+                assert upstream.method is .Put
+                assert upstream.headers.get("x-trace") == .Some("override")
+                assert upstream.headers.get_all("x-trace").len() == 1u64
+                assert upstream.headers.get("x-injected") == .Some("yes")
+                assert upstream.headers.get("content-type") == .Some("text/plain")
+                match upstream.body {
+                    .Bytes { data } => assert (std.bytes.to_str(data.view_of()) ?? "") == "replacement",
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+
+        // Invalid extra header name -> 502 reply from the Exchange layer.
+        let raw3: str = "GET /bad HTTP/1.1\r\nHost: public.test\r\n\r\n"
+        let .Some(out3) = px_call(raw3, router, http.ConnId { slot: 3u32, gen: 1u32 }, 3u64) else { assert false; return }
+        match out3 {
+            .Reply(resp) => {
+                assert resp.status == 502u16
+            },
+            _ => assert false,
+        }
+
+        let raw4: str = "GET /bad-body HTTP/1.1\r\nHost: public.test\r\n\r\n"
+        let .Some(out4) = px_call(raw4, router, http.ConnId { slot: 4u32, gen: 1u32 }, 4u64) else { assert false; return }
+        match out4 {
+            .Reply(resp) => assert resp.status == 502u16,
+            _ => assert false,
+        }
+    }
+    let _ = key
+}
+
+test "proxy: buffered VeinApp layer answers 501 and pipe config accessors work" {
+    let d: http.PipeConfig = default_proxy_pipe_config()
+    assert d.client.allow_http && d.client.allow_private_ips
+    assert d.max_in_flight == http.DEFAULT_PIPE_MAX_IN_FLIGHT
+    let e = Engine.new()
+    assert e.pipe_config() is .None
+    let custom: http.PipeConfig = http.PipeConfig {
+        client: http.ClientReactorConfig { allow_http: true, allow_private_ips: false },
+        max_in_flight: 7u64,
+    }
+    e.set_pipe_config(custom)
+    let got: Option<http.PipeConfig> = e.pipe_config()
+    let .Some(cfg) = got else { assert false; return }
+    assert cfg.max_in_flight == 7u64 && !cfg.client.allow_private_ips && cfg.client.allow_http
+    close(move e)
+
+    let e2 = Engine.new()
+    e2.set_config("px.target", "http://backend.test")
+    e2.get("/items/:id", px_items)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, VeinApp(move e2) } {
+        let r = vein.get("/items/5")
+        assert r.status == 501u16
+        assert r.text() == "proxying requires the Exchange layer (run_exchange)"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live end-to-end splice over loopback: vein Exchange + PipeLane.Live -> raw upstream HTTP server
+// ---------------------------------------------------------------------------
+
+priv fn px_upstream_once(raw_fd: i32) -> bool needs { std.sys.Net } {
+    let listener: std.os.Fd = std.os.from_raw(raw_fd)
+    defer std.sys.Net.close_quiet(move listener)
+    let conn_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(conn) = conn_opt else { return false }
+    defer std.sys.Net.close_quiet(move conn)
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hdr_end: u64 = 0u64
+    let clen: u64 = 0u64
+    loop {
+        let n: u64 = match try std.sys.Net.recv_upto(conn, mut got, 4096u64) {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 { break }
+        if hdr_end == 0u64 {
+            let text: str = std.bytes.to_str(got.view_of()) ?? ""
+            let pos_opt: Option<u64> = try {
+                .Some(text.find("\r\n\r\n")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            let .Some(pos) = pos_opt else { continue }
+            hdr_end = pos + 4u64
+            let lower: str = std.text.ascii_lower_str(text[..pos].clone())
+            let cl_opt: Option<u64> = try {
+                .Some(lower.find("content-length:")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            match cl_opt {
+                .Some(at) => {
+                    let rest: str = lower[at + 15u64..].clone()
+                    let end: u64 = rest.find("\r\n") ?? rest.len()
+                    let digits: str = rest[..end].trim().clone()
+                    clen = try {
+                        std.num.parse_u64(digits)?
+                    } catch {
+                        std.Malformed { .. } => 0u64,
+                        std.Overflow { .. } => 0u64,
+                    }
+                },
+                .None => {},
+            }
+        }
+        if hdr_end > 0u64 && got.len() >= hdr_end + clen { break }
+    }
+    let req_text: str = std.bytes.to_str(got.view_of()) ?? ""
+    let payload: [u8] = req_text
+    let resp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + payload.len)
+    resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nX-Upstream: yes\r\nContent-Length: ${payload.len}\r\nConnection: close\r\n\r\n")
+    resp.push_bytes(payload)
+    match try std.sys.Net.send(conn, resp.view_of()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn px_forward(mut c: Context) {
+    let target: str = c.config("px.target") ?? ""
+    c.proxy(target)
+}
+
+priv fn px_shutdown(mut c: Context) {
+    c.request_shutdown()
+    c.string(200u16, "bye")
+}
+
+priv fn px_connect(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn px_recv_all(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    loop {
+        let n: u64 = match try std.sys.Net.recv_upto(fd, mut got, 8192u64) {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 { break }
+        let text: str = std.bytes.to_str(got.view_of()) ?? ""
+        if text.contains("\r\n\r\n") && text.contains("bye") { break }
+        if n < 8192u64 && text.ends_with("0\r\n\r\n") { break }
+    }
+    std.bytes.to_str(got.view_of()) ?? ""
+}
+
+priv fn px_client_roundtrip(vein_port: u16) -> bool needs { std.sys.Net } {
+    // 1. Through the proxy: POST with header + body reaches upstream, whose request echo comes back.
+    let .Some(fd) = px_connect(vein_port) else { return false }
+    let body_text: str = "hello-proxy"
+    let req: str = "POST /proxy HTTP/1.1\r\nHost: localhost\r\nX-Test: abc\r\nContent-Type: text/plain\r\nContent-Length: ${body_text.len}\r\nConnection: close\r\n\r\n$body_text"
+    match try std.sys.Net.send(fd, req) {
+        .Ok(_) => {},
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return false
+        },
+    }
+    let resp: str = px_recv_all(fd)
+    std.sys.Net.close_quiet(move fd)
+    let low: str = std.text.ascii_lower_str(resp)
+    if !low.contains("http/1.1 200 ok") { return false }
+    if !low.contains("x-upstream: yes") { return false }
+    if !resp.contains("POST /echo?from=proxy HTTP/1.1") { return false }
+    if !low.contains("x-test: abc") { return false }
+    if !resp.contains("hello-proxy") { return false }
+
+    // 2. Stop the server.
+    let .Some(fd2) = px_connect(vein_port) else { return false }
+    let stop_req: str = "GET /shutdown HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    match try std.sys.Net.send(fd2, stop_req) {
+        .Ok(_) => {},
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd2)
+            return false
+        },
+    }
+    let bye: str = px_recv_all(fd2)
+    std.sys.Net.close_quiet(move fd2)
+    bye.contains("bye")
+}
+
+test "proxy: live Exchange with PipeLane.Live splices an upstream response" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Stdio.Null,
+        std.sys.MemFs(),
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Dns.Live,
+        http.DnsLookup,
+        http.SseHub.None,
+        std.tasks.PoolTasks,
+    } {
+        let up_l: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+        let up_port_res: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(up_l)
+        let .Ok(up_port) = up_port_res else {
+            std.sys.Net.close_quiet(move up_l)
+            assert false
+            return
+        }
+        let up_raw: i32 = std.os.into_raw(move up_l)
+
+        let v_l: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move v_l)
+        let vein_port: u16 = std.sys.Net.local_port(v_l)?
+        let target: str = "http://127.0.0.1:$up_port/echo?from=proxy"
+
+        let e = Engine.new()
+        e.set_config("px.target", target)
+        e.get("/proxy", px_forward)
+        e.post("/proxy", px_forward)
+        e.get("/shutdown", px_shutdown)
+        e.set_server_config(ServerConfig { drain_ms: 100u64 })
+        let options: http.ServeOptions = serve_options(e, false)
+        let stop: Shutdown = e.shutdown_handle()
+        let pipe_cfg: http.PipeConfig = default_proxy_pipe_config()
+
+        let ok: bool = scope {
+            let t_up = fork { px_upstream_once(up_raw) }
+            let t_cli = fork { px_client_roundtrip(vein_port) }
+            let srv_ok: bool = true
+            provide { VeinExchange(move e), http.WorkerLane.None, http.PipeLane.Live(pipe_cfg) } {
+                match try http.compile_exchange() {
+                    .Ok(router) => match try serve_exchange_poll(
+                        router, v_l, options, stop,
+                        |_ms: u64| -> http.TickAction { http.TickAction.Continue },
+                    ) {
+                        .Ok(_) => {},
+                        .Err(_) => { srv_ok = false },
+                    },
+                    .Err(_) => { srv_ok = false },
+                }
+            }
+            let up_ok: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_up) {
+                .Ok(v) => v,
+                .Err { .. } => false,
+            }
+            let cli_ok: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => false,
+            }
+            srv_ok && up_ok && cli_ok
+        }
+        Shutdown.release(move stop)
+        assert ok
+    }
+}

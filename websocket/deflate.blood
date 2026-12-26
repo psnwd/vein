@@ -1,0 +1,138 @@
+/// RFC 7692 `permessage-deflate` for WebSocket routes: handshake negotiation, frame RSV1
+/// handling, and per-message raw DEFLATE compression / decompression (context takeover is
+/// disabled in both directions via `server_no_context_takeover; client_no_context_takeover`).
+namespace vein
+
+/// Engine config key holding whether permessage-deflate is offered on WebSocket handshakes.
+priv const WS_DEFLATE_CFG: str = "vein.ws.deflate"
+
+/// Extension response sent when permessage-deflate is negotiated. Both sides reset the DEFLATE
+/// context after every message, so each message is an independent raw DEFLATE stream.
+pub const WS_DEFLATE_RESPONSE: str = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+
+/// Enables or disables `permessage-deflate` negotiation for WebSocket routes on this engine
+/// (disabled by default). When enabled and a client offers `permessage-deflate` in
+/// `Sec-WebSocket-Extensions`, the `101` response accepts it with
+/// `WS_DEFLATE_RESPONSE`; messages are then compressed when that makes them smaller, and
+/// compressed incoming frames are inflated with the negotiated per-message size limit.
+pub fn Engine.set_websocket_deflate(mut e: Engine, on: bool) {
+    e.set_config(WS_DEFLATE_CFG, if on { "1" } else { "0" })
+}
+
+/// Whether WebSocket handshakes offered permessage-deflate are accepted by this engine.
+pub fn Engine.websocket_deflate_enabled(e: Engine) -> bool {
+    match e.cfg.get_view(WS_DEFLATE_CFG) {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+/// Whether this WebSocket connection negotiated permessage-deflate.
+pub fn WsConn.deflate_enabled(ws: WsConn) -> bool {
+    ws.deflate
+}
+
+/// Whether a `Sec-WebSocket-Extensions` request header offers a permessage-deflate variant we
+/// support (we decline offers that constrain `server_max_window_bits`, since our replies use
+/// the default 15-bit window).
+priv fn ws_offers_deflate(header: str) -> bool {
+    for part in header.split(",") {
+        let lower: str = std.text.ascii_lower_str(part.trim())
+        if lower == "permessage-deflate" { return true }
+        if lower.starts_with("permessage-deflate;") && !lower.contains("server_max_window_bits") {
+            return true
+        }
+    }
+    false
+}
+
+/// Negotiation result for a handshake: `(negotiated, response header value)`.
+pub fn ws_negotiate_deflate(enabled: bool, offered: str) -> (bool, str) {
+    if enabled && ws_offers_deflate(offered) {
+        return (true, WS_DEFLATE_RESPONSE.clone())
+    }
+    (false, "")
+}
+
+/// Compresses one message with raw DEFLATE (a complete RFC 1951 stream; no context takeover).
+priv fn ws_deflate_compress(data: [u8]) -> Vec<u8> {
+    std.compress.deflate.deflate(data)
+}
+
+priv fn ws_try_inflate_raw(data: [u8], max_out: u64) -> Option<Vec<u8>> {
+    let res: Option<Vec<u8>> = try {
+        .Some(std.compress.deflate.inflate_raw(data, max_out)?)
+    } catch {
+        std.compress.deflate.Error.Malformed => .None,
+        std.compress.deflate.Error.Truncated => .None,
+        std.compress.deflate.Error.OutputTooLarge => .None,
+        std.compress.deflate.Error.ChecksumMismatch => .None,
+        std.compress.deflate.Error.BlockLimit => .None,
+        std.compress.deflate.Error.UnsupportedDictionary => .None,
+    }
+    res
+}
+
+/// Decompresses a permessage-deflate message payload under a hard `max_out` byte limit. Accepts
+/// both complete raw streams (what this server sends) and RFC 7692 sync-flushed payloads (what
+/// zlib-based peers send, with the trailing `00 00 ff ff` removed): the latter get the flush
+/// tail plus an empty final stored block appended before inflating.
+pub fn ws_deflate_decompress(payload: [u8], max_out: u64) -> Option<Vec<u8>> {
+    let first: Option<Vec<u8>> = ws_try_inflate_raw(payload, max_out)
+    if first is .Some(_) { return first }
+    let patched: Vec<u8> = []
+    patched.push_bytes(payload)
+    patched.push_bytes(b"\x00\x00\xff\xff\x01\x00\x00\xff\xff")
+    ws_try_inflate_raw(patched.view_of(), max_out)
+}
+
+/// Frame header RSV1 bit (compressed data frame when permessage-deflate is negotiated).
+priv const WS_RSV1_BIT: u8 = 0x40u8
+
+/// Like `http.ws_decode_frame`, but when `deflate` is enabled and a compressed data frame
+/// (RSV1 set on a text/binary start frame) arrives, the RSV1 bit is cleared in a scratch copy so
+/// `pkg/http`'s strict frame parser accepts it. Returns `(decoded, compressed)`. RSV1 on control
+/// or continuation frames (and any RSV bit when not negotiated) still fails as `.Malformed`.
+pub fn ws_decode_frame_deflate(rx: [u8], max_payload: u64, deflate: bool) -> (http.WsDecoded, bool) {
+    if deflate && rx.len > 0u64 {
+        let b0: u8 = rx[0]
+        let op: u8 = b0 & 0x0fu8
+        if (b0 & WS_RSV1_BIT) != 0u8 && (op == 0x1u8 || op == 0x2u8) && (b0 & 0x30u8) == 0u8 {
+            // Clear RSV1 and temporarily mark the frame binary: compressed text payloads are
+            // arbitrary bytes, so the codec's UTF-8 check must wait until after inflation.
+            let copy: Vec<u8> = []
+            copy.push_bytes(rx)
+            copy[0] = (b0 & 0x80u8) | 0x2u8
+            match http.ws_decode_frame(copy.view_of(), max_payload) {
+                .Frame { frame, consumed } => {
+                    let restored: http.WsFrame = http.WsFrame {
+                        fin: frame.fin,
+                        opcode: op,
+                        payload: frame.payload,
+                        masked: frame.masked,
+                    }
+                    return (http.WsDecoded.Frame { frame: restored, consumed }, true)
+                },
+                other => return (other, true),
+            }
+        }
+    }
+    (http.ws_decode_frame(rx, max_payload), false)
+}
+
+/// Appends one data frame (opcode `0x1` text or `0x2` binary) to `tx`. When `deflate` is true
+/// and the compressed payload is smaller than the original, the frame carries RSV1 and the
+/// compressed bytes; otherwise it is sent uncompressed (allowed by RFC 7692 for any message).
+pub fn ws_encode_data_frame_into(mut tx: std.bytes.Bytes, opcode: u8, data: [u8], deflate: bool) {
+    if deflate && data.len > 0u64 {
+        let comp: Vec<u8> = ws_deflate_compress(data)
+        if comp.len() < data.len {
+            let start: u64 = tx.len()
+            http.ws_encode_frame_into(mut tx, true, opcode, comp.view_of(), Option.None)
+            let header: [u8] = tx.slice_mut(start, start + 1u64)
+            header[0] = header[0] | WS_RSV1_BIT
+            return
+        }
+    }
+    http.ws_encode_frame_into(mut tx, true, opcode, data, Option.None)
+}

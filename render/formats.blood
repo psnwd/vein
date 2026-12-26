@@ -1,0 +1,1630 @@
+/// Structured renderers and format conversion: a small JSON value tree (used to bridge
+/// `std.Json` values and other formats), XML / YAML / TOML / CSV / MessagePack renderers, raw
+/// protobuf bytes, and the XML / YAML parsers behind `Context.bind`.
+namespace vein
+
+/// Dynamic JSON value used by the format converters. Numbers keep their original text so large
+/// integers survive a round trip unchanged.
+priv enum JVal {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<JVal>),
+    Obj(Vec<(str, JVal)>),
+}
+
+// ---------------------------------------------------------------------------
+// JSON tree: parsing and serialization
+// ---------------------------------------------------------------------------
+
+priv fn push_utf8(mut out: str, cp: u64) {
+    if cp <= 0x7fu64 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7ffu64 {
+        out.push_byte((0xc0u64 | (cp >> 6u64)).to_u8())
+        out.push_byte((0x80u64 | (cp & 0x3fu64)).to_u8())
+    } else if cp <= 0xffffu64 {
+        out.push_byte((0xe0u64 | (cp >> 12u64)).to_u8())
+        out.push_byte((0x80u64 | ((cp >> 6u64) & 0x3fu64)).to_u8())
+        out.push_byte((0x80u64 | (cp & 0x3fu64)).to_u8())
+    } else {
+        out.push_byte((0xf0u64 | (cp >> 18u64)).to_u8())
+        out.push_byte((0x80u64 | ((cp >> 12u64) & 0x3fu64)).to_u8())
+        out.push_byte((0x80u64 | ((cp >> 6u64) & 0x3fu64)).to_u8())
+        out.push_byte((0x80u64 | (cp & 0x3fu64)).to_u8())
+    }
+}
+
+priv fn hex_digit(v: u64) -> u8 {
+    let digits: str = "0123456789abcdef"
+    digits.byte(v & 15u64) & 127u8
+}
+
+priv fn hex4_at(s: str, at: u64) -> Option<u64> {
+    let v: u64 = 0u64
+    for i in 0..4u64 {
+        let b: u8 = s.byte(at + i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        v = (v << 4u64) | d
+    }
+    .Some(v)
+}
+
+priv fn jv_skip_ws(s: str, mut pos: u64) {
+    while pos < s.len() {
+        let b: u8 = s.byte(pos)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn jv_parse_string(s: str, mut pos: u64) -> Option<str> {
+    if pos >= s.len() || s.byte(pos) != '"' { return .None }
+    pos += 1u64
+    let out: str = ""
+    while pos < s.len() {
+        let b: u8 = s.byte(pos)
+        if b == '"' {
+            pos += 1u64
+            return .Some(out)
+        }
+        if b == '\\' {
+            pos += 1u64
+            if pos >= s.len() { return .None }
+            let e: u8 = s.byte(pos)
+            pos += 1u64
+            if e == '"' || e == '\\' || e == '/' {
+                out.push_byte(e)
+            } else if e == 'b' {
+                out.push_byte(8u8)
+            } else if e == 'f' {
+                out.push_byte(12u8)
+            } else if e == 'n' {
+                out.push_byte('\n')
+            } else if e == 'r' {
+                out.push_byte('\r')
+            } else if e == 't' {
+                out.push_byte('\t')
+            } else if e == 'u' {
+                if pos + 4u64 > s.len() { return .None }
+                let .Some(cp) = hex4_at(s, pos) else { return .None }
+                pos += 4u64
+                if cp >= 0xd800u64 && cp <= 0xdbffu64 {
+                    if pos + 6u64 > s.len() || s.byte(pos) != '\\' || s.byte(pos + 1u64) != 'u' { return .None }
+                    let .Some(lo) = hex4_at(s, pos + 2u64) else { return .None }
+                    if lo < 0xdc00u64 || lo > 0xdfffu64 { return .None }
+                    pos += 6u64
+                    let full: u64 = 0x10000u64 + ((cp - 0xd800u64) << 10u64) + (lo - 0xdc00u64)
+                    push_utf8(mut out, full)
+                } else if cp >= 0xdc00u64 && cp <= 0xdfffu64 {
+                    return .None
+                } else {
+                    push_utf8(mut out, cp)
+                }
+            } else {
+                return .None
+            }
+        } else {
+            if b < 0x20u8 { return .None }
+            out.push_byte(b)
+            pos += 1u64
+        }
+    }
+    .None
+}
+
+priv fn jv_parse_number(s: str, mut pos: u64) -> Option<JVal> {
+    let start: u64 = pos
+    if pos < s.len() && s.byte(pos) == '-' { pos += 1u64 }
+    let digits_start: u64 = pos
+    while pos < s.len() && s.byte(pos) >= '0' && s.byte(pos) <= '9' { pos += 1u64 }
+    if pos == digits_start { return .None }
+    if pos < s.len() && s.byte(pos) == '.' {
+        pos += 1u64
+        let frac_start: u64 = pos
+        while pos < s.len() && s.byte(pos) >= '0' && s.byte(pos) <= '9' { pos += 1u64 }
+        if pos == frac_start { return .None }
+    }
+    if pos < s.len() && (s.byte(pos) == 'e' || s.byte(pos) == 'E') {
+        pos += 1u64
+        if pos < s.len() && (s.byte(pos) == '+' || s.byte(pos) == '-') { pos += 1u64 }
+        let exp_start: u64 = pos
+        while pos < s.len() && s.byte(pos) >= '0' && s.byte(pos) <= '9' { pos += 1u64 }
+        if pos == exp_start { return .None }
+    }
+    .Some(JVal.Num(s[start..pos].clone()))
+}
+
+priv fn jv_parse_value(s: str, mut pos: u64) -> Option<JVal> {
+    jv_skip_ws(s, mut pos)
+    if pos >= s.len() { return .None }
+    let b: u8 = s.byte(pos)
+    if b == '"' {
+        let .Some(t) = jv_parse_string(s, mut pos) else { return .None }
+        return .Some(JVal.Str(t))
+    }
+    if b == '{' { return jv_parse_object(s, mut pos) }
+    if b == '[' { return jv_parse_array(s, mut pos) }
+    if b == '-' || (b >= '0' && b <= '9') { return jv_parse_number(s, mut pos) }
+    if b == 't' && pos + 4u64 <= s.len() && s[pos..pos + 4u64] == "true" {
+        pos += 4u64
+        return .Some(JVal.Bool(true))
+    }
+    if b == 'f' && pos + 5u64 <= s.len() && s[pos..pos + 5u64] == "false" {
+        pos += 5u64
+        return .Some(JVal.Bool(false))
+    }
+    if b == 'n' && pos + 4u64 <= s.len() && s[pos..pos + 4u64] == "null" {
+        pos += 4u64
+        return .Some(JVal.Null)
+    }
+    .None
+}
+
+priv fn jv_parse_array(s: str, mut pos: u64) -> Option<JVal> {
+    pos += 1u64
+    let items: Vec<JVal> = []
+    jv_skip_ws(s, mut pos)
+    if pos < s.len() && s.byte(pos) == ']' {
+        pos += 1u64
+        return .Some(JVal.Arr(items))
+    }
+    loop {
+        let .Some(v) = jv_parse_value(s, mut pos) else { return .None }
+        items.push(move v)
+        jv_skip_ws(s, mut pos)
+        if pos >= s.len() { return .None }
+        let c: u8 = s.byte(pos)
+        if c == ',' {
+            pos += 1u64
+            continue
+        }
+        if c == ']' {
+            pos += 1u64
+            return .Some(JVal.Arr(items))
+        }
+        return .None
+    }
+}
+
+priv fn jv_parse_object(s: str, mut pos: u64) -> Option<JVal> {
+    pos += 1u64
+    let fields: Vec<(str, JVal)> = []
+    jv_skip_ws(s, mut pos)
+    if pos < s.len() && s.byte(pos) == '}' {
+        pos += 1u64
+        return .Some(JVal.Obj(fields))
+    }
+    loop {
+        jv_skip_ws(s, mut pos)
+        let .Some(k) = jv_parse_string(s, mut pos) else { return .None }
+        jv_skip_ws(s, mut pos)
+        if pos >= s.len() || s.byte(pos) != ':' { return .None }
+        pos += 1u64
+        let .Some(v) = jv_parse_value(s, mut pos) else { return .None }
+        fields.push((k, v))
+        jv_skip_ws(s, mut pos)
+        if pos >= s.len() { return .None }
+        let c: u8 = s.byte(pos)
+        if c == ',' {
+            pos += 1u64
+            continue
+        }
+        if c == '}' {
+            pos += 1u64
+            return .Some(JVal.Obj(fields))
+        }
+        return .None
+    }
+}
+
+priv fn jv_parse_root(s: str) -> Option<JVal> {
+    let pos: u64 = 0u64
+    let .Some(v) = jv_parse_value(s, mut pos) else { return .None }
+    jv_skip_ws(s, mut pos)
+    if pos != s.len() { return .None }
+    .Some(v)
+}
+
+/// Quotes `text` as a JSON / YAML double-quoted string.
+priv fn jv_quote(text: str) -> str {
+    let out: str = "\""
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20u8 {
+            out.push("\\u00")
+            out.push_byte(hex_digit(b.to_u64() >> 4u64))
+            out.push_byte(hex_digit(b.to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn jv_to_json(v: JVal) -> str {
+    match v {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(t) => t.clone(),
+        .Str(t) => jv_quote(t),
+        .Arr(items) => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(jv_to_json(items[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Obj(fields) => {
+            let out: str = "{"
+            for i in 0..fields.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(jv_quote(fields[i].0.clone()))
+                out.push(":")
+                out.push(jv_to_json(fields[i].1.clone()))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+/// Whether `text` is a JSON number literal (no leading `+`, no leading zeros like `01`, no bare
+/// dot). Such text can be emitted unquoted as a JSON / YAML / TOML number.
+priv fn is_json_number(text: str) -> bool {
+    let n: u64 = text.len()
+    if n == 0u64 { return false }
+    let pos: u64 = 0u64
+    if text.byte(pos) == '-' { pos += 1u64 }
+    if pos >= n { return false }
+    if text.byte(pos) == '0' {
+        pos += 1u64
+        if pos < n && text.byte(pos) >= '0' && text.byte(pos) <= '9' { return false }
+    } else if text.byte(pos) >= '1' && text.byte(pos) <= '9' {
+        while pos < n && text.byte(pos) >= '0' && text.byte(pos) <= '9' { pos += 1u64 }
+    } else {
+        return false
+    }
+    if pos < n && text.byte(pos) == '.' {
+        pos += 1u64
+        let start: u64 = pos
+        while pos < n && text.byte(pos) >= '0' && text.byte(pos) <= '9' { pos += 1u64 }
+        if pos == start { return false }
+    }
+    if pos < n && (text.byte(pos) == 'e' || text.byte(pos) == 'E') {
+        pos += 1u64
+        if pos < n && (text.byte(pos) == '+' || text.byte(pos) == '-') { pos += 1u64 }
+        let start: u64 = pos
+        while pos < n && text.byte(pos) >= '0' && text.byte(pos) <= '9' { pos += 1u64 }
+        if pos == start { return false }
+    }
+    pos == n
+}
+
+/// Converts scalar text (XML text, YAML plain scalar, CSV cell) into a tree value: JSON numbers
+/// become `Num`, `true`/`false` become `Bool`, everything else stays a string.
+priv fn text_to_jval(text: str) -> JVal {
+    let t: str = text.trim().clone()
+    if t == "true" { return JVal.Bool(true) }
+    if t == "false" { return JVal.Bool(false) }
+    if is_json_number(t) { return JVal.Num(t) }
+    JVal.Str(text.clone())
+}
+
+/// Parses JSON text into the internal tree used by the renderers.
+priv fn jval_from_json_text(raw: str) -> JVal {
+    match jv_parse_root(raw) {
+        .Some(v) => v,
+        .None => JVal.Null,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XML parsing -> tree
+// ---------------------------------------------------------------------------
+
+priv struct XNode {
+    name: str,
+    attrs: Vec<(str, str)>,
+    children: Vec<XNode>,
+    text: str,
+}
+
+priv fn xml_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn xml_is_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '_' || b == '-' || b == '.' || b == ':' || b >= 0x80u8
+}
+
+priv fn xml_skip_ws(s: str, mut pos: u64) {
+    while pos < s.len() && xml_is_space(s.byte(pos)) { pos += 1u64 }
+}
+
+priv fn xml_starts(s: str, pos: u64, tag: str) -> bool {
+    if pos + tag.len() > s.len() { return false }
+    s[pos..pos + tag.len()] == tag
+}
+
+priv fn xml_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    let rest: str = s[from..].clone()
+    match try rest.find(needle) {
+        .Ok(v) => .Some(from + v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn xml_unescape(text: str) -> Option<str> {
+    let out: str = ""
+    let pos: u64 = 0u64
+    while pos < text.len() {
+        let b: u8 = text.byte(pos)
+        if b != '&' {
+            out.push_byte(b)
+            pos += 1u64
+            continue
+        }
+        let semi: u64 = match try text[pos..].find(";") {
+            .Ok(v) => pos + v,
+            .Err(_) => return .None,
+        }
+        let ent: str = text[pos + 1u64..semi].clone()
+        if ent == "amp" {
+            out.push_byte('&')
+        } else if ent == "lt" {
+            out.push_byte('<')
+        } else if ent == "gt" {
+            out.push_byte('>')
+        } else if ent == "quot" {
+            out.push_byte('"')
+        } else if ent == "apos" {
+            out.push_byte('\'')
+        } else if ent.starts_with("#x") || ent.starts_with("#X") {
+            let .Some(cp) = hex4_var(text[..], ent) else { return .None }
+            push_utf8(mut out, cp)
+        } else if ent.starts_with("#") {
+            let digits: str = ent[1..].clone()
+            if digits.len() == 0u64 { return .None }
+            let .Some(cp) = try {
+                .Some(std.num.parse_u64(digits)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            } else { return .None }
+            push_utf8(mut out, cp)
+        } else {
+            return .None
+        }
+        pos = semi + 1u64
+    }
+    .Some(out)
+}
+
+priv fn hex4_var(_all: str, digits: str) -> Option<u64> {
+    if digits.len() < 2u64 || digits.len() > 7u64 { return .None }
+    let v: u64 = 0u64
+    for i in 1..digits.len() {
+        let b: u8 = digits.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        v = (v << 4u64) | d
+    }
+    .Some(v)
+}
+
+priv fn xml_parse_element(s: str, mut pos: u64) -> Option<XNode> {
+    if pos >= s.len() || s.byte(pos) != '<' { return .None }
+    pos += 1u64
+    let name: str = ""
+    while pos < s.len() && xml_is_name_char(s.byte(pos)) {
+        name.push_byte(s.byte(pos))
+        pos += 1u64
+    }
+    if name.len() == 0u64 { return .None }
+    let attrs: Vec<(str, str)> = []
+    loop {
+        xml_skip_ws(s, mut pos)
+        if pos >= s.len() { return .None }
+        let b: u8 = s.byte(pos)
+        if b == '/' {
+            if pos + 1u64 < s.len() && s.byte(pos + 1u64) == '>' {
+                pos += 2u64
+                return .Some(XNode { name, attrs, children: [], text: "" })
+            }
+            return .None
+        }
+        if b == '>' {
+            pos += 1u64
+            break
+        }
+        let aname: str = ""
+        while pos < s.len() && xml_is_name_char(s.byte(pos)) {
+            aname.push_byte(s.byte(pos))
+            pos += 1u64
+        }
+        if aname.len() == 0u64 { return .None }
+        xml_skip_ws(s, mut pos)
+        if pos >= s.len() || s.byte(pos) != '=' { return .None }
+        pos += 1u64
+        xml_skip_ws(s, mut pos)
+        if pos >= s.len() { return .None }
+        let q: u8 = s.byte(pos)
+        if q != '"' && q != '\'' { return .None }
+        pos += 1u64
+        let vstart: u64 = pos
+        while pos < s.len() && s.byte(pos) != q { pos += 1u64 }
+        if pos >= s.len() { return .None }
+        let .Some(raw_attr) = xml_unescape(s[vstart..pos].clone()) else { return .None }
+        pos += 1u64
+        attrs.push((aname, raw_attr))
+    }
+    let children: Vec<XNode> = []
+    let text: str = ""
+    loop {
+        if pos >= s.len() { return .None }
+        if xml_starts(s, pos, "</") {
+            pos += 2u64
+            let close_name: str = ""
+            while pos < s.len() && xml_is_name_char(s.byte(pos)) {
+                close_name.push_byte(s.byte(pos))
+                pos += 1u64
+            }
+            xml_skip_ws(s, mut pos)
+            if pos >= s.len() || s.byte(pos) != '>' || close_name != name { return .None }
+            pos += 1u64
+            return .Some(XNode { name, attrs, children, text })
+        }
+        if xml_starts(s, pos, "<!--") {
+            let .Some(end) = xml_find_from(s, "-->", pos + 4u64) else { return .None }
+            pos = end + 3u64
+            continue
+        }
+        if xml_starts(s, pos, "<![CDATA[") {
+            let .Some(end) = xml_find_from(s, "]]>", pos + 9u64) else { return .None }
+            text.push(s[pos + 9u64..end].clone())
+            pos = end + 3u64
+            continue
+        }
+        if xml_starts(s, pos, "<?") {
+            let .Some(end) = xml_find_from(s, "?>", pos + 2u64) else { return .None }
+            pos = end + 2u64
+            continue
+        }
+        if s.byte(pos) == '<' {
+            let .Some(child) = xml_parse_element(s, mut pos) else { return .None }
+            children.push(move child)
+            continue
+        }
+        let tstart: u64 = pos
+        while pos < s.len() && s.byte(pos) != '<' { pos += 1u64 }
+        let .Some(decoded) = xml_unescape(s[tstart..pos].clone()) else { return .None }
+        text.push(decoded)
+    }
+}
+
+priv fn xml_parse_doc(s: str) -> Option<XNode> {
+    let pos: u64 = 0u64
+    // Skip BOM, whitespace, XML declarations, PIs, comments and a doctype before the root.
+    loop {
+        xml_skip_ws(s, mut pos)
+        if xml_starts(s, pos, "<?") {
+            let .Some(end) = xml_find_from(s, "?>", pos + 2u64) else { return .None }
+            pos = end + 2u64
+        } else if xml_starts(s, pos, "<!--") {
+            let .Some(end) = xml_find_from(s, "-->", pos + 4u64) else { return .None }
+            pos = end + 3u64
+        } else if xml_starts(s, pos, "<!") {
+            let .Some(end) = xml_find_from(s, ">", pos + 2u64) else { return .None }
+            pos = end + 1u64
+        } else {
+            break
+        }
+    }
+    let .Some(root) = xml_parse_element(s, mut pos) else { return .None }
+    xml_skip_ws(s, mut pos)
+    loop {
+        if xml_starts(s, pos, "<!--") {
+            let .Some(end) = xml_find_from(s, "-->", pos + 4u64) else { return .None }
+            pos = end + 3u64
+            xml_skip_ws(s, mut pos)
+        } else if xml_starts(s, pos, "<?") {
+            let .Some(end) = xml_find_from(s, "?>", pos + 2u64) else { return .None }
+            pos = end + 2u64
+            xml_skip_ws(s, mut pos)
+        } else {
+            break
+        }
+    }
+    if pos != s.len() { return .None }
+    .Some(root)
+}
+
+priv fn xml_node_to_jval(node: XNode) -> JVal {
+    let fields: Vec<(str, JVal)> = []
+    for pair in node.attrs {
+        fields.push((pair.0.clone(), text_to_jval(pair.1)))
+    }
+    if node.children.len() > 0u64 {
+        // A wrapper with no attributes whose children all share one tag name is a list:
+        // `<tags><tag>a</tag><tag>b</tag></tags>` and `<items><item>..</item></items>` both become
+        // arrays. Mixed child names (or attributes on the wrapper) make an object.
+        let same_name: bool = for i in 1..node.children.len() {
+            if node.children[i].name != node.children[0].name {
+                break false
+            }
+        } else {
+            true
+        }
+        if same_name && node.attrs.len() == 0u64 {
+            let arr: Vec<JVal> = []
+            for i in 0..node.children.len() {
+                arr.push(xml_node_to_jval(node.children[i].clone()))
+            }
+            return JVal.Arr(move arr)
+        }
+        let names: Vec<str> = []
+        let values: Vec<Vec<JVal>> = []
+        for i in 0..node.children.len() {
+            let cname: str = node.children[i].name.clone()
+            let cval: JVal = xml_node_to_jval(node.children[i].clone())
+            let found: Option<u64> = find_str_index(names, cname)
+            match found {
+                .Some(gi) => { values[gi].push(move cval) },
+                .None => {
+                    names.push(cname)
+                    let one: Vec<JVal> = []
+                    one.push(move cval)
+                    values.push(move one)
+                },
+            }
+        }
+        for gi in 0..names.len() {
+            if values[gi].len() > 1u64 {
+                fields.push((names[gi].clone(), JVal.Arr(values[gi].clone())))
+            } else if values[gi].len() == 1u64 {
+                fields.push((names[gi].clone(), values[gi][0u64].clone()))
+            }
+        }
+        return JVal.Obj(fields)
+    }
+    let text: str = node.text.trim().clone()
+    if fields.len() == 0u64 {
+        return text_to_jval(text)
+    }
+    if text.len() > 0u64 {
+        fields.push(("text", text_to_jval(text)))
+    }
+    JVal.Obj(fields)
+}
+
+priv fn find_str_index(names: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Parses an XML document into JSON text (root element name is dropped; attributes and child
+/// elements become object fields, repeated sibling names become arrays, scalar text is coerced
+/// to numbers / booleans when it matches JSON grammar). `None` for malformed XML.
+priv fn xml_to_json_text(body: str) -> Option<str> {
+    let .Some(root) = xml_parse_doc(body) else { return .None }
+    let tree: JVal = xml_node_to_jval(root)
+    .Some(jv_to_json(tree))
+}
+
+/// Parses an XML document into JSON text (root element name is dropped; attributes and child
+/// elements become object fields, repeated sibling names become arrays, scalar text is coerced
+/// to numbers / booleans when it matches JSON grammar). `None` for malformed XML.
+pub fn xml_to_json(body: str) -> Option<str> {
+    xml_to_json_text(body)
+}
+
+/// Parses YAML (block mappings / sequences, flow collections, quoted and plain scalars,
+/// comments) into JSON text. `None` for malformed input or unsupported features.
+pub fn yaml_to_json(body: str) -> Option<str> {
+    yaml_to_json_text(body)
+}
+
+// ---------------------------------------------------------------------------
+// Tree -> XML
+// ---------------------------------------------------------------------------
+
+/// Makes `raw` a valid XML element name by replacing invalid bytes with `_` and prefixing an
+/// underscore when the first byte cannot start a name.
+priv fn xml_name(raw: str) -> str {
+    if raw.len() == 0u64 { return "_" }
+    let out: str = ""
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80u8
+            || (i > 0u64 && ((b >= '0' && b <= '9') || b == '-' || b == '.'))
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    out
+}
+
+priv fn xml_escape(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == '&' {
+            out.push("&amp;")
+        } else if b == '<' {
+            out.push("&lt;")
+        } else if b == '>' {
+            out.push("&gt;")
+        } else if b == '"' {
+            out.push("&quot;")
+        } else if b == '\'' {
+            out.push("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+priv fn push_spaces(mut out: str, n: u64) {
+    for _ in 0..n { out.push(" ") }
+}
+
+priv fn xml_write_element(mut out: str, name: str, v: JVal, indent: u64) {
+    let tag: str = xml_name(name)
+    match v {
+        .Null => {
+            push_spaces(mut out, indent)
+            out.push("<$tag/>\n")
+        },
+        .Bool(b) => {
+            push_spaces(mut out, indent)
+            out.push("<$tag>")
+            out.push(if b { "true" } else { "false" })
+            out.push("</$tag>\n")
+        },
+        .Num(t) => {
+            push_spaces(mut out, indent)
+            out.push("<$tag>")
+            out.push(t)
+            out.push("</$tag>\n")
+        },
+        .Str(t) => {
+            push_spaces(mut out, indent)
+            out.push("<$tag>")
+            out.push(xml_escape(t))
+            out.push("</$tag>\n")
+        },
+        .Arr(items) => {
+            if items.len() == 0u64 {
+                push_spaces(mut out, indent)
+                out.push("<$tag/>\n")
+                return
+            }
+            push_spaces(mut out, indent)
+            out.push("<$tag>\n")
+            for i in 0..items.len() {
+                xml_write_element(mut out, "item", items[i].clone(), indent + 2u64)
+            }
+            push_spaces(mut out, indent)
+            out.push("</$tag>\n")
+        },
+        .Obj(fields) => {
+            if fields.len() == 0u64 {
+                push_spaces(mut out, indent)
+                out.push("<$tag/>\n")
+                return
+            }
+            push_spaces(mut out, indent)
+            out.push("<$tag>\n")
+            for i in 0..fields.len() {
+                xml_write_element(mut out, fields[i].0.clone(), fields[i].1.clone(), indent + 2u64)
+            }
+            push_spaces(mut out, indent)
+            out.push("</$tag>\n")
+        },
+    }
+}
+
+priv fn xml_render(root: str, tree: JVal) -> str {
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    let tag: str = xml_name(root)
+    match tree {
+        .Arr(items) => {
+            out.push("<$tag>\n")
+            for i in 0..items.len() {
+                xml_write_element(mut out, "item", items[i].clone(), 2u64)
+            }
+            out.push("</$tag>\n")
+        },
+        .Obj(fields) if fields.len() == 0u64 => { out.push("<$tag/>\n") },
+        .Null => { out.push("<$tag/>\n") },
+        other => {
+            xml_write_element(mut out, tag, other, 0u64)
+        },
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tree -> YAML
+// ---------------------------------------------------------------------------
+
+priv fn yaml_quote_required(text: str) -> bool {
+    if text.len() == 0u64 { return true }
+    if text != text.trim() { return true }
+    let first: u8 = text.byte(0)
+    if first == '-' || first == '?' || first == ':' || first == ',' || first == '[' || first == ']'
+        || first == '{' || first == '}' || first == '#' || first == '&' || first == '*' || first == '!'
+        || first == '|' || first == '>' || first == '\'' || first == '"' || first == '%' || first == '@'
+        || first == '`'
+    {
+        return true
+    }
+    let lower: str = std.text.ascii_lower_str(text)
+    if lower == "null" || lower == "true" || lower == "false" || lower == "~" || lower == "yes" || lower == "no" || lower == "on" || lower == "off" {
+        return true
+    }
+    if is_json_number(text) { return true }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return true }
+        if b == ':' && i + 1u64 < text.len() && text.byte(i + 1u64) == ' ' { return true }
+        if b == '#' && i > 0u64 && text.byte(i - 1u64) == ' ' { return true }
+    }
+    false
+}
+
+priv fn yaml_scalar_text(v: JVal) -> Option<str> {
+    match v {
+        .Null => .Some("null"),
+        .Bool(b) => .Some(if b { "true" } else { "false" }),
+        .Num(t) => .Some(t.clone()),
+        .Str(t) => if yaml_quote_required(t) { .Some(jv_quote(t)) } else { .Some(t.clone()) },
+        _ => .None,
+    }
+}
+
+priv fn yaml_key_text(key: str) -> str {
+    if yaml_quote_required(key) { jv_quote(key) } else { key.clone() }
+}
+
+priv fn yaml_write_obj(mut out: str, indent: u64, fields: Vec<(str, JVal)>) {
+    for i in 0..fields.len() {
+        push_spaces(mut out, indent)
+        out.push(yaml_key_text(fields[i].0.clone()))
+        out.push(":")
+        yaml_write_after_key(mut out, indent, fields[i].1.clone())
+    }
+}
+
+priv fn yaml_write_after_key(mut out: str, indent: u64, v: JVal) {
+    match yaml_scalar_text(v) {
+        .Some(t) => {
+            out.push(" ")
+            out.push(t)
+            out.push("\n")
+        },
+        .None => match v {
+            .Obj(fields) => {
+                if fields.len() == 0u64 {
+                    out.push(" {}\n")
+                } else {
+                    out.push("\n")
+                    yaml_write_obj(mut out, indent + 2u64, fields)
+                }
+            },
+            .Arr(items) => {
+                if items.len() == 0u64 {
+                    out.push(" []\n")
+                } else {
+                    out.push("\n")
+                    yaml_write_arr(mut out, indent + 2u64, items)
+                }
+            },
+            _ => { out.push(" null\n") },
+        },
+    }
+}
+
+priv fn yaml_write_arr(mut out: str, indent: u64, items: Vec<JVal>) {
+    for i in 0..items.len() {
+        push_spaces(mut out, indent)
+        match yaml_scalar_text(items[i].clone()) {
+            .Some(t) => {
+                out.push("- ")
+                out.push(t)
+                out.push("\n")
+            },
+            .None => match items[i].clone() {
+                .Obj(fields) => {
+                    if fields.len() == 0u64 {
+                        out.push("- {}\n")
+                    } else {
+                        out.push("-\n")
+                        yaml_write_obj(mut out, indent + 2u64, fields)
+                    }
+                },
+                .Arr(sub) => {
+                    if sub.len() == 0u64 {
+                        out.push("- []\n")
+                    } else {
+                        out.push("-\n")
+                        yaml_write_arr(mut out, indent + 2u64, sub)
+                    }
+                },
+                _ => { out.push("- null\n") },
+            },
+        }
+    }
+}
+
+priv fn yaml_render(v: JVal) -> str {
+    let out: str = ""
+    match v {
+        .Obj(fields) => yaml_write_obj(mut out, 0u64, fields),
+        .Arr(items) => yaml_write_arr(mut out, 0u64, items),
+        scalar => {
+            out.push(yaml_scalar_text(scalar) ?? "null")
+            out.push("\n")
+        },
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// YAML subset parser -> tree (block mappings / sequences, flow collections, quoted and plain
+// scalars, comments, `---` / `...` markers). Anchors, tags, multi-line scalars and complex keys
+// are not supported.
+// ---------------------------------------------------------------------------
+
+priv struct YLine {
+    indent: u64,
+    text: str,
+}
+
+priv fn yaml_strip_comment(line: str) -> str {
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < line.len() {
+        let b: u8 = line.byte(i)
+        if quote != 0u8 {
+            if quote == '"' && b == '\\' {
+                i += 2u64
+                continue
+            }
+            if b == quote { quote = 0u8 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '#' && (i == 0u64 || line.byte(i - 1u64) == ' ' || line.byte(i - 1u64) == '\t') {
+            return line[..i].trim().clone()
+        }
+        i += 1u64
+    }
+    line.trim().clone()
+}
+
+priv fn yaml_collect_lines(src: str) -> Option<Vec<YLine>> {
+    let out: Vec<YLine> = []
+    for raw in src.split("\n") {
+        let line: str = raw.clone()
+        if line.ends_with("\r") { line = line[..line.len() - 1u64].clone() }
+        let indent: u64 = 0u64
+        while indent < line.len() && line.byte(indent) == ' ' { indent += 1u64 }
+        if indent < line.len() && line.byte(indent) == '\t' { return .None }
+        let trimmed: str = yaml_strip_comment(line)
+        if trimmed.len() == 0u64 { continue }
+        if trimmed == "---" { continue }
+        if trimmed == "..." { break }
+        out.push(YLine { indent, text: trimmed })
+    }
+    .Some(out)
+}
+
+priv fn yaml_is_seq(text: str) -> bool {
+    text == "-" || (text.len() >= 2u64 && text.byte(0) == '-' && text.byte(1u64) == ' ')
+}
+
+/// Finds the key/value `:` separator outside quotes and flow brackets (first one at depth 0).
+priv fn yaml_find_sep(text: str, needle: u8) -> Option<u64> {
+    let quote: u8 = 0u8
+    let depth: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if quote != 0u8 {
+            if quote == '"' && b == '\\' {
+                i += 2u64
+                continue
+            }
+            if b == quote { quote = 0u8 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '[' || b == '{' {
+            depth += 1u64
+        } else if b == ']' || b == '}' {
+            if depth > 0u64 { depth -= 1u64 }
+        } else if b == needle && depth == 0u64 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn yaml_split_top(text: str, sep: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let quote: u8 = 0u8
+    let depth: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if quote != 0u8 {
+            if quote == '"' && b == '\\' {
+                i += 2u64
+                continue
+            }
+            if b == quote { quote = 0u8 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '[' || b == '{' {
+            depth += 1u64
+        } else if b == ']' || b == '}' {
+            if depth > 0u64 { depth -= 1u64 }
+        } else if b == sep && depth == 0u64 {
+            parts.push(text[start..i].trim().clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    parts.push(text[start..].trim().clone())
+    parts
+}
+
+priv fn yaml_parse_key(raw: str) -> Option<str> {
+    let t: str = raw.trim().clone()
+    if t.len() >= 2u64 && t.byte(0) == '"' {
+        let pos: u64 = 0u64
+        let .Some(k) = jv_parse_string(t, mut pos) else { return .None }
+        if pos != t.len() { return .None }
+        return .Some(k)
+    }
+    if t.len() >= 2u64 && t.byte(0) == '\'' && t.byte(t.len() - 1u64) == '\'' {
+        let inner: str = t[1u64..t.len() - 1u64].clone()
+        let out: str = ""
+        let i: u64 = 0u64
+        while i < inner.len() {
+            if inner.byte(i) == '\'' && i + 1u64 < inner.len() && inner.byte(i + 1u64) == '\'' {
+                out.push_byte('\'')
+                i += 2u64
+            } else {
+                out.push_byte(inner.byte(i))
+                i += 1u64
+            }
+        }
+        return .Some(out)
+    }
+    .Some(t)
+}
+
+priv fn yaml_parse_scalar(raw: str) -> Option<JVal> {
+    let t: str = raw.trim().clone()
+    if t.len() == 0u64 { return .Some(JVal.Null) }
+    if t.byte(0) == '"' {
+        if t.len() < 2u64 || t.byte(t.len() - 1u64) != '"' { return .None }
+        let pos: u64 = 0u64
+        let .Some(s) = jv_parse_string(t, mut pos) else { return .None }
+        if pos != t.len() { return .None }
+        return .Some(JVal.Str(s))
+    }
+    if t.byte(0) == '\'' {
+        if t.len() < 2u64 || t.byte(t.len() - 1u64) != '\'' { return .None }
+        let inner: str = t[1u64..t.len() - 1u64].clone()
+        let out: str = ""
+        let i: u64 = 0u64
+        while i < inner.len() {
+            if inner.byte(i) == '\'' && i + 1u64 < inner.len() && inner.byte(i + 1u64) == '\'' {
+                out.push_byte('\'')
+                i += 2u64
+            } else {
+                out.push_byte(inner.byte(i))
+                i += 1u64
+            }
+        }
+        return .Some(JVal.Str(out))
+    }
+    match t {
+        "null" | "Null" | "NULL" | "~" => return .Some(JVal.Null),
+        "true" | "True" | "TRUE" => return .Some(JVal.Bool(true)),
+        "false" | "False" | "FALSE" => return .Some(JVal.Bool(false)),
+        _ => {},
+    }
+    if is_json_number(t) { return .Some(JVal.Num(t)) }
+    .Some(JVal.Str(t))
+}
+
+priv fn yaml_parse_inline(raw: str) -> Option<JVal> {
+    let t: str = raw.trim().clone()
+    if t.len() == 0u64 { return .Some(JVal.Null) }
+    if t.byte(0) == '[' {
+        if t.byte(t.len() - 1u64) != ']' { return .None }
+        let inner: str = t[1u64..t.len() - 1u64].trim().clone()
+        let items: Vec<JVal> = []
+        if inner.len() == 0u64 { return .Some(JVal.Arr(items)) }
+        for piece in yaml_split_top(inner, ',') {
+            if piece.len() == 0u64 { return .None }
+            let .Some(v) = yaml_parse_inline(piece) else { return .None }
+            items.push(move v)
+        }
+        return .Some(JVal.Arr(items))
+    }
+    if t.byte(0) == '{' {
+        if t.byte(t.len() - 1u64) != '}' { return .None }
+        let inner: str = t[1u64..t.len() - 1u64].trim().clone()
+        let fields: Vec<(str, JVal)> = []
+        if inner.len() == 0u64 { return .Some(JVal.Obj(fields)) }
+        for piece in yaml_split_top(inner, ',') {
+            let .Some(colon) = yaml_find_sep(piece, ':') else { return .None }
+            let .Some(k) = yaml_parse_key(piece[..colon].clone()) else { return .None }
+            let .Some(v) = yaml_parse_inline(piece[colon + 1u64..].clone()) else { return .None }
+            fields.push((k, v))
+        }
+        return .Some(JVal.Obj(fields))
+    }
+    yaml_parse_scalar(t)
+}
+
+priv fn yaml_parse_block(lines: [YLine], mut idx: u64, indent: u64) -> Option<JVal> {
+    if idx >= lines.len || lines[idx].indent != indent { return .None }
+    if yaml_is_seq(lines[idx].text.clone()) {
+        let items: Vec<JVal> = []
+        while idx < lines.len {
+            let ln: YLine = lines[idx]
+            if ln.indent < indent { break }
+            if ln.indent > indent { return .None }
+            if !yaml_is_seq(ln.text) { break }
+            let rest: str = if ln.text == "-" { "" } else { ln.text[1u64..].trim().clone() }
+            idx += 1u64
+            if rest.len() == 0u64 {
+                if idx < lines.len && lines[idx].indent > indent {
+                    let child_indent: u64 = lines[idx].indent
+                    let .Some(child) = yaml_parse_block(lines, mut idx, child_indent) else { return .None }
+                    items.push(move child)
+                } else {
+                    items.push(JVal.Null)
+                }
+            } else {
+                let .Some(v) = yaml_parse_inline(rest) else { return .None }
+                items.push(move v)
+            }
+        }
+        return .Some(JVal.Arr(items))
+    }
+    let fields: Vec<(str, JVal)> = []
+    while idx < lines.len {
+        let ln: YLine = lines[idx]
+        if ln.indent < indent { break }
+        if ln.indent > indent { return .None }
+        if yaml_is_seq(ln.text) { return .None }
+        let .Some(colon) = yaml_find_sep(ln.text, ':') else { return .None }
+        let .Some(k) = yaml_parse_key(ln.text[..colon].clone()) else { return .None }
+        let rest: str = ln.text[colon + 1u64..].trim().clone()
+        idx += 1u64
+        if rest.len() == 0u64 {
+            if idx < lines.len && lines[idx].indent > indent {
+                let child_indent: u64 = lines[idx].indent
+                let .Some(child) = yaml_parse_block(lines, mut idx, child_indent) else { return .None }
+                fields.push((k, move child))
+            } else {
+                fields.push((k, JVal.Null))
+            }
+        } else {
+            let .Some(v) = yaml_parse_inline(rest) else { return .None }
+            fields.push((k, move v))
+        }
+    }
+    .Some(JVal.Obj(fields))
+}
+
+/// Parses the supported YAML subset into JSON text. `None` for malformed input or features
+/// outside the subset (anchors, tags, multi-line block scalars).
+priv fn yaml_to_json_text(body: str) -> Option<str> {
+    let .Some(lines) = yaml_collect_lines(body) else { return .None }
+    if lines.len() == 0u64 { return .Some("null") }
+    let idx: u64 = 0u64
+    let first_indent: u64 = lines[0].indent
+    if first_indent != 0u64 {
+        // A single flow value may be indented; block documents start at column 0.
+        let .Some(v) = yaml_parse_inline(lines[0].text.clone()) else { return .None }
+        if lines.len() != 1u64 { return .None }
+        return .Some(jv_to_json(v))
+    }
+    let .Some(tree) = yaml_parse_block(lines, mut idx, 0u64) else { return .None }
+    if idx != lines.len() { return .None }
+    .Some(jv_to_json(tree))
+}
+
+// ---------------------------------------------------------------------------
+// Tree -> TOML
+// ---------------------------------------------------------------------------
+
+priv fn toml_key_text(key: str) -> str {
+    if key.len() == 0u64 { return jv_quote(key) }
+    for i in 0..key.len() {
+        let b: u8 = key.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return jv_quote(key) }
+    }
+    key.clone()
+}
+
+priv fn toml_is_scalar_array(v: JVal) -> bool {
+    match v {
+        .Arr(items) => {
+            for item in items {
+                if item is .Arr(_) || item is .Obj(_) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn toml_scalar(v: JVal) -> Option<str> {
+    match v {
+        .Null => .None,
+        .Bool(b) => .Some(if b { "true" } else { "false" }),
+        .Num(t) => .Some(t.clone()),
+        .Str(t) => .Some(jv_quote(t)),
+        .Arr(items) => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0u64 { out.push(", ") }
+                let part: str = match toml_inline_value(items[i].clone()) {
+                    .Some(x) => x,
+                    .None => return .None,
+                }
+                out.push(part)
+            }
+            out.push("]")
+            .Some(out)
+        },
+        .Obj(fields) => {
+            let out: str = "{ "
+            let any: bool = false
+            for i in 0..fields.len() {
+                match toml_inline_value(fields[i].1.clone()) {
+                    .Some(part) => {
+                        if any { out.push(", ") }
+                        out.push(toml_key_text(fields[i].0.clone()))
+                        out.push(" = ")
+                        out.push(part)
+                        any = true
+                    },
+                    .None => {},
+                }
+            }
+            out.push(" }")
+            .Some(out)
+        },
+    }
+}
+
+priv fn toml_inline_value(v: JVal) -> Option<str> {
+    toml_scalar(v)
+}
+
+priv fn toml_write_table(mut out: str, prefix: str, fields: Vec<(str, JVal)>) {
+    let sections: Vec<u64> = []
+    for i in 0..fields.len() {
+        let v: JVal = fields[i].1.clone()
+        let inline_ok: bool = match v {
+            .Null => false,
+            .Obj(_) => false,
+            .Arr(items) => {
+                let all_ok: bool = true
+                for item in items {
+                    if item is .Obj(_) { all_ok = false }
+                }
+                all_ok
+            },
+            _ => true,
+        }
+        if inline_ok {
+            match toml_scalar(v) {
+                .Some(text) => {
+                    out.push(toml_key_text(fields[i].0.clone()))
+                    out.push(" = ")
+                    out.push(text)
+                    out.push("\n")
+                },
+                .None => {},
+            }
+        } else {
+            sections.push(i)
+        }
+    }
+    for i in sections {
+        let key: str = fields[i].0.clone()
+        let full: str = if prefix.len() == 0u64 { key.clone() } else { "$prefix.$key" }
+        match fields[i].1.clone() {
+            .Obj(sub) => {
+                out.push("\n[$full]\n")
+                toml_write_table(mut out, full, sub)
+            },
+            .Arr(items) => {
+                for item in items {
+                    match item {
+                        .Obj(sub) => {
+                            out.push("\n[[$full]]\n")
+                            toml_write_table(mut out, full, sub)
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn toml_render(tree: JVal) -> str {
+    let out: str = ""
+    match tree {
+        .Obj(fields) => {
+            toml_write_table(mut out, "", fields)
+        },
+        _ => {
+            match toml_inline_value(tree) {
+                .Some(v) => {
+                    out.push("value = ")
+                    out.push(v)
+                    out.push("\n")
+                },
+                .None => {},
+            }
+        },
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tree -> CSV
+// ---------------------------------------------------------------------------
+
+priv fn csv_cell(v: JVal) -> str {
+    let raw: str = match v {
+        .Null => "",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(t) => t.clone(),
+        .Str(t) => t.clone(),
+        other => jv_to_json(other),
+    }
+    let needs_quote: bool = raw.contains(",") || raw.contains("\"") || raw.contains("\n") || raw.contains("\r")
+    if !needs_quote { return raw }
+    let out: str = "\""
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == '"' { out.push("\"\"") } else { out.push_byte(b) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn csv_find_field(fields: Vec<(str, JVal)>, key: str) -> Option<JVal> {
+    for i in 0..fields.len() {
+        if fields[i].0 == key { return .Some(fields[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn csv_row_line(cells: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..cells.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(cells[i].clone())
+    }
+    out
+}
+
+/// Renders a tree as RFC 4180 CSV (CRLF line endings): an array of objects becomes a header row
+/// from the first object's keys followed by one row per object; an array of arrays/scalars
+/// becomes rows without a header; a single object becomes a header and one row.
+priv fn csv_render(tree: JVal) -> str {
+    let out: str = ""
+    match tree {
+        .Arr(items) => {
+            if items.len() == 0u64 { return out }
+            if items[0u64] is .Obj(_) {
+                let first_fields: Vec<(str, JVal)> = match items[0u64].clone() {
+                    .Obj(f) => f,
+                    _ => [],
+                }
+                let headers: Vec<str> = []
+                for pair in first_fields {
+                    headers.push(pair.0.clone())
+                }
+                let head_cells: Vec<str> = []
+                for h in headers { head_cells.push(csv_cell(JVal.Str(h.clone()))) }
+                out.push(csv_row_line(head_cells))
+                out.push("\r\n")
+                for item in items {
+                    match item {
+                        .Obj(fields) => {
+                            let row: Vec<str> = []
+                            for h in headers.clone() {
+                                match csv_find_field(fields, h) {
+                                    .Some(v) => row.push(csv_cell(v)),
+                                    .None => row.push(""),
+                                }
+                            }
+                            out.push(csv_row_line(row))
+                            out.push("\r\n")
+                        },
+                        other => {
+                            let row: Vec<str> = []
+                            row.push(csv_cell(other))
+                            out.push(csv_row_line(row))
+                            out.push("\r\n")
+                        },
+                    }
+                }
+            } else {
+                for item in items {
+                    let row: Vec<str> = []
+                    match item {
+                        .Arr(cells) => {
+                            for c in cells { row.push(csv_cell(c)) }
+                        },
+                        other => row.push(csv_cell(other)),
+                    }
+                    out.push(csv_row_line(row))
+                    out.push("\r\n")
+                }
+            }
+        },
+        .Obj(fields) => {
+            let head: Vec<str> = []
+            let row: Vec<str> = []
+            for pair in fields {
+                head.push(csv_cell(JVal.Str(pair.0.clone())))
+                row.push(csv_cell(pair.1))
+            }
+            out.push(csv_row_line(head))
+            out.push("\r\n")
+            out.push(csv_row_line(row))
+            out.push("\r\n")
+        },
+        scalar => {
+            let row: Vec<str> = []
+            row.push(csv_cell(scalar))
+            out.push(csv_row_line(row))
+            out.push("\r\n")
+        },
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tree -> MessagePack
+// ---------------------------------------------------------------------------
+
+priv fn mp_uint_64(mut b: std.bytes.Bytes, v: u64) {
+    if v <= 127u64 {
+        b.push_byte(v.to_u8())
+    } else if v <= 255u64 {
+        b.push_byte(0xccu8)
+        b.push_byte(v.to_u8())
+    } else if v <= 65535u64 {
+        b.push_byte(0xcdu8)
+        b.push_u16_be(v.to_u16())
+    } else if v <= 4294967295u64 {
+        b.push_byte(0xceu8)
+        b.push_u32_be(v.to_u32())
+    } else {
+        b.push_byte(0xcfu8)
+        b.push_u64_be(v)
+    }
+}
+
+priv fn mp_int_64(mut b: std.bytes.Bytes, v: i64) {
+    if v >= 0i64 {
+        mp_uint_64(mut b, v.to_u64())
+    } else if v >= -32i64 {
+        let raw: u64 = v.to_u64() & 0xffu64
+        b.push_byte(raw.to_u8())
+    } else if v >= -128i64 {
+        b.push_byte(0xd0u8)
+        b.push_byte(v.to_u64().to_u8())
+    } else if v >= -32768i64 {
+        b.push_byte(0xd1u8)
+        b.push_u16_be(v.to_u64().to_u16())
+    } else if v >= -2147483648i64 {
+        b.push_byte(0xd2u8)
+        b.push_u32_be(v.to_u64().to_u32())
+    } else {
+        b.push_byte(0xd3u8)
+        b.push_u64_be(v.to_u64())
+    }
+}
+
+priv fn mp_write(mut b: std.bytes.Bytes, v: JVal) {
+    match v {
+        .Null => b.push_byte(0xc0u8),
+        .Bool(x) => b.push_byte(if x { 0xc3u8 } else { 0xc2u8 }),
+        .Num(text) => {
+            let is_float: bool = text.contains(".") || text.contains("e") || text.contains("E")
+            if is_float {
+                match try std.num.parse_f64(text) {
+                    .Ok(f) => {
+                        b.push_byte(0xcbu8)
+                        b.push_u64_be(std.f64.to_bits(f))
+                    },
+                    .Err(_) => b.push_byte(0xc0u8),
+                }
+            } else if text.starts_with("-") {
+                let parsed: Option<i64> = try {
+                    .Some(std.num.parse_i64(text)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                match parsed {
+                    .Some(i) => mp_int_64(mut b, i),
+                    .None => b.push_byte(0xc0u8),
+                }
+            } else {
+                let parsed: Option<u64> = try {
+                    .Some(std.num.parse_u64(text)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                match parsed {
+                    .Some(u) => mp_uint_64(mut b, u),
+                    .None => b.push_byte(0xc0u8),
+                }
+            }
+        },
+        .Str(s) => {
+            let n: u64 = s.len()
+            if n <= 31u64 {
+                b.push_byte((0xa0u64 | n).to_u8())
+            } else if n <= 255u64 {
+                b.push_byte(0xd9u8)
+                b.push_byte(n.to_u8())
+            } else if n <= 65535u64 {
+                b.push_byte(0xdau8)
+                b.push_u16_be(n.to_u16())
+            } else {
+                b.push_byte(0xdbu8)
+                b.push_u32_be(n.to_u32())
+            }
+            b.push_bytes(s)
+        },
+        .Arr(items) => {
+            let n: u64 = items.len()
+            if n <= 15u64 {
+                b.push_byte((0x90u64 | n).to_u8())
+            } else if n <= 65535u64 {
+                b.push_byte(0xdcu8)
+                b.push_u16_be(n.to_u16())
+            } else {
+                b.push_byte(0xddu8)
+                b.push_u32_be(n.to_u32())
+            }
+            for i in 0..n {
+                mp_write(mut b, items[i].clone())
+            }
+        },
+        .Obj(fields) => {
+            let n: u64 = fields.len()
+            if n <= 15u64 {
+                b.push_byte((0x80u64 | n).to_u8())
+            } else if n <= 65535u64 {
+                b.push_byte(0xdeu8)
+                b.push_u16_be(n.to_u16())
+            } else {
+                b.push_byte(0xdfu8)
+                b.push_u32_be(n.to_u32())
+            }
+            for i in 0..n {
+                mp_write(mut b, JVal.Str(fields[i].0.clone()))
+                mp_write(mut b, fields[i].1.clone())
+            }
+        },
+    }
+}
+
+priv fn msgpack_render(tree: JVal) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    mp_write(mut b, tree)
+    b.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Public renderer methods on Context
+// ---------------------------------------------------------------------------
+
+/// Writes `value` as XML with status `code` and `application/xml; charset=utf-8`, wrapped in
+/// `<root>...</root>`. Object fields become child elements (`<name>...</name>`), array elements
+/// become repeated `<item>` elements, scalars become text content, and `null` becomes an empty
+/// element. Existing `Context.xml` still writes raw XML text.
+pub fn Context.xml_value<T: std.Json>(mut c: Context, code: u16, root: str, value: T) {
+    let tree: JVal = jval_from_json_text(std.json.encode(value))
+    set_body_text(mut c, code, "application/xml; charset=utf-8", xml_render(root, tree))
+}
+
+/// Writes `value` as block-style YAML with status `code` and `application/x-yaml; charset=utf-8`.
+pub fn Context.yaml_value<T: std.Json>(mut c: Context, code: u16, value: T) {
+    let tree: JVal = jval_from_json_text(std.json.encode(value))
+    set_body_text(mut c, code, "application/x-yaml; charset=utf-8", yaml_render(tree))
+}
+
+/// Writes `value` as TOML with status `code` and `application/toml; charset=utf-8`. Top-level
+/// object fields become keys; nested objects become `[table]` sections and arrays of objects
+/// become `[[array]]` tables.
+pub fn Context.toml<T: std.Json>(mut c: Context, code: u16, value: T) {
+    let tree: JVal = jval_from_json_text(std.json.encode(value))
+    set_body_text(mut c, code, "application/toml; charset=utf-8", toml_render(tree))
+}
+
+/// Writes `value` as CSV with status `code` and `text/csv; charset=utf-8` (CRLF line endings).
+/// Render an array of objects for a header row plus records, or an array of arrays for raw rows.
+pub fn Context.csv<T: std.Json>(mut c: Context, code: u16, value: T) {
+    let tree: JVal = jval_from_json_text(std.json.encode(value))
+    set_body_text(mut c, code, "text/csv; charset=utf-8", csv_render(tree))
+}
+
+/// Writes `value` as MessagePack with status `code` and `application/msgpack`.
+pub fn Context.msgpack<T: std.Json>(mut c: Context, code: u16, value: T) {
+    let tree: JVal = jval_from_json_text(std.json.encode(value))
+    let bytes: Vec<u8> = msgpack_render(tree)
+    c.data(code, "application/msgpack", bytes.view_of())
+}
+
+/// Writes already-encoded protobuf bytes with status `code` and
+/// `application/x-protobuf`. Protobuf needs a schema, so vein does not derive a generic protobuf
+/// serializer from `std.Json`; pass bytes produced by generated codecs (`pkg/proto`).
+pub fn Context.protobuf(mut c: Context, code: u16, bytes: [u8]) {
+    c.data(code, "application/x-protobuf", bytes)
+}

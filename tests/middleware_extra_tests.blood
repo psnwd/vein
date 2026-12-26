@@ -1,0 +1,514 @@
+namespace vein.tests
+
+// Section 3 middleware: gzip, rate limit, timeout, body limit, JWT/API keys/multi-account Basic,
+// CSRF, trusted proxies, structured logging, metrics/tracing, and richer CORS.
+
+pub fn mx_hello(mut c: vein.Context) {
+    c.string(200u16, "hello")
+}
+
+pub fn mx_big(mut c: vein.Context) {
+    let body: str = ""
+    let i: u64 = 0u64
+    loop {
+        if i >= 100u64 { break }
+        body.push("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        i += 1u64
+    }
+    c.string(200u16, body)
+}
+
+pub fn mx_echo_body(mut c: vein.Context) {
+    c.string(200u16, c.body_str())
+}
+
+pub fn mx_slow(mut c: vein.Context) {
+    let start: u64 = std.perf.now_ns()
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now - start >= 3_000_000u64 { break }
+    }
+    c.string(200u16, "late")
+}
+
+pub fn mx_budget(mut c: vein.Context) {
+    let left: u64 = c.timeout_remaining_ms() ?? 999u64
+    c.string(200u16, "budget:${left}")
+}
+
+pub fn mx_user(mut c: vein.Context) {
+    c.string(200u16, c.must_get("user"))
+}
+
+pub fn mx_api_key(mut c: vein.Context) {
+    c.string(200u16, c.must_get("api_key"))
+}
+
+pub fn mx_jwt_claims(mut c: vein.Context) {
+    let out: str = c.must_get("jwt.sub")
+    out.push("|")
+    out.push(c.must_get("jwt.iss"))
+    out.push("|")
+    out.push(c.must_get("jwt.aud"))
+    c.string(200u16, out)
+}
+
+pub fn mx_csrf_form(mut c: vein.Context) {
+    c.string(200u16, c.csrf_token())
+}
+
+pub fn mx_csrf_submit(mut c: vein.Context) {
+    c.string(200u16, "ok")
+}
+
+pub fn mx_ip(mut c: vein.Context) {
+    c.string(200u16, c.real_client_ip())
+}
+
+pub fn mx_log_info(mut c: vein.Context) {
+    let rec: vein.AccessLogRecord = vein.access_log_record(c, 1_500_000u64)
+    c.string(200u16, std.json.encode(rec))
+}
+
+pub fn mx_spans(mut c: vein.Context) {
+    let spans = c.take_spans()
+    let out: str = "count=${spans.len()}"
+    for s in spans {
+        out.push("|")
+        out.push(s.name)
+    }
+    c.string(200u16, out)
+}
+
+pub fn mx_cors_ok(mut c: vein.Context) {
+    c.header_set("X-Total-Count", "7")
+    c.string(200u16, "cors-ok")
+}
+
+test "gzip middleware compresses large accepted responses only" {
+    let e = vein.new()
+    e.gzip()
+    e.get("/big", mx_big)
+    e.get("/small", mx_hello)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let plain = vein.get("/big")
+        assert plain.status == 200
+        assert plain.header("Content-Encoding") == .None
+        assert plain.body.len() == 6200u64
+
+        let zipped = vein.request("GET", "/big", headers: "Accept-Encoding: gzip")
+        assert zipped.status == 200
+        assert zipped.header("Content-Encoding") == .Some("gzip")
+        assert zipped.header("Vary") == .Some("Accept-Encoding")
+        assert zipped.body.len() < 6200u64
+        let out: Vec<u8> = std.compress.gzip.decompress(zipped.body.view_of(), 1_000_000u64)?
+        assert out.len() == 6200u64
+        let text: str = std.bytes.to_str(out.view_of()) ?? ""
+        assert text.starts_with("0123456789")
+
+        let q0 = vein.request("GET", "/big", headers: "Accept-Encoding: gzip;q=0")
+        assert q0.header("Content-Encoding") == .None
+        let wildcard = vein.request("GET", "/big", headers: "Accept-Encoding: br, *")
+        assert wildcard.header("Content-Encoding") == .Some("gzip")
+        let small = vein.request("GET", "/small", headers: "Accept-Encoding: gzip")
+        assert small.header("Content-Encoding") == .None
+        assert small.text() == "hello"
+    }
+}
+
+test "gzip_with honors custom level and minimum size" {
+    let e = vein.new()
+    e.gzip_with(9u8, 4u64)
+    e.get("/small", mx_hello)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let zipped = vein.request("GET", "/small", headers: "Accept-Encoding: gzip")
+        assert zipped.header("Content-Encoding") == .Some("gzip")
+        let out: Vec<u8> = std.compress.gzip.decompress(zipped.body.view_of(), 10_000u64)?
+        assert (std.bytes.to_str(out.view_of()) ?? "") == "hello"
+    }
+}
+
+test "body limit middleware answers 413 for oversized requests" {
+    let e = vein.new()
+    e.body_limit(10u64)
+    e.post("/limited", mx_echo_body)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let big = vein.request("POST", "/limited", headers: "Content-Type: text/plain", body: "0123456789abcdefghij")
+        assert big.status == 413
+        assert big.text() == r#"{"error":"request body too large"}"#
+        let ok = vein.request("POST", "/limited", headers: "Content-Type: text/plain", body: "hi")
+        assert ok.status == 200
+        assert ok.text() == "hi"
+    }
+}
+
+test "timeout middleware answers 504 when the chain exceeds its budget" {
+    let e = vein.new()
+    e.timeout_ms(1u64)
+    e.get("/slow", mx_slow)
+    e.get("/fast", mx_hello)
+    e.get("/budget", mx_budget)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let slow = vein.get("/slow")
+        assert slow.status == 504
+        assert slow.text() == r#"{"error":"request timeout"}"#
+        let fast = vein.get("/fast")
+        assert fast.status == 200
+        assert fast.text() == "hello"
+        let budget = vein.get("/budget")
+        assert budget.status == 200
+        assert budget.text().starts_with("budget:")
+    }
+}
+
+test "rate_limit allows burst then answers 429 per client" {
+    let e = vein.new()
+    e.set_trusted_proxies("10.0.0.0/8")
+    e.rate_limit(1u64, 2u64)
+    e.get("/rl", mx_hello)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/rl").status == 200
+        assert vein.get("/rl").status == 200
+        let denied = vein.get("/rl")
+        assert denied.status == 429
+        assert denied.text() == r#"{"error":"rate limit exceeded"}"#
+        assert denied.header("Retry-After") is .Some(_)
+        let other = vein.request("GET", "/rl", headers: "X-Forwarded-For: 198.51.100.44")
+        assert other.status == 200
+    }
+}
+
+test "rate_limit ignores spoofed forwarding headers without trusted proxies" {
+    let e = vein.new()
+    e.rate_limit(1u64, 2u64)
+    e.get("/rl", mx_hello)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/rl").status == 200
+        assert vein.request("GET", "/rl", headers: "X-Forwarded-For: 198.51.100.44").status == 200
+        // Rotating X-Forwarded-For does not open a fresh bucket while no trusted proxy is configured.
+        let denied = vein.request("GET", "/rl", headers: "X-Forwarded-For: 203.0.113.99")
+        assert denied.status == 429
+    }
+}
+
+test "rate_limit_global shares one bucket across clients" {
+    let e = vein.new()
+    e.rate_limit_global(1u64, 1u64)
+    e.get("/grl", mx_hello)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let a = vein.request("GET", "/grl", headers: "X-Forwarded-For: 198.51.100.1")
+        assert a.status == 200
+        let b = vein.request("GET", "/grl", headers: "X-Forwarded-For: 198.51.100.2")
+        assert b.status == 429
+    }
+}
+
+test "trusted proxies resolve real_client_ip right to left" {
+    let e = vein.new()
+    e.get("/legacy-ip", mx_ip)
+    e.set_trusted_proxies("10.0.0.0/8,127.0.0.1,2001:db8::/32")
+    e.get("/real-ip", mx_ip)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        // Without trusted proxies, forwarding headers are ignored (they are client-controlled).
+        let legacy = vein.request("GET", "/legacy-ip", headers: "X-Forwarded-For: 203.0.113.5, 10.0.0.1")
+        assert legacy.text() == ""
+        let legacy_xri = vein.request("GET", "/legacy-ip", headers: "X-Real-IP: 203.0.113.5")
+        assert legacy_xri.text() == ""
+        let skipped = vein.request("GET", "/real-ip", headers: "X-Forwarded-For: 1.2.3.4, 198.51.100.7, 10.0.0.2, 10.0.0.1")
+        assert skipped.text() == "198.51.100.7"
+        let direct = vein.request("GET", "/real-ip", headers: "X-Forwarded-For: 203.0.113.9")
+        assert direct.text() == "203.0.113.9"
+        let xri = vein.request("GET", "/real-ip", headers: "X-Real-IP: 192.0.2.8")
+        assert xri.text() == "192.0.2.8"
+        let v6 = vein.request("GET", "/real-ip", headers: "X-Forwarded-For: 198.51.100.20, [2001:db8::1]:443")
+        assert v6.text() == "198.51.100.20"
+        let all_trusted = vein.request("GET", "/real-ip", headers: "X-Forwarded-For: 10.0.0.2, 10.0.0.1")
+        assert all_trusted.text() == "10.0.0.2"
+    }
+}
+
+test "multi-account basic auth accepts every configured account" {
+    let e = vein.new()
+    e.basic_accounts([
+        vein.BasicAccount { user: "admin", password: "s3cret" },
+        vein.BasicAccount { user: "ops", password: "hunter2" },
+    ])
+    e.get("/panel", mx_user)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let missing = vein.get("/panel")
+        assert missing.status == 401
+        assert missing.header("WWW-Authenticate") == .Some("Basic realm=\"Authorization Required\"")
+        let admin = vein.request("GET", "/panel", headers: "Authorization: Basic YWRtaW46czNjcmV0")
+        assert admin.status == 200
+        assert admin.text() == "admin"
+        let ops = vein.request("GET", "/panel", headers: "Authorization: Basic b3BzOmh1bnRlcjI=")
+        assert ops.status == 200
+        assert ops.text() == "ops"
+        let wrong = vein.request("GET", "/panel", headers: "Authorization: Basic d3Jvbmc6d3Jvbmc=")
+        assert wrong.status == 401
+    }
+}
+
+test "api key middleware accepts configured keys in the header" {
+    let e = vein.new()
+    e.api_keys(["key-one", "key-two"])
+    e.get("/key", mx_api_key)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let missing = vein.get("/key")
+        assert missing.status == 401
+        assert missing.text() == r#"{"error":"unauthorized"}"#
+        let wrong = vein.request("GET", "/key", headers: "X-API-Key: nope")
+        assert wrong.status == 401
+        let ok = vein.request("GET", "/key", headers: "X-API-Key: key-two")
+        assert ok.status == 200
+        assert ok.text() == "key-two"
+    }
+}
+
+test "jwt bearer middleware verifies signature, claims, and expiry" {
+    let secret: str = "0123456789abcdef0123456789abcdef"
+    let e = vein.new()
+    e.jwt_hs256(secret, "https://auth.test", "api.test")
+    e.get("/me", mx_jwt_claims)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let now_s: i64 = std.time.wall_ns() / 1_000_000_000i64
+        let secret_bytes: Vec<u8> = std.bytes.of_str(secret)
+        let sk: jwt.SigningKey = jwt.SigningKey.hs256(secret_bytes.view_of())?
+        let good: str = jwt.sign(jwt.Header.new(.HS256), jwt.Claims {
+            iss: .Some("https://auth.test"),
+            sub: .Some("user-42"),
+            aud: .Some(.Single("api.test")),
+            exp: .Some(now_s + 3600i64),
+            iat: .Some(now_s),
+        }, sk)?
+        let expired: str = jwt.sign(jwt.Header.new(.HS256), jwt.Claims {
+            iss: .Some("https://auth.test"),
+            sub: .Some("user-42"),
+            aud: .Some(.Single("api.test")),
+            exp: .Some(now_s - 3600i64),
+        }, sk)?
+        let wrong_aud: str = jwt.sign(jwt.Header.new(.HS256), jwt.Claims {
+            iss: .Some("https://auth.test"),
+            sub: .Some("user-42"),
+            aud: .Some(.Single("other.test")),
+            exp: .Some(now_s + 3600i64),
+        }, sk)?
+        let missing = vein.get("/me")
+        assert missing.status == 401
+        assert missing.header("WWW-Authenticate") == .Some("Bearer realm=\"Authorization Required\", error=\"invalid_request\"")
+        let ok = vein.request("GET", "/me", headers: "Authorization: Bearer $good")
+        assert ok.status == 200
+        assert ok.text() == "user-42|https://auth.test|api.test"
+        let bad_sig = vein.request("GET", "/me", headers: "Authorization: Bearer ${good}x")
+        assert bad_sig.status == 401
+        let exp = vein.request("GET", "/me", headers: "Authorization: Bearer $expired")
+        assert exp.status == 401
+        let aud = vein.request("GET", "/me", headers: "Authorization: Bearer $wrong_aud")
+        assert aud.status == 401
+    }
+}
+
+test "csrf double-submit cookie guards unsafe methods" {
+    let e = vein.new()
+    e.csrf()
+    e.get("/form", mx_csrf_form)
+    e.post("/submit", mx_csrf_submit)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let form = vein.get("/form")
+        assert form.status == 200
+        let cookie: str = form.header("Set-Cookie") ?? ""
+        assert cookie.starts_with("csrf_token=")
+        assert !cookie.contains("HttpOnly")
+        let semi: u64 = cookie.find(";") ?? cookie.len()
+        let token: str = cookie[11u64..semi].clone()
+        assert token.len() == 64u64
+        assert form.text() == token
+
+        let bare = vein.request("POST", "/submit")
+        assert bare.status == 403
+        assert bare.text() == r#"{"error":"invalid csrf token"}"#
+        let no_header = vein.request("POST", "/submit", headers: "Cookie: csrf_token=$token")
+        assert no_header.status == 403
+        let wrong = vein.request("POST", "/submit", headers: "Cookie: csrf_token=$token\r\nX-CSRF-Token: nope")
+        assert wrong.status == 403
+        let ok = vein.request("POST", "/submit", headers: "Cookie: csrf_token=$token\r\nX-CSRF-Token: $token")
+        assert ok.status == 200
+        assert ok.text() == "ok"
+        let via_form = vein.request(
+            "POST", "/submit",
+            headers: "Cookie: csrf_token=$token\r\nContent-Type: application/x-www-form-urlencoded",
+            body: "_csrf=$token&x=1",
+        )
+        assert via_form.status == 200
+        let existing = vein.request("GET", "/form", headers: "Cookie: csrf_token=abc")
+        assert existing.text() == "abc"
+        assert existing.header("Set-Cookie") == .None
+    }
+}
+
+test "csrf_with honors custom names and secure cookie" {
+    let e = vein.new()
+    e.csrf_with(vein.CsrfConfig {
+        cookie_name: "xsrf",
+        header_name: "X-XSRF",
+        cookie_secure: true,
+        cookie_max_age_secs: 0u64,
+        secret: "s3cret",
+    })
+    e.get("/form", mx_csrf_form)
+    e.post("/submit", mx_csrf_submit)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let form = vein.get("/form")
+        let cookie: str = form.header("Set-Cookie") ?? ""
+        assert cookie.starts_with("xsrf=")
+        assert cookie.contains("Secure")
+        assert !cookie.contains("Max-Age")
+        let token: str = form.text()
+        let denied = vein.request("POST", "/submit", headers: "Cookie: xsrf=$token\r\nX-CSRF-Token: $token")
+        assert denied.status == 403
+        let ok = vein.request("POST", "/submit", headers: "Cookie: xsrf=$token\r\nX-XSRF: $token")
+        assert ok.status == 200
+    }
+}
+
+test "structured logger emits fields and leaves responses unchanged" {
+    let e = vein.new()
+    e.set_trusted_proxies("10.0.0.0/8")
+    e.request_id()
+    e.structured_logger()
+    e.get("/loginfo", mx_log_info)
+    e.get("/hello", mx_hello)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request(
+            "GET", "/loginfo?x=1",
+            headers: "User-Agent: tester\r\nX-Forwarded-For: 203.0.113.9\r\nX-Request-ID: req-abc",
+        )
+        assert r.status == 200
+        let text: str = r.text()
+        assert text.contains(r#""method":"GET""#)
+        assert text.contains(r#""path":"/loginfo""#)
+        assert text.contains(r#""route":"/loginfo""#)
+        assert text.contains(r#""status":200"#)
+        assert text.contains(r#""duration_us":1500"#)
+        assert text.contains(r#""duration_ms":1"#)
+        assert text.contains(r#""client_ip":"203.0.113.9""#)
+        assert text.contains(r#""request_id":"req-abc""#)
+        assert text.contains(r#""user_agent":"tester""#)
+        let plain = vein.get("/hello")
+        assert plain.status == 200
+        assert plain.text() == "hello"
+    }
+}
+
+test "metrics middleware counts requests and exposes prometheus text" {
+    let e = vein.new()
+    e.metrics("/metrics")
+    e.get("/hello", mx_hello)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/hello").status == 200
+        assert vein.get("/hello").status == 200
+        assert vein.get("/missing").status == 404
+        let scrape = vein.get("/metrics")
+        assert scrape.status == 200
+        assert scrape.header("Content-Type") == .Some("text/plain; version=0.0.4; charset=utf-8")
+        let text: str = scrape.text()
+        assert text.contains("http_requests_total")
+        assert text.contains("route=\"/hello\"")
+        assert text.contains("route=\"unmatched\"")
+        assert text.contains("status=\"404\"")
+        assert text.contains("http_request_duration_seconds_bucket")
+    }
+}
+
+test "tracing middleware propagates context and buffers spans" {
+    let e = vein.new()
+    e.tracing("test-svc")
+    e.get("/trace", mx_hello)
+    e.get("/spans", mx_spans)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request(
+            "GET", "/trace",
+            headers: "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nUser-Agent: tracetest",
+        )
+        assert r.status == 200
+        let tp: str = r.header("traceparent") ?? ""
+        assert tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-")
+        assert tp.len() == 55u64
+        let spans = vein.get("/spans")
+        assert spans.text() == "count=1|GET /trace"
+        let spans2 = vein.get("/spans")
+        assert spans2.text() == "count=1|GET /spans"
+    }
+}
+
+test "richer CORS config controls methods, headers, credentials, and max-age" {
+    let e = vein.new()
+    e.cors_with(vein.CorsConfig {
+        allow_origins: ["https://app.test"],
+        allow_methods: ["GET", "POST"],
+        allow_headers: ["Content-Type", "X-Custom"],
+        expose_headers: ["X-Total-Count"],
+        allow_credentials: true,
+        max_age_secs: 3600u64,
+    })
+    e.get("/x", mx_cors_ok)
+    e.post("/x", mx_cors_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let pre = vein.request(
+            "OPTIONS", "/x",
+            headers: "Origin: https://app.test\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: X-Custom",
+        )
+        assert pre.status == 204
+        assert pre.body.len() == 0u64
+        assert pre.header("Access-Control-Allow-Origin") == .Some("https://app.test")
+        assert pre.header("Access-Control-Allow-Credentials") == .Some("true")
+        assert pre.header("Access-Control-Allow-Methods") == .Some("GET, POST")
+        assert pre.header("Access-Control-Allow-Headers") == .Some("Content-Type, X-Custom")
+        assert pre.header("Access-Control-Max-Age") == .Some("3600")
+
+        let bad_method = vein.request(
+            "OPTIONS", "/x",
+            headers: "Origin: https://app.test\r\nAccess-Control-Request-Method: DELETE",
+        )
+        assert bad_method.status == 204
+        assert bad_method.header("Access-Control-Allow-Origin") == .None
+
+        let get = vein.request("GET", "/x", headers: "Origin: https://app.test")
+        assert get.status == 200
+        assert get.header("Access-Control-Allow-Origin") == .Some("https://app.test")
+        assert get.header("Access-Control-Allow-Credentials") == .Some("true")
+        assert get.header("Access-Control-Expose-Headers") == .Some("X-Total-Count")
+        assert get.header("Vary") == .Some("Origin")
+
+        let bad_origin = vein.request("GET", "/x", headers: "Origin: https://evil.test")
+        assert bad_origin.status == 200
+        assert bad_origin.header("Access-Control-Allow-Origin") == .None
+    }
+}
+
+test "CORS wildcard with credentials reflects the request origin" {
+    let e = vein.new()
+    e.cors_with(vein.CorsConfig {
+        allow_origins: ["*"],
+        allow_methods: ["*"],
+        allow_headers: ["*"],
+        allow_credentials: true,
+        max_age_secs: 0u64,
+    })
+    e.get("/x", mx_hello)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let pre = vein.request(
+            "OPTIONS", "/x",
+            headers: "Origin: https://any.test\r\nAccess-Control-Request-Method: DELETE\r\nAccess-Control-Request-Headers: X-One",
+        )
+        assert pre.status == 204
+        assert pre.header("Access-Control-Allow-Origin") == .Some("https://any.test")
+        assert pre.header("Access-Control-Allow-Credentials") == .Some("true")
+        assert pre.header("Access-Control-Allow-Methods") == .Some("*")
+        assert pre.header("Access-Control-Allow-Headers") == .Some("X-One")
+        assert pre.header("Access-Control-Max-Age") == .None
+        let get = vein.request("GET", "/x", headers: "Origin: https://any.test")
+        assert get.header("Access-Control-Allow-Origin") == .Some("https://any.test")
+        assert get.header("Vary") == .Some("Origin")
+    }
+}

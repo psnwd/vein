@@ -1,0 +1,208 @@
+namespace vein.tests
+
+// Producer-driven chunked streaming and SSE Last-Event-ID replay.
+
+pub fn sp_chunk(step: u64, mut sink: vein.StreamSink) -> bool {
+    if step >= 3u64 { return false }
+    let line: str = "part-"
+    line.push_u64(step)
+    line.push(";")
+    sink.write(line)
+    true
+}
+
+pub fn sp_once(step: u64, mut sink: vein.StreamSink) -> bool {
+    if step == 0u64 { sink.write("only") }
+    false
+}
+
+pub fn sp_never(_step: u64, mut _sink: vein.StreamSink) -> bool {
+    false
+}
+
+pub fn sp_empty_steps(step: u64, mut sink: vein.StreamSink) -> bool {
+    if step >= 5u64 { return false }
+    if step == 2u64 { sink.write("middle") }
+    true
+}
+
+pub fn sp_bytes(step: u64, mut sink: vein.StreamSink) -> bool {
+    if step == 0u64 { sink.write_bytes(b"\x00\x01\xff") }
+    false
+}
+
+pub fn sp_tag(mut c: vein.Context) {
+    c.next()
+}
+
+test "producer routes stream chunks lazily through Outcome.Pull" {
+    let e = vein.new()
+    e.get_stream("/lazy", 200u16, "text/plain; charset=utf-8", sp_chunk)
+    e.get_stream("/once", 200u16, "text/plain", sp_once)
+    e.get_stream("/never", 200u16, "text/plain", sp_never)
+    e.get_stream("/gaps", 200u16, "text/plain", sp_empty_steps)
+    e.get_stream("/bytes", 200u16, "application/octet-stream", sp_bytes)
+    e.use(sp_tag)
+    e.get_stream("/tagged", 200u16, "text/plain", sp_chunk)
+    e.route_stream("POST", "/created", 201u16, "text/plain", sp_once)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Net.Live, std.sys.Clock.Live, http.SseHub.None, vein.VeinExchange(move e) } {
+        let r = vein.xget("/lazy")
+        assert r.status == 200
+        assert r.header("Content-Type") == .Some("text/plain; charset=utf-8")
+        assert r.text() == "part-0;part-1;part-2;"
+        assert vein.xget("/once").text() == "only"
+        assert vein.xget("/never").text() == ""
+        assert vein.xget("/gaps").text() == "middle"
+        let b = vein.xget("/bytes")
+        assert b.body.len() == 3u64 && b.body[0] == 0u8 && b.body[1] == 1u8 && b.body[2] == 255u8
+        let p = vein.xrequest("POST", "/created")
+        assert p.status == 201
+        assert p.text() == "only"
+    }
+}
+
+test "producer routes still run middleware and can be rejected" {
+    let e = vein.new()
+    e.group("/admin") { mut g =>
+        g.basic_auth("admin", "s3cret")
+        g.get_stream("/stream", 200u16, "text/plain; charset=utf-8", sp_chunk)
+    }
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Net.Live, std.sys.Clock.Live, http.SseHub.None, vein.VeinExchange(move e) } {
+        let denied = vein.xget("/admin/stream")
+        assert denied.status == 401
+        let ok = vein.xrequest("GET", "/admin/stream", headers: "Authorization: Basic YWRtaW46czNjcmV0")
+        assert ok.status == 200
+        assert ok.text() == "part-0;part-1;part-2;"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SSE replay
+// ---------------------------------------------------------------------------
+
+pub fn sx_room(mut c: vein.Context) {
+    let room: str = c.param("room")
+    c.sse_topic("room/$room")
+    c.header_set("X-Stream", "yes")
+}
+
+/// Builds a routed request from raw HTTP/1.1 bytes (copy of the exchange test helper).
+priv fn sx_route_raw(raw: str, router: http.Router) -> Option<http.Request> {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    let parsed: http.Parsed = http.next_request(rx.view_of(), mut scan, rx.len())
+    match parsed {
+        .Whole { req: wire } => {
+            let req: http.Request = http.Request.from_wire(wire, move rx)
+            let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+            let path_off: u64 = req.head.target.off.to_u64()
+            match router.match_bytes(req.head.method, req.path(), mut spans) {
+                .Found { index, param_count } => {
+                    req.route_id = index.to_u32()
+                    req.match_status = 200u16
+                    req.param_count = param_count
+                    for i in 0..param_count.to_u64() {
+                        let sp: http.ParamSpan = spans[i]
+                        req.params[i] = std.bytes.Span { off: (path_off + sp.off.to_u64()).to_u32(), len: sp.len }
+                    }
+                    .Some(req)
+                },
+                _ => {
+                    req.match_status = 404u16
+                    .Some(req)
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Sends one raw SSE handshake through `http.Exchange.handle`; returns whether it produced an
+/// `Outcome.Sse`.
+priv fn sx_connect(raw: str, router: http.Router, conn: http.ConnId, req_id: u64) -> bool needs { http.Exchange } {
+    let req_opt: Option<http.Request> = sx_route_raw(raw, router)
+    let .Some(req) = req_opt else { return false }
+    let meta: http.RequestMeta = http.RequestMeta.from_request(req, conn, req_id, 0u64, http.BodyPlan.Buffer {})
+    let out: http.Outcome = http.Exchange.handle(meta, mut req, http.CompletedBody.Empty)
+    match out {
+        .Sse { .. } => true,
+        _ => false,
+    }
+}
+
+test "SSE replay delivers only events after Last-Event-ID and keeps a bounded log" {
+    let e = vein.new()
+    e.set_sse_replay(2u64)
+    assert e.sse_replay_max() == 2u64
+    e.sse("/events/:room", sx_room)
+    let pub: vein.EventPublisher = e.event_publisher()
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([9u8; 16])
+    provide {
+        std.sys.Stdio.Null,
+        std.sys.MemFs(),
+        std.sys.Net.Live,
+        std.sys.Clock.Live,
+        http.SseHub.MemoryWithKey(key, http.SseHubConfig {}),
+        vein.VeinExchange(move e),
+    } {
+        defer vein.EventPublisher.release(move pub)
+        let router: http.Router = http.compile_exchange()?
+        let c1: http.ConnId = http.ConnId { slot: 11u32, gen: 1u32 }
+        let c2: http.ConnId = http.ConnId { slot: 12u32, gen: 1u32 }
+        let c3: http.ConnId = http.ConnId { slot: 13u32, gen: 1u32 }
+        let c4: http.ConnId = http.ConnId { slot: 14u32, gen: 1u32 }
+
+        // Three events published with no subscribers are retained (capacity 2 keeps 2 and 3).
+        assert pub.publish("room/abc", "msg", "one") == 1u64
+        assert pub.publish("room/abc", "msg", "two") == 2u64
+        assert pub.publish("room/abc", "msg", "three") == 3u64
+        assert pub.publish("room/other", "msg", "other-one") == 1u64
+        assert http.SseHub.drain_pending().len() == 0u64
+
+        // Conn 1 reconnects after event 1: retained events 2 and 3 are replayed in order.
+        let ok1: bool = sx_connect("GET /events/abc HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 1\r\n\r\n", router, c1, 101u64)
+        assert ok1
+        let d1: Vec<http.SseDelivery> = http.SseHub.drain_pending()
+        assert d1.len() == 2u64
+        assert d1[0].conn == c1 && d1[0].frame.id == "2" && d1[0].frame.event == "msg" && d1[0].frame.data == "two"
+        assert d1[1].conn == c1 && d1[1].frame.id == "3" && d1[1].frame.data == "three"
+
+        // Conn 2 has no Last-Event-ID: nothing is replayed, but it receives live events.
+        let ok2: bool = sx_connect("GET /events/abc HTTP/1.1\r\nHost: localhost\r\n\r\n", router, c2, 102u64)
+        assert ok2
+        assert http.SseHub.drain_pending().len() == 0u64
+
+        // Live publish 4 reaches both connected clients; the log keeps events 3 and 4.
+        assert pub.publish("room/abc", "tick", "four") == 4u64
+        let d2: Vec<http.SseDelivery> = http.SseHub.drain_pending()
+        assert d2.len() == 2u64
+        let seen1: bool = false
+        let seen2: bool = false
+        for d in d2 {
+            if d.conn == c1 { seen1 = true }
+            if d.conn == c2 { seen2 = true }
+            assert d.frame.id == "4" && d.frame.event == "tick" && d.frame.data == "four"
+        }
+        assert seen1 && seen2
+
+        // Conn 3 reconnects after event 2: retained events 3 and 4 are replayed.
+        let ok3: bool = sx_connect("GET /events/abc HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 2\r\n\r\n", router, c3, 103u64)
+        assert ok3
+        let d3: Vec<http.SseDelivery> = http.SseHub.drain_pending()
+        assert d3.len() == 2u64
+        assert d3[0].conn == c3 && d3[0].frame.id == "3"
+        assert d3[1].conn == c3 && d3[1].frame.id == "4"
+
+        // Conn 4 already has the latest event (Last-Event-ID: 4): nothing is replayed.
+        let ok4: bool = sx_connect("GET /events/abc HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 4\r\n\r\n", router, c4, 104u64)
+        assert ok4
+        assert http.SseHub.drain_pending().len() == 0u64
+
+        // Events on another topic use an independent id sequence and do not replay here.
+        let other: bool = sx_connect("GET /events/other HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 0\r\n\r\n", router, c4, 105u64)
+        assert other
+        let d_other: Vec<http.SseDelivery> = http.SseHub.drain_pending()
+        assert d_other.len() == 1u64 && d_other[0].frame.id == "1" && d_other[0].frame.data == "other-one"
+    }
+}

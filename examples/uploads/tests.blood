@@ -1,0 +1,45 @@
+namespace vein.examples.uploads.tests
+
+test "uploads example: multipart upload, listing, inline and attachment downloads" {
+    let e = vein.examples.uploads.app("/up")
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        std.sys.Fs.make_dir_all("/up")?
+        let body = "--XB\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\ndemo\r\n--XB\r\nContent-Disposition: form-data; name=\"file\"; filename=\"photo.txt\"\r\nContent-Type: text/plain\r\n\r\nhello upload\r\n--XB--\r\n"
+        let r = vein.request("POST", "/files", headers: "Content-Type: multipart/form-data; boundary=XB", body: body)
+        assert r.status == 201
+        assert r.text() == r#"{"name":"photo.txt","size":12,"content_type":"text/plain"}"#
+        assert (std.sys.Fs.read_text("/up/photo.txt") ?? "") == "hello upload"
+
+        // Listing.
+        let list = vein.get("/files")
+        assert list.status == 200
+        assert list.text() == r#"{"items":[{"name":"photo.txt","size":12,"content_type":"text/plain"}]}"#
+
+        // Inline download through `c.file`.
+        let inline = vein.get("/files/photo.txt")
+        assert inline.status == 200
+        assert inline.text() == "hello upload"
+        let inline_type: str = inline.header("Content-Type") ?? ""
+        assert inline_type.starts_with("text/plain")
+
+        // Attachment download through `c.file_attachment`.
+        let attachment = vein.get("/files/photo.txt?download=1")
+        assert attachment.status == 200
+        assert attachment.header("Content-Disposition") == .Some("attachment; filename=\"photo.txt\"")
+
+        // Missing file and missing part.
+        assert vein.get("/files/missing.txt").status == 404
+        let no_file = vein.request("POST", "/files", headers: "Content-Type: multipart/form-data; boundary=XB", body: "--XB--\r\n")
+        assert no_file.status == 400
+
+        // A path-like filename is reduced to its base name and stays inside the upload dir.
+        let evil = "--XB\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../evil.txt\"\r\n\r\nx\r\n--XB--\r\n"
+        let up_evil = vein.request("POST", "/files", headers: "Content-Type: multipart/form-data; boundary=XB", body: evil)
+        assert up_evil.status == 201
+        assert up_evil.text() == r#"{"name":"evil.txt","size":1,"content_type":"application/octet-stream"}"#
+        assert (std.sys.Fs.read_text("/up/evil.txt") ?? "") == "x"
+        // Encoded slashes in the download path are refused before the handler runs.
+        assert vein.get("/files/..%2F..%2Fevil.txt").status == 400
+    }
+}
+

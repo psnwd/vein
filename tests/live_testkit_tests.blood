@@ -1,0 +1,306 @@
+namespace vein.tests
+
+// Live-server testkit: ephemeral-port serve + live HTTP, SSE and WebSocket clients
+// (`server/testkit.blood`) exercised end-to-end over real loopback sockets.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LtkPong {
+    pub message: str,
+}
+
+pub fn ltk_ping(mut c: vein.Context) {
+    c.json(200u16, LtkPong { message: "pong" })
+}
+
+pub fn ltk_hello(mut c: vein.Context) {
+    let name: str = c.param("name")
+    c.string(200u16, "hello $name")
+}
+
+pub fn ltk_echo(mut c: vein.Context) {
+    let api_key: str = c.get_header("X-Api-Key")
+    let body: str = c.body_str()
+    c.string(200u16, "$api_key|$body")
+}
+
+pub fn ltk_stream(mut c: vein.Context) {
+    c.stream_begin(200u16, "text/plain; charset=utf-8")
+    c.stream_write("first ")
+    c.stream_write("second ")
+    c.stream_write_bytes(b"third")
+    c.header_set("X-Streamed", "yes")
+}
+
+pub fn ltk_sse_room(mut c: vein.Context) {
+    let room: str = c.param("room")
+    c.sse_topic("room/$room")
+    c.header_set("X-Stream", "yes")
+}
+
+pub fn ltk_sse_default(mut c: vein.Context) {
+    c.header_set("X-Stream", "default")
+}
+
+pub fn ltk_ws_echo(mut ws: vein.WsConn) {
+    if ws.kind() is .Open {
+        let room: str = ws.param("room")
+        ws.send_text("welcome:$room")
+    } else if ws.kind() is .Text {
+        let t: str = ws.text()
+        if t == "bye" {
+            ws.send_text("goodbye")
+            ws.close(1000u16, "done")
+        } else if t == "store" {
+            ws.store_set<u64>("hits", 7u64)
+            let n: u64 = ws.store_get<u64>("hits") ?? 0u64
+            ws.send_text("hits:$n")
+        } else {
+            ws.send_text("echo:$t")
+        }
+    } else if ws.kind() is .Binary {
+        let d: [u8] = ws.data()
+        let n: u64 = d.len
+        ws.send_text("bin:$n")
+    }
+}
+
+pub fn ltk_ws_chat(mut ws: vein.WsConn) {
+    if ws.kind() is .Open { ws.send_text("chat-ready") }
+}
+
+pub fn ltk_ws_admin(mut ws: vein.WsConn) {
+    if ws.kind() is .Open {
+        let user: str = ws.must_key("user")
+        ws.send_text("admin-ok:$user")
+    }
+}
+
+priv fn ltk_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([9u8; 16])
+}
+
+priv fn ltk_build_buffered() -> vein.Engine {
+    let e = vein.new()
+    e.get("/ping", ltk_ping)
+    e.get("/hello/:name", ltk_hello)
+    e.post("/echo", ltk_echo)
+    e
+}
+
+test "live: buffered server answers HTTP requests on an ephemeral port" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ok = vein.live_serve(ltk_build_buffered, |srv: vein.LiveServer| -> bool {
+            assert srv.port != 0u16
+            assert srv.addr() == "127.0.0.1:${srv.port}"
+            assert srv.url("/ping") == "http://127.0.0.1:${srv.port}/ping"
+
+            let r = vein.live_get(srv, "/ping")
+            assert r.status == 200u16
+            assert r.ok()
+            assert r.text() == r#"{"message":"pong"}"#
+            assert r.json<LtkPong>() == .Some(LtkPong { message: "pong" })
+            assert r.header("Content-Type") == .Some("application/json; charset=utf-8")
+
+            let h = vein.live_get(srv, "/hello/Ada")
+            assert h.is(200u16)
+            assert h.text() == "hello Ada"
+
+            let headers: Vec<(str, str)> = [("X-Api-Key", "k1"), ("Content-Type", "text/plain")]
+            let echo = vein.live_request(srv, "POST", "/echo", headers, "payload")
+            assert echo.status == 200u16
+            assert echo.text() == "k1|payload"
+
+            let p = vein.live_post_json(srv, "/echo", r#"{"a":1}"#)
+            assert p.status == 200u16
+            assert p.text() == r#"|{"a":1}"#
+
+            let nf = vein.live_get(srv, "/missing")
+            assert nf.status == 404u16
+            assert nf.text() == "404 page not found"
+            true
+        })
+        assert ok == .Some(true)
+    }
+}
+
+priv fn ltk_build_exchange() -> vein.Engine {
+    let e = vein.new()
+    e.get("/stream", ltk_stream)
+    e.sse("/events/:room", ltk_sse_room)
+    e.group("/admin") { mut g =>
+        g.basic_auth("admin", "s3cret")
+        g.sse("/events", ltk_sse_default)
+    }
+    e
+}
+
+test "live: exchange server streams chunks and SSE events over sockets" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.SseHub.MemoryWithKey(ltk_sip_key(), http.SseHubConfig {}),
+    } {
+        let ok = vein.live_serve_exchange(ltk_build_exchange, |srv: vein.LiveServer| -> bool {
+            // Chunked response: `live_request` reassembles the chunks.
+            let s = vein.live_get(srv, "/stream")
+            assert s.status == 200u16
+            assert s.header("Transfer-Encoding") == .Some("chunked")
+            assert s.header("X-Streamed") == .Some("yes")
+            assert s.text() == "first second third"
+
+            // SSE: subscribe, publish twice before reading, then read both events in order.
+            let sse_opt = vein.sse_open(srv, "/events/demo")
+            let .Some(sse) = sse_opt else { assert false; return false }
+            defer vein.sse_close(move sse)
+            assert sse.status == 200u16
+            assert sse.header("Content-Type") == .Some("text/event-stream")
+            assert sse.header("X-Stream") == .Some("yes")
+            assert vein.publish("room/demo", "tick", "1") == 1u64
+            assert vein.publish("room/demo", "tick", "2") == 1u64
+            let ev1_opt = vein.sse_next(mut sse, 2_000u64)
+            let .Some(ev1) = ev1_opt else { assert false; return false }
+            assert ev1.event == "tick"
+            assert ev1.data == "1"
+            let ev2_opt = vein.sse_next(mut sse, 2_000u64)
+            let .Some(ev2) = ev2_opt else { assert false; return false }
+            assert ev2.event == "tick"
+            assert ev2.data == "2"
+            // Nothing else is pending: the next read times out.
+            assert vein.sse_next(mut sse, 50u64) is .None
+
+            // Auth middleware rejects the SSE handshake with a normal HTTP reply.
+            let denied_opt = vein.sse_open(srv, "/admin/events")
+            let .Some(denied) = denied_opt else { assert false; return false }
+            assert denied.status == 401u16
+            assert vein.sse_next(mut denied, 50u64) is .None
+            vein.sse_close(move denied)
+
+            // With credentials the stream opens on the default route-pattern topic.
+            let auth_headers: Vec<(str, str)> = [("Authorization", "Basic YWRtaW46czNjcmV0")]
+            let ok_opt = vein.sse_open_with(srv, "/admin/events", auth_headers)
+            let .Some(authed) = ok_opt else { assert false; return false }
+            defer vein.sse_close(move authed)
+            assert authed.status == 200u16
+            assert authed.header("X-Stream") == .Some("default")
+            assert vein.publish("/admin/events", "hello", "world") == 1u64
+            let ev3_opt = vein.sse_next(mut authed, 2_000u64)
+            let .Some(ev3) = ev3_opt else { assert false; return false }
+            assert ev3.event == "hello"
+            assert ev3.data == "world"
+            true
+        })
+        assert ok == .Some(true)
+    }
+}
+
+priv fn ltk_build_ws() -> vein.Engine {
+    let e = vein.new()
+    e.get("/ping", ltk_ping)
+    e.websocket("/ws/:room", ltk_ws_echo)
+    e.websocket_protocol("/ws/proto", "chat.v1", ltk_ws_chat)
+    e.group("/admin") { mut g =>
+        g.basic_auth("admin", "s3cret")
+        g.websocket("/ws", ltk_ws_admin)
+    }
+    e
+}
+
+test "live: WebSocket client runs a session through ws_dial and ws helpers" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.SseHub.MemoryWithKey(ltk_sip_key(), http.SseHubConfig {}),
+    } {
+        let ok = vein.live_serve_exchange(ltk_build_ws, |srv: vein.LiveServer| -> bool {
+            let ws_opt: Option<http.WsConn> = match vein.ws_dial(srv, "/ws/room1") {
+                .Ok(conn) => .Some(conn),
+                .Err(_) => .None,
+            }
+            let .Some(ws) = ws_opt else { assert false; return false }
+            defer vein.ws_close(move ws, 1000u16, "done")
+            assert vein.ws_recv_text(mut ws, 2_000u64) == .Some("welcome:room1")
+            assert vein.ws_send_text(mut ws, "hello")
+            assert vein.ws_recv_text(mut ws, 2_000u64) == .Some("echo:hello")
+            // The handler writes and reads the shared engine store during the session.
+            assert vein.ws_send_text(mut ws, "store")
+            assert vein.ws_recv_text(mut ws, 2_000u64) == .Some("hits:7")
+            // Binary message.
+            assert vein.ws_send_binary(mut ws, b"\x01\x02\x03")
+            assert vein.ws_recv_text(mut ws, 2_000u64) == .Some("bin:3")
+            // A client ping gets an automatic pong.
+            assert vein.ws_send_ping(mut ws, b"ping!")
+            let pong_ev = vein.ws_next(mut ws, 2_000u64)
+            let .Some(pev) = pong_ev else { assert false; return false }
+            let pong_ok: bool = match pev {
+                http.WsEvent.Pong(data) => (std.bytes.to_str(data.view_of()) ?? "") == "ping!",
+                _ => false,
+            }
+            assert pong_ok
+            // Handler-initiated close: final text message, then Close(1000, "done").
+            assert vein.ws_send_text(mut ws, "bye")
+            assert vein.ws_recv_text(mut ws, 2_000u64) == .Some("goodbye")
+            let close_opt = vein.ws_recv_close(mut ws, 2_000u64)
+            let .Some(closed) = close_opt else { assert false; return false }
+            assert closed == (1000u16, "done")
+
+            // Subprotocol negotiation.
+            let chat_opt: Option<http.WsConn> = match vein.ws_dial(srv, "/ws/proto", .Some("chat.v1")) {
+                .Ok(conn) => .Some(conn),
+                .Err(_) => .None,
+            }
+            let .Some(chat) = chat_opt else { assert false; return false }
+            defer vein.ws_close(move chat, 1000u16, "done")
+            assert chat.protocol_cloned() == .Some("chat.v1")
+            assert vein.ws_recv_text(mut chat, 2_000u64) == .Some("chat-ready")
+
+            // Middleware rejects the upgrade with the normal HTTP status.
+            let denied_status: u16 = match vein.ws_dial(srv, "/admin/ws") {
+                .Ok(conn) => {
+                    http.WsConn.abort(move conn)
+                    0u16
+                },
+                .Err(err) => match err {
+                    http.WsConnError.Protocol(http.WsError.BadUpgrade { status, .. }) => status,
+                    _ => 0u16,
+                },
+            }
+            assert denied_status == 401u16
+
+            // Extra handshake headers satisfy the middleware; the context key is visible in WsConn.
+            let auth_headers: Vec<(str, str)> = [("Authorization", "Basic YWRtaW46czNjcmV0")]
+            let admin_opt: Option<http.WsConn> = match vein.ws_dial(srv, "/admin/ws", Option.None, auth_headers) {
+                .Ok(conn) => .Some(conn),
+                .Err(_) => .None,
+            }
+            let .Some(admin) = admin_opt else { assert false; return false }
+            defer vein.ws_close(move admin, 1000u16, "done")
+            assert vein.ws_recv_text(mut admin, 2_000u64) == .Some("admin-ok:admin")
+
+            // Two sockets open at once, with an HTTP request answered in between.
+            let ws_a_opt: Option<http.WsConn> = match vein.ws_dial(srv, "/ws/one") {
+                .Ok(conn) => .Some(conn),
+                .Err(_) => .None,
+            }
+            let .Some(ws_a) = ws_a_opt else { assert false; return false }
+            defer vein.ws_close(move ws_a, 1000u16, "done")
+            let ws_b_opt: Option<http.WsConn> = match vein.ws_dial(srv, "/ws/two") {
+                .Ok(conn) => .Some(conn),
+                .Err(_) => .None,
+            }
+            let .Some(ws_b) = ws_b_opt else { assert false; return false }
+            defer vein.ws_close(move ws_b, 1000u16, "done")
+            assert vein.ws_recv_text(mut ws_a, 2_000u64) == .Some("welcome:one")
+            assert vein.ws_recv_text(mut ws_b, 2_000u64) == .Some("welcome:two")
+            assert vein.ws_send_text(mut ws_a, "a")
+            assert vein.ws_send_text(mut ws_b, "b")
+            assert vein.ws_recv_text(mut ws_a, 2_000u64) == .Some("echo:a")
+            assert vein.ws_recv_text(mut ws_b, 2_000u64) == .Some("echo:b")
+            let ping_res = vein.live_get(srv, "/ping")
+            assert ping_res.status == 200u16
+            assert vein.ws_send_text(mut ws_b, "still")
+            assert vein.ws_recv_text(mut ws_b, 2_000u64) == .Some("echo:still")
+            true
+        })
+        assert ok == .Some(true)
+    }
+}

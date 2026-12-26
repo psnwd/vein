@@ -1,0 +1,31 @@
+namespace vein.examples.templates.tests
+
+test "templates example: layout, partial, escaping, list and static asset" {
+    let e = vein.examples.templates.app("/pub")
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        std.sys.Fs.make_dir_all("/pub")?
+        std.sys.write_text("/pub/style.css", "body{color:#222}")?
+
+        let home = vein.get("/?name=%3Cb%3EGrace%3C/b%3E")
+        assert home.status == 200
+        assert home.header("Content-Type") == .Some("text/html; charset=utf-8")
+        let html: str = home.text()
+        assert html.starts_with("<!doctype html>")
+        assert html.contains("<title>Vein Templates</title>")
+        assert html.contains("<nav><a href=\"/\">Home</a>")
+        assert html.contains("Hello &lt;b&gt;Grace&lt;/b&gt; — 2 items.")
+        assert html.contains("<li>Write handlers (done: yes)</li>")
+        assert html.contains("<li>Add a layout (done: no)</li>")
+
+        let about = vein.get("/about")
+        assert about.status == 200
+        assert about.text().contains("&lt;escaped&gt; &amp; safe")
+        assert about.text().contains("<strong>trusted raw HTML</strong>")
+
+        let css = vein.get("/assets/style.css")
+        assert css.status == 200
+        assert css.text() == "body{color:#222}"
+        let js_like = css.header("Content-Type") ?? ""
+        assert js_like.contains("text/css")
+    }
+}

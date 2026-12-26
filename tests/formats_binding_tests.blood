@@ -1,0 +1,223 @@
+namespace vein.tests
+
+// Structured renderers (XML/YAML/TOML/CSV/MessagePack/protobuf) and content-type binding
+// (JSON / form / multipart / XML / YAML).
+
+@derive(std.Json, std.Eq, std.Show, http.Query)
+pub struct BindNote {
+    pub title: str,
+    pub count: u64 = 5u64,
+    pub tags: Vec<str>,
+    pub done: bool = false,
+}
+
+pub fn fb_json_note(mut c: vein.Context) {
+    c.xml_value(200u16, "note", BindNote { title: "Hello & <world>", count: 3u64, tags: ["a", "b"], done: false })
+}
+
+pub fn fb_yaml_note(mut c: vein.Context) {
+    c.yaml_value(200u16, BindNote { title: "Hello: world", count: 3u64, tags: ["a", "b"], done: true })
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FbDb {
+    pub host: str,
+    pub port: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FbConfig {
+    pub name: str,
+    pub enabled: bool,
+    pub retries: u64,
+    pub ratios: Vec<u64>,
+    pub db: FbDb,
+    pub servers: Vec<FbDb>,
+}
+
+pub fn fb_toml(mut c: vein.Context) {
+    c.toml(200u16, FbConfig {
+        name: "svc",
+        enabled: true,
+        retries: 3u64,
+        ratios: [1u64, 2u64, 3u64],
+        db: FbDb { host: "localhost", port: 5432u64 },
+        servers: [FbDb { host: "a", port: 1u64 }, FbDb { host: "b", port: 2u64 }],
+    })
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FbRow {
+    pub name: str,
+    pub qty: u64,
+    pub note: str,
+}
+
+pub fn fb_csv(mut c: vein.Context) {
+    let rows: Vec<FbRow> = [
+        FbRow { name: "Ada", qty: 2u64, note: "a,b\"c" },
+        FbRow { name: "Bob", qty: 1u64, note: "plain" },
+    ]
+    c.csv(200u16, rows)
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FbPack {
+    pub id: u64,
+    pub name: str,
+    pub ok: bool,
+    pub vals: Vec<u64>,
+}
+
+pub fn fb_msgpack(mut c: vein.Context) {
+    c.msgpack(200u16, FbPack { id: 1u64, name: "hi", ok: true, vals: [1u64, 2u64] })
+}
+
+pub fn fb_protobuf(mut c: vein.Context) {
+    c.protobuf(200u16, b"\x08\x96\x01")
+}
+
+// --- binding handlers ---
+
+pub fn fb_bind_auto(mut c: vein.Context) {
+    let .Some(v) = c.bind<BindNote>() else { return }
+    c.json(200u16, v)
+}
+
+pub fn fb_bind_multipart(mut c: vein.Context) {
+    let .Some(v) = c.bind_multipart<BindNote>() else { return }
+    c.json(200u16, v)
+}
+
+pub fn fb_bind_xml(mut c: vein.Context) {
+    let .Some(v) = c.bind_xml<BindNote>() else { return }
+    c.json(200u16, v)
+}
+
+pub fn fb_bind_yaml(mut c: vein.Context) {
+    let .Some(v) = c.bind_yaml<BindNote>() else { return }
+    c.json(200u16, v)
+}
+
+test "xml_value, yaml_value, toml, csv, msgpack and protobuf render typed values" {
+    let e = vein.new()
+    e.get("/xml", fb_json_note)
+    e.get("/yaml", fb_yaml_note)
+    e.get("/toml", fb_toml)
+    e.get("/csv", fb_csv)
+    e.get("/msgpack", fb_msgpack)
+    e.get("/protobuf", fb_protobuf)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let x = vein.get("/xml")
+        assert x.header("Content-Type") == .Some("application/xml; charset=utf-8")
+        let want_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<note>\n  <title>Hello &amp; &lt;world&gt;</title>\n  <count>3</count>\n  <tags>\n    <item>a</item>\n    <item>b</item>\n  </tags>\n  <done>false</done>\n</note>\n"
+        assert x.text() == want_xml
+
+        let y = vein.get("/yaml")
+        assert y.header("Content-Type") == .Some("application/x-yaml; charset=utf-8")
+        let want_yaml = "title: \"Hello: world\"\ncount: 3\ntags:\n  - a\n  - b\ndone: true\n"
+        assert y.text() == want_yaml
+
+        let t = vein.get("/toml")
+        assert t.header("Content-Type") == .Some("application/toml; charset=utf-8")
+        let want_toml = "name = \"svc\"\nenabled = true\nretries = 3\nratios = [1, 2, 3]\n\n[db]\nhost = \"localhost\"\nport = 5432\n\n[[servers]]\nhost = \"a\"\nport = 1\n\n[[servers]]\nhost = \"b\"\nport = 2\n"
+        assert t.text() == want_toml
+
+        let c = vein.get("/csv")
+        assert c.header("Content-Type") == .Some("text/csv; charset=utf-8")
+        assert c.text() == "name,qty,note\r\nAda,2,\"a,b\"\"c\"\r\nBob,1,plain\r\n"
+
+        let m = vein.get("/msgpack")
+        assert m.header("Content-Type") == .Some("application/msgpack")
+        assert m.body.len() == 25u64
+        assert vein.hex_encode(m.body.view_of()) == "84a2696401a46e616d65a26869a26f6bc3a476616c73920102"
+
+        let p = vein.get("/protobuf")
+        assert p.header("Content-Type") == .Some("application/x-protobuf")
+        assert p.body.len() == 3u64 && p.body[0] == 8u8 && p.body[1] == 0x96u8 && p.body[2] == 1u8
+    }
+}
+
+test "bind dispatches by content type for JSON, form and multipart" {
+    let e = vein.new()
+    e.post("/bind", fb_bind_auto)
+    e.post("/multipart", fb_bind_multipart)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let j = vein.request_json("POST", "/bind", r#"{"title":"J","count":2,"tags":["x"],"done":true}"#)
+        assert j.status == 200
+        assert j.text() == r#"{"title":"J","count":2,"tags":["x"],"done":true}"#
+
+        let f = vein.request("POST", "/bind",
+            headers: "Content-Type: application/x-www-form-urlencoded",
+            body: "title=Formy&tags=a&tags=b")
+        assert f.status == 200
+        assert f.text() == r#"{"title":"Formy","count":5,"tags":["a","b"],"done":false}"#
+
+        let mp = "--X\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nMulti\r\n--X\r\nContent-Disposition: form-data; name=\"count\"\r\n\r\n8\r\n--X\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\np\r\n--X\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nq\r\n--X--\r\n"
+        let m = vein.request("POST", "/bind",
+            headers: "Content-Type: multipart/form-data; boundary=X", body: mp.clone())
+        assert m.status == 200
+        assert m.text() == r#"{"title":"Multi","count":8,"tags":["p","q"],"done":false}"#
+
+        let mm = vein.request("POST", "/multipart",
+            headers: "Content-Type: multipart/form-data; boundary=X", body: mp.clone())
+        assert mm.status == 200
+        assert mm.text() == r#"{"title":"Multi","count":8,"tags":["p","q"],"done":false}"#
+
+        let bad = vein.request("POST", "/bind",
+            headers: "Content-Type: application/x-www-form-urlencoded", body: "count=notanumber")
+        assert bad.status == 400
+        assert bad.text() == r#"{"error":"invalid request body"}"#
+    }
+}
+
+test "bind decodes XML and YAML bodies into structs" {
+    let e = vein.new()
+    e.post("/bind", fb_bind_auto)
+    e.post("/xml", fb_bind_xml)
+    e.post("/yaml", fb_bind_yaml)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let xml = "<note><title>From XML</title><count>7</count><tags><tag>x</tag><tag>y</tag></tags><done>true</done></note>"
+        let x = vein.request("POST", "/bind", headers: "Content-Type: application/xml", body: xml)
+        assert x.status == 200
+        assert x.text() == r#"{"title":"From XML","count":7,"tags":["x","y"],"done":true}"#
+
+        let yaml = "title: \"From: YAML\"\ncount: 9\ntags:\n  - p\n  - q\ndone: true\n"
+        let y = vein.request("POST", "/bind", headers: "Content-Type: application/x-yaml", body: yaml)
+        assert y.status == 200
+        assert y.text() == r#"{"title":"From: YAML","count":9,"tags":["p","q"],"done":true}"#
+
+        let yflow = vein.request("POST", "/yaml",
+            headers: "Content-Type: text/yaml",
+            body: "title: plain\ntags: [a, \"b c\"]\ncount: 4\n")
+        assert yflow.status == 200
+        assert yflow.text() == r#"{"title":"plain","count":4,"tags":["a","b c"],"done":false}"#
+
+        let xbad = vein.request("POST", "/xml", headers: "Content-Type: application/xml", body: "<note><title>oops</note>")
+        assert xbad.status == 400
+        assert xbad.text() == r#"{"error":"invalid XML body"}"#
+
+        let ybad = vein.request("POST", "/yaml", headers: "Content-Type: text/yaml", body: "title: [unclosed\n")
+        assert ybad.status == 400
+        assert ybad.text() == r#"{"error":"invalid YAML body"}"#
+
+        let missing = vein.request("POST", "/bind", headers: "Content-Type: application/xml", body: "<note><count>1</count></note>")
+        assert missing.status == 400
+        assert missing.text() == r#"{"error":"invalid request body"}"#
+    }
+}
+
+test "xml attributes become fields and repeated children become arrays" {
+    let e = vein.new()
+    e.post("/attr", fb_bind_auto)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let xml = "<note title=\"AttrTitle\" count=\"4\" done=\"true\"><tags><item>z</item></tags></note>"
+        let r = vein.request("POST", "/attr", headers: "Content-Type: application/xml", body: xml)
+        assert r.status == 200
+        assert r.text() == r#"{"title":"AttrTitle","count":4,"tags":["z"],"done":true}"#
+        let mixed = "<note><title>M</title><address><city>X</city><zip>1</zip></address><tags><tag>t</tag></tags><count>2</count></note>"
+        let rd = vein.request("POST", "/attr", headers: "Content-Type: application/xml", body: mixed)
+        assert rd.status == 200
+        assert rd.text() == r#"{"title":"M","count":2,"tags":["t"],"done":false}"#
+    }
+}

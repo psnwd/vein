@@ -1,0 +1,94 @@
+// Streaming, SSE and WebSocket example served by `vein.run_exchange_on_signals_with`.
+//
+// Run from the workspace root with `blood run examples/stream/main.blood`, then:
+//   curl -N http://localhost:8080/events/demo          (SSE tick every second)
+//   curl -N http://localhost:8080/stream               (chunked text stream)
+//   ws://localhost:8080/ws/demo                        (echo WebSocket)
+//   curl http://localhost:8080/shutdown                (graceful stop; Ctrl-C also works)
+//
+// The SSE ticker is a tick hook (`ServerConfig.tick_ms = 1000` + `run_exchange_on_signals_with`)
+// and shutdown is graceful: `/shutdown` (or SIGINT/SIGTERM) stops accepting, lets in-flight
+// replies finish within `drain_ms`, and closes WebSocket sessions with `1001 going away`.
+
+namespace vein.examples.stream
+
+pub fn sse_events(mut c: vein.Context) {
+    let room: str = c.param("room")
+    c.sse_topic("room/$room")
+    c.header_set("X-Stream", "yes")
+}
+
+pub fn ws_echo(mut ws: vein.WsConn) {
+    if ws.kind() is .Open {
+        let room: str = ws.param("room")
+        ws.send_text("welcome to $room")
+    } else if ws.kind() is .Text {
+        let t: str = ws.text()
+        if t == "bye" {
+            ws.send_text("goodbye")
+            ws.close(1000u16, "done")
+        } else {
+            ws.send_text("echo:$t")
+        }
+    } else if ws.kind() is .Binary {
+        let d: [u8] = ws.data()
+        let n: u64 = d.len
+        ws.send_text("bin:$n")
+    }
+}
+
+pub fn stream_lines(mut c: vein.Context) {
+    c.stream_begin(200u16, "text/plain; charset=utf-8")
+    for i in 0..3u64 {
+        let line: str = "line $i\n"
+        c.stream_write(line)
+    }
+}
+
+pub fn ping(mut c: vein.Context) {
+    c.string(200u16, "pong\n")
+}
+
+pub fn shutdown(mut c: vein.Context) {
+    c.request_shutdown()
+    c.string(200u16, "bye\n")
+}
+
+/// Builds the streaming engine (used by `main`; routes are testable in memory).
+pub fn app() -> vein.Engine {
+    let e = vein.new()
+    e.use(vein.logger)
+    e.sse("/events/:room", sse_events)
+    e.websocket("/ws/:room", ws_echo)
+    e.get("/stream", stream_lines)
+    e.get("/ping", ping)
+    e.get("/shutdown", shutdown)
+    e
+}
+
+pub fn main() -> u8 {
+    let e = app()
+    e.set_server_config(vein.ServerConfig { tick_ms: Option.Some(1000u64), drain_ms: 2_000u64 })
+    let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    // `SseHub.MemoryWithKey` is infallible (a fixed key is fine for an example); in production
+    // use `http.SseHub.Memory(http.SseHubConfig {})` and handle its `std.sys.IoError` when the
+    // layer is built.
+    provide { std.sys.Host, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([4u8; 16]), http.SseHubConfig {}) } {
+        let port: str = std.sys.Env.var("PORT") ?? ":8080"
+        let result: Result<(), vein.Error> = try vein.run_exchange_on_signals_with(move e, port, |_ms: u64| -> http.TickAction {
+            let n: u64 = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+            let msg: str = ""
+            msg.push_u64(n)
+            let _ = vein.publish("room/demo", "tick", msg)
+            http.TickAction.Continue
+        })
+        match result {
+            .Ok(_) => 0,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("vein stream: $err")
+                1
+            },
+        }
+    }
+}
+

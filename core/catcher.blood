@@ -1,0 +1,79 @@
+/// Error catchers: status-code-specific and default handlers that render error responses after
+/// the route/middleware chain (or an extractor rejection) produces a `4xx`/`5xx` status.
+///
+///     fn not_found(mut c: vein.Context) {
+///         c.json(404u16, NotFound { error: "no such route", path: c.full_path() })
+///     }
+///     e.catcher(404u16, not_found)
+///     e.catcher_default(server_error)       // any other status >= 400
+///
+/// Catcher resolution: the most recently registered `Engine.catcher` for the exact status wins;
+/// otherwise `Engine.catcher_default` runs for statuses `>= 400`. Before the catcher runs, the
+/// body and `Content-Type` are cleared and the status is kept; the catcher may overwrite the
+/// status, headers and body using the normal `Context` response helpers (and can read the status
+/// that triggered it with `Context.catcher_status`). A catcher never runs recursively.
+namespace vein
+
+/// Registers `h` as the error catcher for HTTP status `status` (for example `404` or `500`).
+/// The most recently registered catcher for a status wins. Catchers run for buffered replies,
+/// extractor rejections, and unmatched-route 404/405 replies whenever the final status is
+/// `>= 400` (they do not run for successful static-file/stream/SSE/WebSocket responses).
+pub fn Engine.catcher(mut e: Engine, status: u16, h: fn(mut Context) -> ()) {
+    e.status_catchers.push((status, h))
+}
+
+/// Registers `h` as the fallback error catcher for any status `>= 400` that has no exact
+/// `Engine.catcher` registered.
+pub fn Engine.catcher_default(mut e: Engine, h: fn(mut Context) -> ()) {
+    e.default_catcher = .Some(h)
+}
+
+/// The HTTP status whose error response triggered the currently running catcher, or `0` when no
+/// catcher is running for this request.
+pub fn Context.catcher_status(c: Context) -> u16 {
+    c.catcher_status
+}
+
+/// Whether an error catcher has run for this request.
+pub fn Context.catcher_ran(c: Context) -> bool {
+    c.catcher_applied
+}
+
+/// Writes `value` as JSON with status `Context.catcher_status()` (the status that triggered the
+/// catcher). Unlike a hard-coded `c.json(404, ...)` this keeps `405`/other statuses intact when
+/// one catcher serves several codes.
+pub fn Context.catcher_json<T: std.Json>(mut c: Context, value: T) {
+    let code: u16 = c.catcher_status
+    if code == 0u16 {
+        c.json(500u16, value)
+    } else {
+        c.json(code, value)
+    }
+}
+
+priv fn find_catcher(e: Engine, status: u16) -> Option<fn(mut Context) -> ()> {
+    let n: u64 = e.status_catchers.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if e.status_catchers[i].0 == status {
+            return .Some(e.status_catchers[i].1)
+        }
+    }
+    e.default_catcher
+}
+
+/// Runs the matching catcher for the current response status, if any. Called by the `VeinApp` /
+/// `VeinExchange` layers after the handler chain has finished and before the response is built.
+priv fn apply_catcher(mut c: Context, e: Engine) {
+    if c.catcher_applied || c.status < 400u16 {
+        return
+    }
+    let found: Option<fn(mut Context) -> ()> = find_catcher(e, c.status)
+    let .Some(h) = found else { return }
+    c.catcher_applied = true
+    c.catcher_status = c.status
+    c.body.clear()
+    let _ = c.headers.remove("Content-Type")
+    h(mut c)
+}

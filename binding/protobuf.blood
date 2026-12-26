@@ -1,0 +1,311 @@
+/// Protobuf wire-format request binding (`application/x-protobuf`): schema-less decoding into
+/// [[ProtoMessage]] field records plus typed accessors and a JSON projection (Blood 0.0.23 has
+/// no runtime proto descriptors, so a generated-codec API is replaced by wire-level accessors).
+namespace vein
+
+/// Wire type of one protobuf field.
+@derive(Copy, std.Eq, std.Show)
+pub enum ProtoWire {
+    Varint,
+    Fixed64,
+    LengthDelimited,
+    Fixed32,
+}
+
+/// One decoded protobuf field occurrence.
+@derive(std.Eq, std.Show)
+pub struct ProtoField {
+    pub number: u64,
+    pub wire: ProtoWire,
+    pub varint: u64 = 0u64,
+    pub fixed64: u64 = 0u64,
+    pub fixed32: u32 = 0u32,
+    pub bytes: Vec<u8> = [],
+}
+
+/// Schema-less protobuf message: fields in wire order with typed lookups by field number.
+pub struct ProtoMessage {
+    priv entries: Vec<ProtoField>,
+}
+
+/// Reads one base-128 varint at `pos`; returns `(value, next_pos)` or `None` when truncated or
+/// wider than 64 bits.
+priv fn proto_varint(data: [u8], mut pos: u64) -> Option<(u64, u64)> {
+    let value: u64 = 0u64
+    let shift: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 10u64 {
+        if pos >= data.len { return .None }
+        let byte: u8 = data[pos]
+        pos += 1u64
+        if i == 9u64 && byte > 1u8 { return .None }
+        value |= (byte & 0x7fu8).to_u64() << shift
+        if (byte & 0x80u8) == 0u8 { return .Some((value, pos)) }
+        shift += 7u64
+        i += 1u64
+    }
+    .None
+}
+
+/// Decodes protobuf wire bytes into a [[ProtoMessage]]; `None` when the wire data is malformed
+/// (truncated field, bad varint, unsupported group wire type 3/4, or field number 0).
+pub fn decode_protobuf(data: [u8]) -> Option<ProtoMessage> {
+    let entries: Vec<ProtoField> = []
+    let pos: u64 = 0u64
+    while pos < data.len {
+        let key_opt: Option<(u64, u64)> = proto_varint(data, mut pos)
+        let .Some(key_pair) = key_opt else { return .None }
+        let key: u64 = key_pair.0
+        pos = key_pair.1
+        let number: u64 = key >> 3u64
+        let wire_bits: u64 = key & 7u64
+        if number == 0u64 || number > 536_870_911u64 { return .None }
+        if wire_bits == 0u64 {
+            let val_opt: Option<(u64, u64)> = proto_varint(data, mut pos)
+            let .Some(val_pair) = val_opt else { return .None }
+            pos = val_pair.1
+            entries.push(ProtoField { number, wire: .Varint, varint: val_pair.0 })
+        } else if wire_bits == 1u64 {
+            if data.len - pos < 8u64 { return .None }
+            entries.push(ProtoField { number, wire: .Fixed64, fixed64: std.bytes.load_u64_le(data, pos) })
+            pos += 8u64
+        } else if wire_bits == 2u64 {
+            let len_opt: Option<(u64, u64)> = proto_varint(data, mut pos)
+            let .Some(len_pair) = len_opt else { return .None }
+            pos = len_pair.1
+            let n: u64 = len_pair.0
+            if n > data.len - pos { return .None }
+            let payload: Vec<u8> = []
+            payload.push_bytes(data[pos..pos + n])
+            entries.push(ProtoField { number, wire: .LengthDelimited, bytes: move payload })
+            pos += n
+        } else if wire_bits == 5u64 {
+            if data.len - pos < 4u64 { return .None }
+            entries.push(ProtoField { number, wire: .Fixed32, fixed32: std.bytes.load_u32_le(data, pos) })
+            pos += 4u64
+        } else {
+            return .None
+        }
+    }
+    .Some(ProtoMessage { entries: move entries })
+}
+
+/// Number of field occurrences in `m`.
+pub fn ProtoMessage.field_count(m: ProtoMessage) -> u64 {
+    m.entries.len()
+}
+
+/// Every decoded field occurrence in wire order.
+pub fn ProtoMessage.fields(m: ProtoMessage) -> Vec<ProtoField> {
+    let out: Vec<ProtoField> = []
+    for e in m.entries { out.push(e.clone()) }
+    out
+}
+
+/// Distinct field numbers in first-seen order.
+pub fn ProtoMessage.field_numbers(m: ProtoMessage) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in m.entries {
+        let seen: bool = for n in out {
+            if n == e.number { break true }
+        } else {
+            false
+        }
+        if !seen { out.push(e.number) }
+    }
+    out
+}
+
+/// Every occurrence of field `number` in wire order.
+pub fn ProtoMessage.all(m: ProtoMessage, number: u64) -> Vec<ProtoField> {
+    let out: Vec<ProtoField> = []
+    for e in m.entries {
+        if e.number == number { out.push(e.clone()) }
+    }
+    out
+}
+
+/// First occurrence of field `number`, or `None`.
+pub fn ProtoMessage.first(m: ProtoMessage, number: u64) -> Option<ProtoField> {
+    for e in m.entries {
+        if e.number == number { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Whether field `number` is present.
+pub fn ProtoMessage.has(m: ProtoMessage, number: u64) -> bool {
+    for e in m.entries {
+        if e.number == number { return true }
+    }
+    false
+}
+
+/// First varint value of field `number`.
+pub fn ProtoMessage.varint(m: ProtoMessage, number: u64) -> Option<u64> {
+    for e in m.entries {
+        if e.number == number && e.wire is .Varint { return .Some(e.varint) }
+    }
+    .None
+}
+
+/// All varint values of field `number` in wire order.
+pub fn ProtoMessage.varints(m: ProtoMessage, number: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in m.entries {
+        if e.number == number && e.wire is .Varint { out.push(e.varint) }
+    }
+    out
+}
+
+/// First fixed64 value of field `number`.
+pub fn ProtoMessage.fixed64(m: ProtoMessage, number: u64) -> Option<u64> {
+    for e in m.entries {
+        if e.number == number && e.wire is .Fixed64 { return .Some(e.fixed64) }
+    }
+    .None
+}
+
+/// First fixed32 value of field `number`.
+pub fn ProtoMessage.fixed32(m: ProtoMessage, number: u64) -> Option<u32> {
+    for e in m.entries {
+        if e.number == number && e.wire is .Fixed32 { return .Some(e.fixed32) }
+    }
+    .None
+}
+
+/// First length-delimited payload of field `number` as bytes.
+pub fn ProtoMessage.bytes(m: ProtoMessage, number: u64) -> Option<Vec<u8>> {
+    for e in m.entries {
+        if e.number == number && e.wire is .LengthDelimited { return .Some(e.bytes.clone()) }
+    }
+    .None
+}
+
+/// All length-delimited payloads of field `number` in wire order.
+pub fn ProtoMessage.bytes_all(m: ProtoMessage, number: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for e in m.entries {
+        if e.number == number && e.wire is .LengthDelimited { out.push(e.bytes.clone()) }
+    }
+    out
+}
+
+/// First length-delimited payload of field `number` decoded as UTF-8 text.
+pub fn ProtoMessage.string(m: ProtoMessage, number: u64) -> Option<str> {
+    let bytes_opt: Option<Vec<u8>> = m.bytes(number)
+    let .Some(bytes) = bytes_opt else { return .None }
+    proto_utf8(bytes.view_of())
+}
+
+/// Every length-delimited payload of field `number` decoded as UTF-8 text (undecodable entries
+/// are skipped).
+pub fn ProtoMessage.strings(m: ProtoMessage, number: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for bytes in m.bytes_all(number) {
+        let s_opt: Option<str> = proto_utf8(bytes.view_of())
+        let .Some(s) = s_opt else { continue }
+        out.push(s)
+    }
+    out
+}
+
+/// Unpacks a packed repeated varint field (length-delimited payload of varints).
+pub fn ProtoMessage.packed_varints(m: ProtoMessage, number: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for payload in m.bytes_all(number) {
+        let data: [u8] = payload.view_of()
+        let pos: u64 = 0u64
+        while pos < data.len {
+            let next_opt: Option<(u64, u64)> = proto_varint(data, mut pos)
+            let .Some(pair) = next_opt else { return out }
+            out.push(pair.0)
+            pos = pair.1
+        }
+    }
+    out
+}
+
+/// Schema-less JSON projection: an object keyed by field number. Repeated numbers become arrays;
+/// length-delimited payloads become strings when they are printable UTF-8, otherwise arrays of
+/// byte numbers; varints/fixed values become numbers.
+pub fn ProtoMessage.to_json_text(m: ProtoMessage) -> str {
+    let nums: Vec<u64> = m.field_numbers()
+    let fields: Vec<(str, JVal)> = []
+    for number in nums {
+        let key: str = proto_u64_text(number)
+        let occ: Vec<ProtoField> = m.all(number)
+        if occ.len() == 1u64 {
+            fields.push((key, proto_field_val(occ[0u64])))
+        } else {
+            let items: Vec<JVal> = []
+            for e in occ { items.push(proto_field_val(e)) }
+            fields.push((key, JVal.Arr(move items)))
+        }
+    }
+    jv_to_json(JVal.Obj(move fields))
+}
+
+priv fn proto_field_val(e: ProtoField) -> JVal {
+    match e.wire {
+        .Varint => JVal.Num(proto_u64_text(e.varint)),
+        .Fixed64 => JVal.Num(proto_u64_text(e.fixed64)),
+        .Fixed32 => JVal.Num(proto_u64_text(e.fixed32.to_u64())),
+        .LengthDelimited => {
+            let text_opt: Option<str> = proto_utf8(e.bytes.view_of())
+            match text_opt {
+                .Some(s) => if proto_printable(s) { JVal.Str(s) } else { proto_bytes_val(e.bytes.view_of()) },
+                .None => proto_bytes_val(e.bytes.view_of()),
+            }
+        },
+    }
+}
+
+priv fn proto_bytes_val(bytes: [u8]) -> JVal {
+    let items: Vec<JVal> = []
+    for i in 0..bytes.len { items.push(JVal.Num(proto_u64_text(bytes[i].to_u64()))) }
+    JVal.Arr(move items)
+}
+
+/// Whether `s` consists only of printable characters plus tab/newline/carriage return.
+priv fn proto_printable(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c < 0x20u8 && c != 0x09u8 && c != 0x0au8 && c != 0x0du8 { return false }
+    }
+    true
+}
+
+priv fn proto_utf8(bytes: [u8]) -> Option<str> {
+    let s: str = try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(s)
+}
+
+priv fn proto_u64_text(v: u64) -> str {
+    let s: str = ""
+    s.push_u64(v)
+    s
+}
+
+/// Decodes a protobuf body into a [[ProtoMessage]] without touching the response.
+pub fn Context.should_bind_protobuf(c: Context) -> Option<ProtoMessage> {
+    decode_protobuf(c.raw_data().view_of())
+}
+
+/// Decodes a protobuf body into a [[ProtoMessage]]. On failure answers `400` with
+/// `{"error":"invalid protobuf body"}` and aborts the chain.
+pub fn Context.bind_protobuf(mut c: Context) -> Option<ProtoMessage> {
+    let bound: Option<ProtoMessage> = c.should_bind_protobuf()
+    match bound {
+        .Some(v) => .Some(v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid protobuf body" })
+            .None
+        },
+    }
+}

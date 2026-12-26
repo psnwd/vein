@@ -1,0 +1,181 @@
+/// Route pattern helpers: Gin-style patterns (`/users/:id`, `/files/*filepath`) are translated
+/// to `pkg/http` router patterns (`/users/{id}`, `/files/*filepath`) at registration time.
+namespace vein
+
+/// Splits a parameter segment (`:name`, `:name<constraint>`, `*name`) into `(name, constraint)`.
+/// `constraint` is `""` for a plain or wildcard parameter. Static segments yield `None`.
+priv fn param_segment(seg: str) -> Option<(str, str)> {
+    if seg.len() < 2u64 { return .None }
+    let marker: u8 = seg.byte(0)
+    if marker != ':' && marker != '*' { return .None }
+    if marker == '*' { return .Some((seg[1..].clone(), "")) }
+    let rest: str = seg[1..].clone()
+    let lt: u64 = match try rest.find("<") {
+        .Ok(v) => v,
+        .Err(_) => return .Some((rest, "")),
+    }
+    if !rest.ends_with(">") || lt + 2u64 > rest.len() || lt == 0u64 {
+        return .Some((rest, ""))
+    }
+    let name: str = rest[..lt].clone()
+    let c: str = rest[lt + 1u64..rest.len() - 1u64].clone()
+    .Some((name, c))
+}
+
+/// Parameter names (`:id`, `:id<int>`, `*filepath`) of a Gin-style route pattern, in capture order.
+priv fn parse_param_names(pattern: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for seg in pattern.split("/") {
+        match param_segment(seg) {
+            .Some((name, _)) => names.push(name),
+            .None => {},
+        }
+    }
+    names
+}
+
+/// Typed / regex constraints of a pattern's parameters: `(name, constraint)` for every
+/// `:name<constraint>` segment, in route order. Plain and wildcard parameters are omitted.
+priv fn parse_param_constraints(pattern: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for seg in pattern.split("/") {
+        match param_segment(seg) {
+            .Some((name, c)) => {
+                if c.len() > 0u64 { out.push((name, c)) }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Rewrites Gin-style patterns into `pkg/http` router patterns. Every `:name` becomes `{pN}`
+/// and every `*name` becomes `*pN` (N = capture index): `pkg/http`'s router requires parameters
+/// in the same trie slot to share a name, while Gin lets two routes name the same slot
+/// differently (`/users/:id` and `/users/:uid/posts/:pid`). Positional names keep both legal;
+/// vein resolves the user-facing names from the original pattern (`parse_param_names`).
+priv fn to_router_pattern(pattern: str) -> str {
+    let out: str = ""
+    let first: bool = true
+    let index: u64 = 0u64
+    for seg in pattern.split("/") {
+        if !first { out.push("/") }
+        first = false
+        if seg.len() >= 2 && seg.byte(0) == ':' {
+            out.push("{p")
+            out.push_u64(index)
+            out.push("}")
+            index += 1u64
+        } else if seg.len() >= 2 && seg.byte(0) == '*' {
+            out.push("*p")
+            out.push_u64(index)
+            index += 1u64
+        } else {
+            out.push(seg)
+        }
+    }
+    out
+}
+
+/// Joins a group prefix and a relative route path like Go's `path.Join` (used by Gin's
+/// `RouterGroup.calculateAbsolutePath`): duplicate slashes and `.` segments are dropped, and a
+/// trailing slash on the relative path is preserved.
+priv fn join_paths(prefix: str, rel: str) -> str {
+    let raw: str = ""
+    if prefix.len() > 0 {
+        raw.push(prefix)
+        if !prefix.ends_with("/") && rel.len() > 0 && !rel.starts_with("/") {
+            raw.push("/")
+        }
+    } else if rel.len() > 0 && !rel.starts_with("/") {
+        raw.push("/")
+    }
+    raw.push(rel)
+    let trailing: bool = raw.len() > 1 && raw.ends_with("/")
+    let parts: Vec<str> = []
+    for seg in raw.split("/") {
+        if seg.len() == 0 || seg == "." { continue }
+        parts.push(seg.clone())
+    }
+    if parts.len() == 0 { return "/" }
+    let out: str = ""
+    for part in parts {
+        out.push("/")
+        out.push(part)
+    }
+    if trailing { out.push("/") }
+    out
+}
+
+/// Percent-decodes one captured path segment; malformed escapes are left as sent.
+priv fn decode_segment(raw: str) -> str {
+    let out: str = ""
+    try {
+        std.url.decode_segment(raw, mut out)?
+    } catch {
+        std.Malformed { .. } => return raw.clone(),
+    }
+    out
+}
+
+/// Splits a filesystem path into `(parent directory, file name)` at the last `/` or `\`.
+/// A path with no separator gets `"."` as its directory.
+priv fn split_file_path(file_path: str) -> (str, str) {
+    let p: [u8] = file_path
+    let cut: u64 = 0u64
+    let found: bool = false
+    for i in 0..p.len {
+        if p[i] == '/' || p[i] == '\\' {
+            cut = i
+            found = true
+        }
+    }
+    if !found {
+        return (".", file_path.clone())
+    }
+    let dir: str = if cut == 0u64 { "/" } else { file_path[..cut].clone() }
+    let name: str = file_path[cut + 1u64..].clone()
+    (dir, name)
+}
+
+/// Cleans a request path the way `path.Clean` does for URLs: collapses repeated slashes, drops
+/// `.` segments, resolves `..` against earlier segments, and keeps a trailing slash when the
+/// input had one (or ended in `.`/`..`). Always returns a path starting with `/`.
+priv fn clean_request_path(path: str) -> str {
+    let trailing: bool = path.ends_with("/") || path.ends_with("/.") || path.ends_with("/..")
+    let parts: Vec<str> = []
+    for seg in path.split("/") {
+        if seg.len() == 0u64 || seg == "." { continue }
+        if seg == ".." {
+            let _ = parts.pop() ?? ""
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    if parts.len() == 0u64 { return "/" }
+    let out: str = ""
+    for part in parts {
+        out.push("/")
+        out.push(part)
+    }
+    if trailing { out.push("/") }
+    out
+}
+
+/// Parses a method name (`GET`, `post`, ...) case-insensitively.
+priv fn method_from_name(name: str) -> Option<http.Method> {
+    let up: str = std.text.ascii_upper_str(name.trim())
+    match up {
+        "GET" => .Some(http.Method.Get),
+        "POST" => .Some(http.Method.Post),
+        "PUT" => .Some(http.Method.Put),
+        "PATCH" => .Some(http.Method.Patch),
+        "DELETE" => .Some(http.Method.Delete),
+        "HEAD" => .Some(http.Method.Head),
+        "OPTIONS" => .Some(http.Method.Options),
+        "TRACE" => .Some(http.Method.Trace),
+        "CONNECT" => .Some(http.Method.Connect),
+        "QUERY" => .Some(http.Method.Query),
+        _ => .None,
+    }
+}

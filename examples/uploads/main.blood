@@ -1,0 +1,131 @@
+namespace vein.examples.uploads
+
+// File uploads and downloads: multipart/form-data uploads saved to disk, a listing backed by the
+// shared store, and inline/attachment downloads through `c.file` / `c.file_attachment`.
+//
+// Run from the workspace root with `blood run examples/uploads/main.blood` (UPLOAD_DIR overrides
+// `uploads`, PORT overrides :8080), then:
+//   curl -F 'file=@README.md' -F 'note=demo' http://localhost:8080/files
+//   curl http://localhost:8080/files
+//   curl http://localhost:8080/files/README.md
+//   curl -OJ 'http://localhost:8080/files/README.md?download=1'
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Uploaded {
+    pub name: str,
+    pub size: u64,
+    pub content_type: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UploadList {
+    pub items: Vec<Uploaded>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ErrorBody {
+    pub error: str,
+}
+
+/// Keeps the last path segment and only ASCII letters, digits, `.`, `-` and `_`; rejects `.` and
+/// `..` so an upload can never escape the upload directory.
+priv fn safe_file_name(raw: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 47u8 || b == 92u8 { start = i + 1u64 }
+    }
+    let cleaned: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in start..raw.len() {
+        let b: u8 = raw.byte(i)
+        let keep: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8 || b == 45u8 || b == 95u8
+        if keep { cleaned.push_byte(b) }
+    }
+    let name: str = std.bytes.to_str(cleaned.view_of()) ?? ""
+    if name == "." || name == ".." { "" } else { name }
+}
+
+priv fn upload_dir(c: vein.Context) -> str {
+    c.config("upload_dir") ?? "uploads"
+}
+
+/// `POST /files` (`multipart/form-data`): the `file` part is required; an optional plain `note`
+/// field is ignored by the listing. Returns the saved file's metadata.
+pub fn upload_file(mut c: vein.Context) {
+    let .Some(file) = c.form_file("file") else {
+        c.abort_with_json(400u16, ErrorBody { error: "file part is required" })
+        return
+    }
+    let name: str = safe_file_name(file.filename)
+    if name.len() == 0u64 {
+        c.abort_with_json(400u16, ErrorBody { error: "file name is required" })
+        return
+    }
+    let size: u64 = file.data.len()
+    let content_type: str = if file.content_type.len() > 0u64 { file.content_type.clone() } else { "application/octet-stream" }
+    let dest: str = "${upload_dir(c)}/$name"
+    c.save_uploaded_file(move file, dest)
+    let meta: Uploaded = Uploaded { name, size, content_type }
+    let list: UploadList = c.store_get_or("uploads", move UploadList { items: [] })
+    list.items.push(meta.clone())
+    c.store_set("uploads", list)
+    c.json(201u16, meta)
+}
+
+/// `GET /files` lists every uploaded file recorded in this server's store.
+pub fn list_files(mut c: vein.Context) {
+    let list: UploadList = c.store_get_or("uploads", move UploadList { items: [] })
+    c.json(200u16, list)
+}
+
+/// `GET /files/:name` streams the stored file inline (`Range`, `ETag`, `HEAD` and `404` come from
+/// `http.serve_file`); `?download=1` sends it as an attachment instead.
+pub fn get_file(mut c: vein.Context) {
+    let name: str = safe_file_name(c.param("name"))
+    if name.len() == 0u64 {
+        c.abort_with_json(400u16, ErrorBody { error: "invalid file name" })
+        return
+    }
+    let path: str = "${upload_dir(c)}/$name"
+    if c.query_or("download", "") == "1" {
+        c.file_attachment(path, name)
+    } else {
+        c.file(path)
+    }
+}
+
+pub fn app(dir: str) -> vein.Engine {
+    let e = vein.new()
+    e.use(vein.logger)
+    // Config is snapshotted per route at registration, so set it before registering routes.
+    e.set_config("upload_dir", dir)
+    e.get("/files", list_files)
+    e.post("/files", upload_file)
+    e.get("/files/:name", get_file)
+    e
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let dir: str = std.sys.Env.var("UPLOAD_DIR") ?? "uploads"
+        let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+        if mk is .Err(_) {
+            std.sys.Stdio.eprintln("vein uploads: cannot create $dir")
+            return 1
+        }
+        let e = app(dir)
+        let port: str = std.sys.Env.var("PORT") ?? ":8080"
+        let result: Result<(), vein.Error> = try vein.run(move e, port)
+        match result {
+            .Ok(_) => 0,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("vein uploads: $err")
+                1
+            },
+        }
+    }
+}
+

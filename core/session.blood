@@ -1,0 +1,523 @@
+/// Server-side sessions: an engine-scoped session middleware (`Engine.sessions`) stores a
+/// small string map per session in the engine's shared store, keyed by an opaque id carried in
+/// a cookie. With `SessionOptions.secret` set, the cookie is signed (tampered cookies are
+/// ignored). Handlers read and write the session through `Context.session_*`.
+///
+///     e.sessions(vein.SessionOptions { cookie_name: "app_sid", max_age_secs: 3600u64, secret: "change-me" })
+///     e.post("/login", login)   // c.session_set("user", "ada")
+///     e.get("/me", me)          // c.session_get("user")
+namespace vein
+
+/// Session middleware configuration (see `Engine.sessions`).
+@derive(std.Eq, std.Show)
+pub struct SessionOptions {
+    /// Name of the session cookie.
+    pub cookie_name: str = "vein_session",
+    /// Lifetime in seconds (`0` = browser-session cookie; the store record still expires only
+    /// when the cookie does).
+    pub max_age_secs: u64 = 86_400u64,
+    /// `Path` attribute of the session cookie.
+    pub path: str = "/",
+    /// `Domain` attribute of the session cookie (`""` omits it).
+    pub domain: str = "",
+    /// `Secure` attribute of the session cookie.
+    pub secure: bool = false,
+    /// `HttpOnly` attribute of the session cookie.
+    pub http_only: bool = true,
+    /// `SameSite` attribute of the session cookie.
+    pub same_site: SameSite = .Lax,
+    /// When non-empty, the session cookie value is signed with this secret (BLAKE3 keyed MAC)
+    /// and a tampered or foreign cookie is ignored.
+    pub secret: str = "",
+    /// Optional idle timeout in seconds (`0` disables it): a session untouched for longer is
+    /// treated as expired.
+    pub idle_timeout_secs: u64 = 0u64,
+}
+
+/// Session configuration keys stored in the route config snapshot (so group scoping works).
+priv const SESS_ENABLED: str = "vein.session.enabled";
+priv const SESS_COOKIE: str = "vein.session.cookie_name";
+priv const SESS_MAX_AGE: str = "vein.session.max_age_secs";
+priv const SESS_IDLE: str = "vein.session.idle_timeout_secs";
+priv const SESS_PATH: str = "vein.session.path";
+priv const SESS_DOMAIN: str = "vein.session.domain";
+priv const SESS_SECURE: str = "vein.session.secure";
+priv const SESS_HTTP_ONLY: str = "vein.session.http_only";
+priv const SESS_SAME_SITE: str = "vein.session.same_site";
+priv const SESS_SECRET: str = "vein.session.secret";
+
+/// Per-request Context key names (kept inside `Context.keys`, so `Context` needs no new fields).
+priv const SK_ACTIVE: str = "vein.session.active";
+priv const SK_ID: str = "vein.session.id";
+priv const SK_REC: str = "vein.session.rec";
+priv const SK_NEW: str = "vein.session.new";
+priv const SK_DIRTY: str = "vein.session.dirty";
+priv const SK_DESTROY: str = "vein.session.destroy";
+priv const SK_OLD_ID: str = "vein.session.old_id";
+
+/// Store key prefix for session records; `v.sess.<id>` holds a JSON `SessionRecord`.
+priv const SESS_STORE_PREFIX: str = "v.sess.";
+priv const SESS_COUNTER_KEY: str = "vein.session.counter";
+
+/// One `key = value` entry of a session's string map.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SessionEntry {
+    pub key: str,
+    pub value: str,
+}
+
+/// JSON-backed session record stored in the engine's shared store.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SessionRecord {
+    pub created_ms: u64,
+    pub last_ms: u64,
+    pub data: Vec<SessionEntry>,
+}
+
+/// Parsed session options for one request.
+priv struct SessionOpts {
+    cookie_name: str,
+    max_age_secs: u64,
+    idle_timeout_secs: u64,
+    path: str,
+    domain: str,
+    secure: bool,
+    http_only: bool,
+    same_site: SameSite,
+    secret: str,
+}
+
+priv fn sess_cfg_bool(v: Option<str>) -> bool {
+    match v {
+        .Some(s) => s == "1",
+        .None => false,
+    }
+}
+
+priv fn sess_cfg_u64(v: Option<str>, fallback: u64) -> u64 {
+    match v {
+        .Some(s) => try {
+            std.num.parse_u64(s)?
+        } catch {
+            std.Malformed { .. } => fallback,
+            std.Overflow { .. } => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn same_site_text(value: SameSite) -> str {
+    match value {
+        .Default => "default",
+        .Lax => "lax",
+        .Strict => "strict",
+        .None => "none",
+    }
+}
+
+priv fn same_site_parse(text: str) -> SameSite {
+    match text {
+        "strict" => .Strict,
+        "none" => .None,
+        "default" => .Default,
+        _ => .Lax,
+    }
+}
+
+priv fn session_opts_from_config(c: Context) -> Option<SessionOpts> {
+    if !sess_cfg_bool(cfg_get(c, SESS_ENABLED)) { return .None }
+    .Some(SessionOpts {
+        cookie_name: cfg_get(c, SESS_COOKIE) ?? "vein_session",
+        max_age_secs: sess_cfg_u64(cfg_get(c, SESS_MAX_AGE), 86_400u64),
+        idle_timeout_secs: sess_cfg_u64(cfg_get(c, SESS_IDLE), 0u64),
+        path: cfg_get(c, SESS_PATH) ?? "/",
+        domain: cfg_get(c, SESS_DOMAIN) ?? "",
+        secure: sess_cfg_bool(cfg_get(c, SESS_SECURE)),
+        http_only: sess_cfg_bool(cfg_get(c, SESS_HTTP_ONLY)),
+        same_site: same_site_parse(cfg_get(c, SESS_SAME_SITE) ?? "lax"),
+        secret: cfg_get(c, SESS_SECRET) ?? "",
+    })
+}
+
+/// Installs server-side session middleware on the engine's current middleware stack (so inside
+/// a `group` block it applies only to that group) with `opts`. Routes registered after this
+/// call carry the options in their config snapshot.
+///
+///     e.sessions(vein.SessionOptions { cookie_name: "sid", secret: "top-secret" })
+pub fn Engine.sessions(mut e: Engine, opts: SessionOptions) {
+    e.set_config(SESS_COOKIE, opts.cookie_name)
+    e.set_config(SESS_MAX_AGE, u64_text(opts.max_age_secs))
+    e.set_config(SESS_IDLE, u64_text(opts.idle_timeout_secs))
+    e.set_config(SESS_PATH, opts.path)
+    e.set_config(SESS_DOMAIN, opts.domain)
+    e.set_config(SESS_SECURE, if opts.secure { "1" } else { "0" })
+    e.set_config(SESS_HTTP_ONLY, if opts.http_only { "1" } else { "0" })
+    e.set_config(SESS_SAME_SITE, same_site_text(opts.same_site))
+    e.set_config(SESS_SECRET, opts.secret)
+    e.set_config(SESS_ENABLED, "1")
+    e.use(session_middleware)
+}
+
+priv fn u64_text(v: u64) -> str {
+    let out: str = ""
+    out.push_u64(v)
+    out
+}
+
+priv fn sess_store_key(id: str) -> str {
+    "$SESS_STORE_PREFIX$id"
+}
+
+priv fn sess_now_ms() -> u64 {
+    std.perf.now_ns() / 1_000_000u64
+}
+
+priv fn sess_store_get(c: Context, key: str) -> Option<str> {
+    std.sync.Shared.with_mutex<Store, Option<str>>(c.store, |mut s: Store| -> Option<str> {
+        match s.slots.get_view(key) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        }
+    })
+}
+
+priv fn sess_store_set(c: Context, key: str, value: str) {
+    std.sync.Shared.with_mutex<Store, ()>(c.store, |mut s: Store| -> () {
+        s.slots.insert(key.clone(), value.clone())
+        s.dirty = true
+    })
+}
+
+priv fn sess_store_delete(c: Context, key: str) {
+    std.sync.Shared.with_mutex<Store, ()>(c.store, |mut s: Store| -> () {
+        let _ = s.slots.remove(key)
+        s.dirty = true
+    })
+}
+
+priv fn sess_valid_id(id: str) -> bool {
+    if id.len() != 32u64 { return false }
+    for i in 0..id.len() {
+        let b: u8 = id.byte(i)
+        let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Generates a fresh 32-hex-char session id from an engine-wide counter, the monotonic clock,
+/// and the configured secret (or a constant when unsigned).
+priv fn sess_new_id(c: Context, secret: str) -> str {
+    let counter: u64 = std.sync.Shared.with_mutex<Store, u64>(c.store, |mut s: Store| -> u64 {
+        let current: u64 = match s.slots.get_view(SESS_COUNTER_KEY) {
+            .Some(v) => try {
+                std.num.parse_u64(v.to_owned())?
+            } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            },
+            .None => 0u64,
+        }
+        let next: u64 = current + 1u64
+        s.slots.insert(SESS_COUNTER_KEY.clone(), u64_text(next))
+        s.dirty = true
+        next
+    })
+    let seed: str = "${counter}|${std.perf.now_ns()}|$secret"
+    let digest: [u8; 32] = std.hash.blake3(seed)
+    let hex: str = hex_encode(digest)
+    hex[..32u64].clone()
+}
+
+priv fn sess_cookie_value(id: str, opts: SessionOpts) -> str {
+    if opts.secret.len() > 0u64 {
+        sign_cookie_value(id, opts.secret)
+    } else {
+        id.clone()
+    }
+}
+
+priv fn sess_read_id(c: Context, opts: SessionOpts) -> Option<str> {
+    let raw: Option<str> = c.cookie(opts.cookie_name)
+    let .Some(v) = raw else { return .None }
+    let id: str = if opts.secret.len() > 0u64 {
+        match verify_cookie_value(v, opts.secret) {
+            .Some(decoded) => decoded,
+            .None => return .None,
+        }
+    } else {
+        v
+    }
+    if !sess_valid_id(id) { return .None }
+    .Some(id)
+}
+
+priv fn sess_write_cookie(mut c: Context, id: str, opts: SessionOpts) {
+    let cookie: Cookie = Cookie {
+        name: opts.cookie_name.clone(),
+        value: sess_cookie_value(id, opts),
+        path: opts.path.clone(),
+        domain: opts.domain.clone(),
+        max_age_secs: opts.max_age_secs.to_i64(),
+        secure: opts.secure,
+        http_only: opts.http_only,
+        same_site: opts.same_site,
+    }
+    let _ = c.set_cookie_with(cookie)
+}
+
+priv fn sess_clear_cookie(mut c: Context, opts: SessionOpts) {
+    let cookie: Cookie = Cookie.deleted(opts.cookie_name, opts.path, opts.domain)
+    let _ = c.set_cookie_with(cookie)
+}
+
+priv fn sess_secs_to_ms(secs: u64) -> u64 {
+    let max: u64 = std.u64.MAX
+    if secs > max / 1000u64 { max } else { secs * 1000u64 }
+}
+
+priv fn sess_flag(c: Context, key: str) -> bool {
+    match c.get(key) {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+priv fn sess_record_expired(rec: SessionRecord, opts: SessionOpts, now: u64) -> bool {
+    if opts.max_age_secs > 0u64 && now > rec.created_ms {
+        let age_ms: u64 = now - rec.created_ms
+        if age_ms >= sess_secs_to_ms(opts.max_age_secs) { return true }
+    }
+    if opts.idle_timeout_secs > 0u64 && now > rec.last_ms {
+        let idle_ms: u64 = now - rec.last_ms
+        if idle_ms >= sess_secs_to_ms(opts.idle_timeout_secs) { return true }
+    }
+    false
+}
+
+/// Loads any valid existing session before the handler chain runs.
+priv fn sess_begin(mut c: Context, opts: SessionOpts) {
+    c.set(SK_ACTIVE.clone(), "1")
+    c.set(SK_NEW.clone(), "0")
+    c.set(SK_DIRTY.clone(), "0")
+    let id_opt: Option<str> = sess_read_id(c, opts)
+    let .Some(id) = id_opt else { return }
+    let key: str = sess_store_key(id)
+    let raw_opt: Option<str> = sess_store_get(c, key)
+    let .Some(raw) = raw_opt else { return }
+    let rec: SessionRecord = match try std.json.decode<SessionRecord>(raw) {
+        .Ok(v) => v,
+        .Err(_) => {
+            sess_store_delete(c, key)
+            return
+        },
+    }
+    let now: u64 = sess_now_ms()
+    if sess_record_expired(rec, opts, now) {
+        sess_store_delete(c, key)
+        return
+    }
+    c.set(SK_ID.clone(), id.clone())
+    c.set(SK_REC.clone(), std.json.encode(rec))
+}
+
+/// Decodes the working record held in `Context.keys`, or `None` when no session exists yet.
+priv fn sess_current_record(c: Context) -> Option<SessionRecord> {
+    let raw: Option<str> = c.get(SK_REC.clone())
+    let .Some(text) = raw else { return .None }
+    match try std.json.decode<SessionRecord>(text) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn sess_put_record(mut c: Context, rec: SessionRecord) {
+    c.set(SK_REC.clone(), std.json.encode(rec))
+    c.set(SK_DIRTY.clone(), "1")
+}
+
+/// Creates a fresh session (id + empty record) inside the current request when none exists.
+priv fn sess_ensure(mut c: Context, opts: SessionOpts) -> bool {
+    if c.get(SK_ACTIVE.clone()) is .None { return false }
+    if sess_flag(c, SK_DESTROY.clone()) {
+        c.set(SK_DESTROY.clone(), "0")
+    }
+    match c.get(SK_ID.clone()) {
+        .Some(_) => true,
+        .None => {
+            let now: u64 = sess_now_ms()
+            let id: str = sess_new_id(c, opts.secret)
+            c.set(SK_ID.clone(), id)
+            c.set(SK_NEW.clone(), "1")
+            c.set(SK_DIRTY.clone(), "1")
+            let rec: SessionRecord = SessionRecord { created_ms: now, last_ms: now, data: [] }
+            c.set(SK_REC.clone(), std.json.encode(rec))
+            true
+        },
+    }
+}
+
+/// Saves the working session and emits / clears the session cookie after the chain finished.
+priv fn sess_finish(mut c: Context, opts: SessionOpts) {
+    let destroyed: bool = sess_flag(c, SK_DESTROY.clone())
+    let id_opt: Option<str> = c.get(SK_ID.clone())
+    match c.get(SK_OLD_ID.clone()) {
+        .Some(old) => { sess_store_delete(c, sess_store_key(old)) },
+        .None => {},
+    }
+    if destroyed {
+        match id_opt {
+            .Some(id) => { sess_store_delete(c, sess_store_key(id)) },
+            .None => {},
+        }
+        sess_clear_cookie(mut c, opts)
+        return
+    }
+    let .Some(id) = id_opt else { return }
+    let is_new: bool = sess_flag(c, SK_NEW.clone())
+    let dirty: bool = sess_flag(c, SK_DIRTY.clone())
+    if dirty || is_new {
+        match sess_current_record(c) {
+            .Some(rec) => { sess_store_set(c, sess_store_key(id), std.json.encode(rec)) },
+            .None => {},
+        }
+    }
+    if is_new {
+        sess_write_cookie(mut c, id, opts)
+    }
+}
+
+/// Session middleware installed by `Engine.sessions`.
+priv fn session_middleware(mut c: Context) {
+    let opts_opt: Option<SessionOpts> = session_opts_from_config(c)
+    let .Some(opts) = opts_opt else {
+        c.next()
+        return
+    }
+    sess_begin(mut c, opts.clone())
+    c.next()
+    sess_finish(mut c, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Handler-facing session API
+// ---------------------------------------------------------------------------
+
+/// Whether session middleware loaded for this request (`Engine.sessions` is active on the route).
+pub fn Context.session_active(c: Context) -> bool {
+    c.get(SK_ACTIVE.clone()) is .Some(_) && session_opts_from_config(c) is .Some(_)
+}
+
+/// Current session id, or `None` before the session was created in this request.
+pub fn Context.session_id(c: Context) -> Option<str> {
+    if !c.session_active() { return .None }
+    c.get(SK_ID.clone())
+}
+
+/// Whether the current session was created (or regenerated) during this request; the cookie
+/// will be sent on the response.
+pub fn Context.session_is_new(c: Context) -> bool {
+    sess_flag(c, SK_NEW.clone()) && !sess_flag(c, SK_DESTROY.clone())
+}
+
+/// Value stored under `key` in the current session, or `None`.
+pub fn Context.session_get(c: Context, key: str) -> Option<str> {
+    if !c.session_active() { return .None }
+    let rec_opt: Option<SessionRecord> = sess_current_record(c)
+    let .Some(rec) = rec_opt else { return .None }
+    for e in rec.data {
+        if e.key == key { return .Some(e.value.clone()) }
+    }
+    .None
+}
+
+/// Stores `value` under `key` in the current session, creating the session (and its cookie) if
+/// needed.
+pub fn Context.session_set(mut c: Context, key: str, value: str) {
+    let .Some(opts) = session_opts_from_config(c) else { return }
+    if !sess_ensure(mut c, opts.clone()) { return }
+    let now: u64 = sess_now_ms()
+    let rec: SessionRecord = match sess_current_record(c) {
+        .Some(r) => r,
+        .None => SessionRecord { created_ms: now, last_ms: now, data: [] },
+    }
+    rec.last_ms = now
+    let found: bool = for i in 0..rec.data.len() {
+        if rec.data[i].key == key {
+            rec.data[i].value = value.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        rec.data.push(SessionEntry { key: key.clone(), value: value.clone() })
+    }
+    sess_put_record(mut c, rec)
+}
+
+/// Removes `key` from the current session (no-op when absent or no session exists).
+pub fn Context.session_remove(mut c: Context, key: str) {
+    if !c.session_active() || c.get(SK_ID.clone()) is .None { return }
+    match sess_current_record(c) {
+        .Some(rec) => {
+            let created: u64 = rec.created_ms
+            let data: Vec<SessionEntry> = keep_entries(rec.data, key)
+            let next: SessionRecord = SessionRecord { created_ms: created, last_ms: sess_now_ms(), data }
+            sess_put_record(mut c, next)
+        },
+        .None => {},
+    }
+}
+
+priv fn keep_entries(entries: Vec<SessionEntry>, drop_key: str) -> Vec<SessionEntry> {
+    let out: Vec<SessionEntry> = []
+    for e in entries {
+        if e.key != drop_key { out.push(e.clone()) }
+    }
+    out
+}
+
+/// Removes every entry from the current session (the session and its id remain).
+pub fn Context.session_clear(mut c: Context) {
+    if !c.session_active() || c.get(SK_ID.clone()) is .None { return }
+    match sess_current_record(c) {
+        .Some(rec) => {
+            let next: SessionRecord = SessionRecord { created_ms: rec.created_ms, last_ms: sess_now_ms(), data: [] }
+            sess_put_record(mut c, next)
+        },
+        .None => {},
+    }
+}
+
+/// Replaces the current session id with a fresh one (keeping its data) and queues a new cookie;
+/// the old id is invalidated when the request finishes. Use it after login / privilege changes
+/// to prevent session fixation. No-op when no session exists yet.
+pub fn Context.session_regenerate(mut c: Context) {
+    let .Some(opts) = session_opts_from_config(c) else { return }
+    let .Some(old_id) = c.get(SK_ID.clone()) else { return }
+    let rec_opt: Option<SessionRecord> = sess_current_record(c)
+    let rec: SessionRecord = match rec_opt {
+        .Some(r) => r,
+        .None => SessionRecord { created_ms: sess_now_ms(), last_ms: sess_now_ms(), data: [] },
+    }
+    if sess_flag(c, SK_NEW.clone()) && c.get(SK_OLD_ID.clone()) is .None {
+        // The session was created during this request and not yet sent: rotating is enough.
+        let id: str = sess_new_id(c, opts.secret)
+        c.set(SK_ID.clone(), id)
+    } else {
+        c.set(SK_OLD_ID.clone(), old_id)
+        let id: str = sess_new_id(c, opts.secret)
+        c.set(SK_ID.clone(), id)
+    }
+    c.set(SK_NEW.clone(), "1")
+    let next: SessionRecord = SessionRecord { created_ms: rec.created_ms, last_ms: sess_now_ms(), data: rec.data }
+    sess_put_record(mut c, next)
+}
+
+/// Destroys the current session: its stored data is removed and the cookie is cleared with
+/// `Max-Age=0` on the response. Later `session_set` calls in the same request start a new one.
+pub fn Context.session_destroy(mut c: Context) {
+    if !c.session_active() { return }
+    c.set(SK_DESTROY.clone(), "1")
+}

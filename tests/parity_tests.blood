@@ -1,0 +1,237 @@
+namespace vein.tests
+
+// Content negotiation, signed-cookie key rotation, env config overlay, named-route validation.
+
+pub fn pr_negotiate(mut c: vein.Context) {
+    let kind: str = c.negotiate(["application/json", "text/html", "text/plain"]) ?? "none"
+    let json_ok: bool = c.accepts("application/json")
+    let is_json: bool = c.content_type_is("application/json")
+    c.string(200u16, "$kind|$json_ok|$is_json")
+}
+
+test "Accept negotiation honors q-values, wildcards and content_type_is" {
+    let e = vein.new()
+    e.post("/neg", pr_negotiate)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let plain = vein.request("POST", "/neg",
+            headers: "Accept: text/html;q=0.5, type-not;q=0.1, application/json;q=0.9\r\nContent-Type: application/json; charset=utf-8",
+            body: "{}")
+        assert plain.status == 200
+        assert plain.text() == "application/json|true|true"
+
+        let text = vein.request("POST", "/neg",
+            headers: "Accept: text/plain;q=0.9, application/json;q=0.5",
+            body: "{}")
+        assert text.text().starts_with("text/plain|")
+
+        let wild = vein.request("POST", "/neg",
+            headers: "Accept: text/*",
+            body: "{}")
+        assert wild.text().starts_with("text/html|")
+
+        let rejected = vein.request("POST", "/neg",
+            headers: "Accept: application/json;q=0",
+            body: "{}")
+        assert rejected.text().starts_with("none|false|")
+
+        let no_hdr = vein.request("POST", "/neg", body: "{}")
+        assert no_hdr.text().starts_with("application/json|true|false")
+    }
+}
+
+pub fn pr_cookie_ring_read(mut c: vein.Context) {
+    let secrets: [str] = ["new-secret", "old-secret"]
+    let value: str = c.cookie_signed_ring("session", secrets) ?? "missing"
+    c.string(200u16, value)
+}
+
+pub fn pr_cookie_ring_write(mut c: vein.Context) {
+    let secrets: [str] = ["new-secret", "old-secret"]
+    c.set_cookie_signed_ring("session", "fresh", secrets, 3600u64, true)
+    c.string(200u16, "set")
+}
+
+test "signed cookie key ring verifies current and previous keys" {
+    let e = vein.new()
+    e.get("/r", pr_cookie_ring_read)
+    e.get("/w", pr_cookie_ring_write)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let legacy: str = vein.sign_cookie_value("legacy-user", "old-secret")
+        let r1 = vein.request("GET", "/r", headers: "Cookie: session=$legacy")
+        assert r1.status == 200
+        assert r1.text() == "legacy-user"
+
+        let current: str = vein.sign_cookie_value("current-user", "new-secret")
+        let r2 = vein.request("GET", "/r", headers: "Cookie: session=$current")
+        assert r2.text() == "current-user"
+
+        let foreign: str = vein.sign_cookie_value("evil", "other-secret")
+        let r3 = vein.request("GET", "/r", headers: "Cookie: session=$foreign")
+        assert r3.text() == "missing"
+
+        let w = vein.get("/w")
+        assert w.status == 200
+        match w.header("Set-Cookie") {
+            .Some(sc) => {
+                assert sc.starts_with("session=")
+                assert sc.contains("HttpOnly")
+                assert sc.contains("Secure")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+pub fn pr_private_read(mut c: vein.Context) {
+    let secrets: [str] = ["new-secret", "old-secret"]
+    let value: str = c.cookie_private_ring("priv", secrets) ?? "missing"
+    c.string(200u16, value)
+}
+
+pub fn pr_private_write(mut c: vein.Context) {
+    let secrets: [str] = ["new-secret", "old-secret"]
+    c.set_cookie_private_ring("priv", "private-value", secrets, 3600u64, true)
+    c.string(200u16, "set")
+}
+
+test "private cookies encrypt, decrypt, rotate and reject tampering" {
+    let e = vein.new()
+    e.get("/pr", pr_private_read)
+    e.get("/pw", pr_private_write)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        // Old-key encrypted cookie is still accepted by the new ring.
+        let n: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+        let .Some(old_ct) = vein.seal_cookie_value("legacy-private", "old-secret", n) else { assert false; return }
+        let old_read = vein.request("GET", "/pr", headers: "Cookie: priv=$old_ct")
+        assert old_read.status == 200
+        assert old_read.text() == "legacy-private"
+
+        // Never leaks plaintext or accepts another secret's ciphertext.
+        let foreign: str = vein.seal_cookie_value("evil", "other-secret", n) ?? ""
+        let foreign_read = vein.request("GET", "/pr", headers: "Cookie: priv=$foreign")
+        assert foreign_read.text() == "missing"
+
+        // Set + read round-trip with generated unique nonces.
+        let w = vein.get("/pw")
+        assert w.status == 200
+        let .Some(sc) = w.header("Set-Cookie") else { assert false; return }
+        assert sc.starts_with("priv=")
+        assert !sc.contains("private-value")
+        assert sc.contains("HttpOnly")
+        assert sc.contains("Secure")
+        let semi: u64 = sc.find(";") ?? sc.len()
+        let pair: str = sc[..semi].clone()
+        let round = vein.request("GET", "/pr", headers: "Cookie: $pair")
+        assert round.status == 200
+        assert round.text() == "private-value"
+
+        // Tampering with the ciphertext fails authentication.
+        let tampered: str = pair.clone()
+        let last: u64 = tampered.len() - 1u64
+        let ch: u8 = tampered.byte(last)
+        let flipped: str = tampered[..last].clone()
+        flipped.push_byte(if ch == '0' { '1' } else { '0' })
+        let bad = vein.request("GET", "/pr", headers: "Cookie: $flipped")
+        assert bad.text() == "missing"
+
+        // Two writes use distinct nonces even for the same plaintext.
+        let w2 = vein.get("/pw")
+        let sc2: str = w2.header("Set-Cookie") ?? ""
+        let semi2: u64 = sc2.find(";") ?? sc2.len()
+        assert sc2[..semi2].clone() != pair
+    }
+}
+
+pub fn pr_bearer(mut c: vein.Context) {
+    let .Some(b) = c.extract<vein.BearerToken>() else { return }
+    c.string(200u16, "bearer:${b.token}")
+}
+
+pub fn pr_basic_extract(mut c: vein.Context) {
+    let .Some(b) = c.extract<vein.BasicCredentials>() else { return }
+    c.string(200u16, "${b.user}:${b.password}")
+}
+
+pub fn pr_typed_headers(mut c: vein.Context) {
+    let .Some(host) = c.extract<vein.HostHeader>() else { return }
+    let .Some(accept) = c.extract<vein.AcceptHeader>() else { return }
+    let .Some(ct) = c.extract<vein.ContentTypeHeader>() else { return }
+    c.string(200u16, "${host.value}|${accept.value}|${ct.value}")
+}
+
+test "typed header extractors: Bearer, Basic credentials, Host/Accept/ContentType" {
+    let e = vein.new()
+    e.get("/bearer", pr_bearer)
+    e.get("/basic", pr_basic_extract)
+    e.post("/hdr", pr_typed_headers)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let b = vein.request("GET", "/bearer", headers: "Authorization: Bearer tok-123")
+        assert b.status == 200
+        assert b.text() == "bearer:tok-123"
+        let b0 = vein.get("/bearer")
+        assert b0.status == 401
+        assert b0.header("WWW-Authenticate") == .Some("Bearer")
+        let b1 = vein.request("GET", "/bearer", headers: "Authorization: Bearer   ")
+        assert b1.status == 401
+        assert b1.text() == r#"{"error":"invalid bearer token"}"#
+
+        // Base64 of "ada:s3cret"
+        let okb = vein.request("GET", "/basic", headers: "Authorization: Basic YWRhOnMzY3JldA==")
+        assert okb.status == 200
+        assert okb.text() == "ada:s3cret"
+        let badb = vein.request("GET", "/basic", headers: "Authorization: Basic bm9jb2xvbg==")
+        assert badb.status == 401
+        assert badb.header("WWW-Authenticate") == .Some("Basic realm=\"Restricted\"")
+
+        let hdr = vein.request("POST", "/hdr",
+            headers: "Host: example.test\r\nAccept: application/json\r\nContent-Type: application/json; charset=utf-8",
+            body: "{}")
+        assert hdr.status == 200
+        assert hdr.text() == "example.test|application/json|application/json"
+        let hdr_missing = vein.request("POST", "/hdr", headers: "Host: example.test", body: "{}")
+        assert hdr_missing.status == 400
+        assert hdr_missing.text() == r#"{"error":"missing Accept header"}"#
+    }
+}
+
+test "env config overlay maps VEIN_* variables onto server settings" {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("VEIN_MAX_BODY", "54321"),
+        ("VEIN_MAX_CONNS", "128"),
+        ("VEIN_DRAIN_MS", "1500"),
+        ("VEIN_QUEUE_AT_CAP", "true"),
+        ("VEIN_METHOD_NOT_ALLOWED", "yes"),
+        ("VEIN_TICK_MS", "250"),
+        ("VEIN_WS_MAX_MESSAGE", "2048"),
+    ])?
+    let e = vein.new()
+    provide { std.sys.Env.Fixed(move map) } {
+        e.apply_env_config()
+    }
+    let sc = e.server_config()
+    assert sc.max_body == 54321u64
+    assert sc.max_conns == 128u64
+    assert sc.drain_ms == 1500u64
+    assert sc.queue_at_cap == true
+    assert sc.tick_ms == .Some(250u64)
+    assert vein.Engine.method_not_allowed_enabled(e)
+    e.close()
+}
+
+test "validate_named_routes rejects duplicate names and accepts unique ones" {
+    let ok_engine = vein.new()
+    ok_engine.get_named("a", "/a", pr_negotiate)
+    ok_engine.get_named("b", "/b", pr_negotiate)
+    assert ok_engine.validate_named_routes() is .Ok(_)
+    ok_engine.close()
+
+    let dup = vein.new()
+    dup.get_named("a", "/a", pr_negotiate)
+    dup.get_named("a", "/b", pr_negotiate)
+    let res = dup.validate_named_routes()
+    assert res is .Err(_)
+    dup.close()
+}
+
+
+

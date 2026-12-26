@@ -1,0 +1,174 @@
+namespace vein.tests
+
+// Shared state store, keys, binding variants, errors, and method coverage.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Todo {
+    pub id: u64,
+    pub title: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TodoList {
+    pub items: Vec<Todo>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct NewTodo {
+    pub title: str,
+}
+
+pub fn todo_create(mut c: vein.Context) {
+    let .Some(input) = c.bind_json<NewTodo>() else { return }
+    let list: TodoList = c.store_get_or("todos", move TodoList { items: [] })
+    let todo: Todo = Todo { id: list.items.len() + 1u64, title: input.title.clone() }
+    list.items.push(todo.clone())
+    c.store_set("todos", list)
+    c.json(201u16, todo)
+}
+
+pub fn todo_list(mut c: vein.Context) {
+    let list: TodoList = c.store_get_or("todos", move TodoList { items: [] })
+    c.json(200u16, list)
+}
+
+pub fn todo_get(mut c: vein.Context) {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(c.param("id"))?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(id) = parsed else {
+        c.string(400u16, "bad id")
+        return
+    }
+    let list: TodoList = c.store_get_or("todos", move TodoList { items: [] })
+    for item in list.items {
+        if item.id == id {
+            c.json(200u16, item.clone())
+            return
+        }
+    }
+    c.json(404u16, Message { message: "todo not found" })
+}
+
+pub fn todo_reset(mut c: vein.Context) {
+    c.store_delete("todos")
+    c.no_content()
+}
+
+pub fn h_counter(mut c: vein.Context) {
+    c.set_u64("hits", 41u64)
+    let next: u64 = (c.get_u64("hits") ?? 0u64) + 1u64
+    let out: str = ""
+    out.push_u64(next)
+    c.string(200u16, out)
+}
+
+pub fn h_should_bind(mut c: vein.Context) {
+    match c.should_bind_json<NewTodo>() {
+        .Some(v) => c.json(200u16, v),
+        .None => c.string(422u16, "unprocessable"),
+    }
+}
+
+pub fn mw_error_report(mut c: vein.Context) {
+    c.next()
+    let n: u64 = c.error_count()
+    let out: str = ""
+    out.push_u64(n)
+    c.header_set("X-Errors", out)
+}
+
+pub fn h_abort_error(mut c: vein.Context) {
+    c.error("first")
+    c.abort_with_error(403u16, "forbidden")
+}
+
+pub fn h_any(mut c: vein.Context) {
+    c.string(200u16, c.method_name())
+}
+
+test "state store persists across requests on one engine" {
+    let e = vein.new()
+    e.post("/todos", todo_create)
+    e.get("/todos", todo_list)
+    e.get("/todos/:id", todo_get)
+    e.delete("/todos", todo_reset)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/todos").text() == r#"{"items":[]}"#
+        let c1 = vein.post_json("/todos", r#"{"title":"write tests"}"#)
+        assert c1.status == 201
+        assert c1.text() == r#"{"id":1,"title":"write tests"}"#
+        let c2 = vein.post_json("/todos", r#"{"title":"ship it"}"#)
+        assert c2.text() == r#"{"id":2,"title":"ship it"}"#
+        assert vein.get("/todos").text() == r#"{"items":[{"id":1,"title":"write tests"},{"id":2,"title":"ship it"}]}"#
+        assert vein.get("/todos/2").text() == r#"{"id":2,"title":"ship it"}"#
+        let missing = vein.get("/todos/9")
+        assert missing.status == 404
+        assert missing.text() == r#"{"message":"todo not found"}"#
+        let d = vein.request("DELETE", "/todos")
+        assert d.status == 204
+        assert vein.get("/todos").text() == r#"{"items":[]}"#
+    }
+}
+
+test "per-request u64 keys" {
+    let e = vein.new()
+    e.get("/hit", h_counter)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/hit").text() == "42"
+        assert vein.get("/hit").text() == "42"
+    }
+}
+
+test "should_bind_json does not abort on failure" {
+    let e = vein.new()
+    e.post("/bind", h_should_bind)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let bad = vein.post_json("/bind", "not json")
+        assert bad.status == 422
+        assert bad.text() == "unprocessable"
+        let good = vein.post_json("/bind", r#"{"title":"ok"}"#)
+        assert good.status == 200
+        assert good.text() == r#"{"title":"ok"}"#
+    }
+}
+
+test "errors are recorded and abort_with_error stops the chain" {
+    let e = vein.new()
+    e.use(mw_error_report)
+    e.handle("GET", "/err", [h_abort_error, mw_never])
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/err")
+        assert r.status == 403
+        assert r.text() == ""
+        assert r.header("X-Errors") == .Some("2")
+    }
+}
+
+test "any registers every standard method and HEAD falls back to GET" {
+    let e = vein.new()
+    e.any("/any", h_any)
+    e.get("/head", t_ping)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.request("GET", "/any").text() == "GET"
+        assert vein.request("POST", "/any").text() == "POST"
+        assert vein.request("PUT", "/any").text() == "PUT"
+        assert vein.request("PATCH", "/any").text() == "PATCH"
+        assert vein.request("DELETE", "/any").text() == "DELETE"
+        assert vein.request("OPTIONS", "/any").text() == "OPTIONS"
+        let h = vein.request("HEAD", "/any")
+        assert h.status == 200
+        let h2 = vein.request("HEAD", "/head")
+        assert h2.status == 200
+    }
+}
+
+test "an engine that is never served can be closed" {
+    let e = vein.new()
+    e.get("/x", t_ping)
+    assert e.route_count() == 1
+    vein.close(move e)
+}

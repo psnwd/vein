@@ -1,0 +1,142 @@
+namespace vein.tests
+
+// Streaming multipart uploads to disk (`Context.save_uploads` / UploadConfig).
+
+pub fn us_selected(mut c: vein.Context) {
+    let fields: Vec<str> = ["avatar", "doc"]
+    c.save_uploads(201u16, vein.UploadConfig {
+        dir: "/uploads",
+        fields,
+        max_file_bytes: 0u64,
+        keep_filenames: true,
+        prefix: "u-",
+    })
+}
+
+pub fn us_limited(mut c: vein.Context) {
+    c.save_uploads(200u16, vein.UploadConfig { dir: "/limited", max_file_bytes: 16u64 })
+}
+
+pub fn us_all(mut c: vein.Context) {
+    c.save_uploads(200u16, vein.UploadConfig { dir: "/all" })
+}
+
+pub fn us_generated(mut c: vein.Context) {
+    c.save_uploads(200u16, vein.UploadConfig { dir: "/gen", keep_filenames: false })
+}
+
+pub fn us_auth_upload(mut c: vein.Context) {
+    c.save_uploads(201u16, vein.UploadConfig { dir: "/uploads" })
+}
+
+test "uploads stream: selected fields, sanitized names, de-duplication and metadata" {
+    let e = vein.new()
+    e.post("/upload", us_selected)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let body = "--B\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nignored text\r\n--B\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"../../evil name.txt\"\r\nContent-Type: text/plain\r\n\r\nabc\r\n--B\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"report.txt\"\r\n\r\n12345\r\n--B\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"report.txt\"\r\n\r\nxyz\r\n--B\r\nContent-Disposition: form-data; name=\"ignored\"; filename=\"skip.bin\"\r\n\r\nzz\r\n--B--\r\n"
+        let r = vein.request("POST", "/upload", headers: "Content-Type: multipart/form-data; boundary=B", body: body)
+        assert r.status == 201
+        assert r.header("Content-Type") == .Some("application/json; charset=utf-8")
+        let .Some(batch) = r.json<vein.UploadBatch>() else { assert false; return }
+        assert batch.files.len() == 3u64
+        let f0 = batch.files[0]
+        assert f0.field == "avatar" && f0.filename == "u-evil_name.txt"
+        assert f0.path == "/uploads/u-evil_name.txt" && f0.content_type == "text/plain" && f0.size == 3u64
+        let f1 = batch.files[1]
+        assert f1.field == "doc" && f1.filename == "u-report.txt" && f1.path == "/uploads/u-report.txt"
+        assert f1.content_type == "" && f1.size == 5u64
+        let f2 = batch.files[2]
+        assert f2.field == "doc" && f2.filename == "u-report-1.txt" && f2.size == 3u64
+
+        assert (std.sys.Fs.read_text("/uploads/u-evil_name.txt") ?? "") == "abc"
+        assert (std.sys.Fs.read_text("/uploads/u-report.txt") ?? "") == "12345"
+        assert (std.sys.Fs.read_text("/uploads/u-report-1.txt") ?? "") == "xyz"
+        assert !(std.sys.Fs.exists("/uploads/u-skip.bin") ?? true)
+        // No temp files left behind.
+        assert !(std.sys.Fs.exists("/uploads/u-report.txt.veinpart") ?? true)
+    }
+}
+
+test "uploads stream: per-file limit answers 413 and removes already written files" {
+    let e = vein.new()
+    e.post("/limited", us_limited)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        // First file fits, second exceeds 16 bytes -> whole batch fails and the first is removed.
+        let body = "--B\r\nContent-Disposition: form-data; name=\"a\"; filename=\"ok.txt\"\r\n\r\n0123456789\r\n--B\r\nContent-Disposition: form-data; name=\"b\"; filename=\"big.txt\"\r\n\r\n0123456789abcdefX\r\n--B--\r\n"
+        let r = vein.request("POST", "/limited", headers: "Content-Type: multipart/form-data; boundary=B", body: body)
+        assert r.status == 413
+        assert r.text() == "uploaded file too large"
+        assert !(std.sys.Fs.exists("/limited/ok.txt") ?? true)
+        assert !(std.sys.Fs.exists("/limited/big.txt") ?? true)
+
+        // Exactly at the limit succeeds.
+        let ok_body = "--B\r\nContent-Disposition: form-data; name=\"a\"; filename=\"exact.txt\"\r\n\r\n0123456789abcdef\r\n--B--\r\n"
+        let ok = vein.request("POST", "/limited", headers: "Content-Type: multipart/form-data; boundary=B", body: ok_body)
+        assert ok.status == 200
+        let .Some(batch) = ok.json<vein.UploadBatch>() else { assert false; return }
+        assert batch.files.len() == 1u64 && batch.files[0].size == 16u64
+        assert (std.sys.Fs.read_text("/limited/exact.txt") ?? "") == "0123456789abcdef"
+    }
+}
+
+test "uploads stream: malformed or non-multipart bodies answer 400" {
+    let e = vein.new()
+    e.post("/all", us_all)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let non = vein.request("POST", "/all", headers: "Content-Type: text/plain", body: "hello")
+        assert non.status == 400 && non.text() == "invalid multipart body"
+        let nob = vein.request("POST", "/all", headers: "Content-Type: multipart/form-data", body: "--B--\r\n")
+        assert nob.status == 400 && nob.text() == "invalid multipart body"
+        let trunc = vein.request("POST", "/all", headers: "Content-Type: multipart/form-data; boundary=B",
+            body: "--B\r\nContent-Disposition: form-data; name=\"a\"; filename=\"x.txt\"\r\n\r\ntruncated without boundary")
+        assert trunc.status == 400 && trunc.text() == "invalid multipart body"
+        assert !(std.sys.Fs.exists("/all/x.txt") ?? true)
+    }
+}
+
+test "uploads stream: middleware abort prevents disk writes and generated/large files work" {
+    let e = vein.new()
+    e.group("/private") { mut g =>
+        g.basic_auth("admin", "s3cret")
+        g.post("/upload", us_auth_upload)
+    }
+    e.post("/gen", us_generated)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let body = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"auth.txt\"\r\n\r\nsecret\r\n--B--\r\n"
+        let denied = vein.request("POST", "/private/upload", headers: "Content-Type: multipart/form-data; boundary=B", body: body.clone())
+        assert denied.status == 401
+        assert !(std.sys.Fs.exists("/uploads/auth.txt") ?? true)
+        let allowed = vein.request("POST", "/private/upload",
+            headers: "Content-Type: multipart/form-data; boundary=B\r\nAuthorization: Basic YWRtaW46czNjcmV0", body: body)
+        assert allowed.status == 201
+        assert (std.sys.Fs.read_text("/uploads/auth.txt") ?? "") == "secret"
+
+        // Generated name + a payload spanning several 64 KiB write chunks.
+        let big: str = ""
+        for _i in 0..15_000u64 { big.push("0123456789") }
+        let big_body = "--B\r\nContent-Disposition: form-data; name=\"blob\"; filename=\"original.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n$big\r\n--B--\r\n"
+        let r = vein.request("POST", "/gen", headers: "Content-Type: multipart/form-data; boundary=B", body: big_body)
+        assert r.status == 200
+        let .Some(batch) = r.json<vein.UploadBatch>() else { assert false; return }
+        assert batch.files.len() == 1u64
+        assert batch.files[0].filename == "upload-1.bin" && batch.files[0].path == "/gen/upload-1.bin"
+        assert batch.files[0].size == 150_000u64
+        let saved: str = std.sys.Fs.read_text("/gen/upload-1.bin") ?? ""
+        assert saved.len() == 150_000u64 && saved == big
+    }
+}
+
+test "uploads stream: Exchange layer also processes queued uploads" {
+    let e = vein.new()
+    e.post("/upload", us_selected)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Net.Live, std.sys.Clock.Live, http.SseHub.None, vein.VeinExchange(move e) } {
+        let body = "--B\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"ex.txt\"\r\n\r\nhello\r\n--B--\r\n"
+        let r = vein.xrequest("POST", "/upload",
+            headers: "Content-Type: multipart/form-data; boundary=B", body: body)
+        assert r.status == 201
+        let .Some(batch) = r.json<vein.UploadBatch>() else { assert false; return }
+        assert batch.files.len() == 1u64
+        assert batch.files[0].filename == "u-ex.txt" && batch.files[0].size == 5u64
+        assert (std.sys.Fs.read_text("/uploads/u-ex.txt") ?? "") == "hello"
+    }
+}

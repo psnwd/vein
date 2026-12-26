@@ -1,0 +1,522 @@
+namespace vein
+
+// WebSocket handshake head and blocking session loop, exercised over a loopback TCP pair.
+// These are low-level frame-codec and driver tests that drive raw sockets directly; tests
+// against a routed vein server should use the live helpers (`vein.live_serve_exchange` +
+// `ws_dial`/`ws_*`, `sse_*`) shown in tests/live_testkit_tests.blood and `server/testkit.blood`.
+
+test "websocket: accept head derives Sec-WebSocket-Accept from the client key" {
+    let head_opt: Option<http.ResponseHead> = ws_accept_head("dGhlIHNhbXBsZSBub25jZQ==")
+    let .Some(head) = head_opt else { assert false; return }
+    assert head.status == 101u16
+    assert head.headers.get("Upgrade") == .Some("websocket")
+    assert head.headers.get("Connection") == .Some("Upgrade")
+    assert head.headers.get("Sec-WebSocket-Accept") == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert head.headers.get("Sec-WebSocket-Protocol") is .None
+    assert ws_accept_head("not-a-key") is .None
+    assert ws_accept_head("") is .None
+    // Subprotocol selection: only offered protocols are accepted, the first configured match wins.
+    let sub_opt: Option<http.ResponseHead> = ws_accept_head("dGhlIHNhbXBsZSBub25jZQ==", "chat.v1")
+    let .Some(sub) = sub_opt else { assert false; return }
+    assert sub.headers.get("Sec-WebSocket-Protocol") == .Some("chat.v1")
+    assert select_subprotocol("other, chat.v1, more", "chat.v1") == "chat.v1"
+    assert select_subprotocol("other,more", "chat.v1") == ""
+    assert select_subprotocol("", "chat.v1") == ""
+    assert select_subprotocol("chat.v1", "") == ""
+    assert select_subprotocol("chat.v1", "chat.v2") == ""
+}
+
+priv fn wlt_on_close(mut ws: WsConn) {
+    if ws.kind() is .Close {
+        ws.store_set<u64>("closed_with", ws.close_code().to_u64())
+        ws.store_set<str>("closed_reason", ws.close_reason())
+    }
+}
+
+/// Connects, sends a client close frame with code 1001, and expects the server's close reply.
+priv fn wlt_client_close(port: u16) -> bool needs { std.sys.Net } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = fd_opt else { return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let payload: [u8] = b"\x03\xe9going away"
+    if !wlt_send_masked(fd, 0x8u8, payload) { return false }
+    let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    let close_opt: Option<http.WsFrame> = wlt_read_frame(fd, mut inbox)
+    let .Some(cf) = close_opt else { return false }
+    cf.opcode == 0x8u8
+}
+
+/// Connects, sends a text message larger than the configured limit, and expects close 1009.
+priv fn wlt_client_too_big(port: u16) -> bool needs { std.sys.Net } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = fd_opt else { return false }
+    defer std.sys.Net.close_quiet(move fd)
+    if !wlt_send_masked(fd, 0x1u8, b"hello") { return false }
+    let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    let close_opt: Option<http.WsFrame> = wlt_read_frame(fd, mut inbox)
+    let .Some(cf) = close_opt else { return false }
+    if cf.opcode != 0x8u8 { return false }
+    let p: [u8] = cf.payload.view_of()
+    if p.len < 2u64 { return false }
+    let code: u16 = (p[0].to_u16() << 8u8) | p[1].to_u16()
+    code == 1009u16
+}
+
+test "websocket: client-initiated close delivers a Close event with code and reason" {
+    provide { std.sys.Net.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let store: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex<Store>(Store { slots: Map.new() })
+        defer std.sync.Shared.release_mutex<Store>(move store)
+        let listener: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let ok: bool = scope {
+            let t_cli = fork { wlt_client_close(port) }
+            let srv_ok: bool = match try std.sys.Net.accept(listener) {
+                .Ok(srv_fd) => {
+                    let info: WsOpenInfo = WsOpenInfo { path_str: "/ws", pattern: "/ws" }
+                    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+                    run_ws_session(move srv_fd, move empty, wlt_on_close, move info, store)
+                    true
+                },
+                .Err(_) => false,
+            }
+            let cli_ok: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => false,
+            }
+            srv_ok && cli_ok
+        }
+        assert ok
+        let code: u64 = std.sync.Shared.with_mutex<Store, u64>(store, |mut s: Store| -> u64 {
+            match s.slots.get_view("closed_with") {
+                .Some(v) => if v == "1001" { 1001u64 } else { 0u64 },
+                .None => 0u64,
+            }
+        })
+        let reason: str = std.sync.Shared.with_mutex<Store, str>(store, |mut s: Store| -> str {
+            match s.slots.get_view("closed_reason") {
+                .Some(v) => v.to_owned(),
+                .None => "",
+            }
+        })
+        assert code == 1001u64
+        assert reason == "\"going away\""
+    }
+}
+
+test "websocket: messages above the configured limit close with 1009" {
+    provide { std.sys.Net.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let store: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex<Store>(Store { slots: Map.new() })
+        defer std.sync.Shared.release_mutex<Store>(move store)
+        let listener: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let ok: bool = scope {
+            let t_cli = fork { wlt_client_too_big(port) }
+            let srv_ok: bool = match try std.sys.Net.accept(listener) {
+                .Ok(srv_fd) => {
+                    let info: WsOpenInfo = WsOpenInfo { path_str: "/ws", pattern: "/ws", max_message: 4u64 }
+                    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+                    run_ws_session(move srv_fd, move empty, wlt_on_close, move info, store)
+                    true
+                },
+                .Err(_) => false,
+            }
+            let cli_ok: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => false,
+            }
+            srv_ok && cli_ok
+        }
+        assert ok
+    }
+}
+
+priv fn wlt_echo(mut ws: WsConn) {
+    if ws.kind() is .Open {
+        let room: str = ws.param("room")
+        let user: str = ws.must_key("user")
+        ws.send_text("welcome:$room:$user")
+    } else if ws.kind() is .Text {
+        let t: str = ws.text()
+        if t == "bye" {
+            ws.send_text("goodbye")
+            ws.close(1000u16, "done")
+        } else if t == "store" {
+            ws.store_set<u64>("hits", 7u64)
+            let n: u64 = ws.store_get<u64>("hits") ?? 0u64
+            ws.send_text("hits:$n")
+        } else {
+            ws.send_text("echo:$t")
+        }
+    } else if ws.kind() is .Binary {
+        let d: [u8] = ws.data()
+        let n: u64 = d.len
+        ws.send_text("bin:$n")
+    }
+}
+
+priv fn wlt_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?
+    let server: std.os.Fd = match try std.sys.Net.accept(listener) {
+        .Ok(fd) => move fd,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move client)
+            fail err
+        },
+    }
+    (move server, move client)
+}
+
+priv fn wlt_read_frame(fd: std.os.Fd, mut inbox: std.bytes.Bytes) -> Option<http.WsFrame> needs { std.sys.Net } {
+    loop {
+        match http.ws_decode_frame(inbox.view_of(), 1_048_576u64) {
+            .Frame { frame, consumed } => {
+                if consumed < inbox.len() {
+                    let rest: Vec<u8> = []
+                    rest.push_bytes(inbox.view_range(consumed, inbox.len()))
+                    inbox.clear()
+                    inbox.push_bytes(rest.view_of())
+                } else {
+                    inbox.clear()
+                }
+                return .Some(frame)
+            },
+            .Incomplete => {
+                let n: u64 = match try std.sys.Net.recv_upto(fd, mut inbox, 4096u64) {
+                    .Ok(v) => v,
+                    .Err(_) => 0u64,
+                }
+                if n == 0u64 { return .None }
+            },
+            _ => return .None,
+        }
+    }
+}
+
+priv fn wlt_send_masked(fd: std.os.Fd, opcode: u8, payload: [u8]) -> bool needs { std.sys.Net } {
+    let frame: std.bytes.Bytes = http.ws_encode_frame(true, opcode, payload, Option.Some([5u8, 6u8, 7u8, 8u8]))
+    match try std.sys.Net.send(fd, frame.view_of()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn wlt_text(frame: http.WsFrame) -> str {
+    std.bytes.to_str(frame.payload.view_of()) ?? ""
+}
+
+/// Client half of the WebSocket session conversation (the server side runs `run_ws_session`).
+priv fn wlt_client(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    let open_opt: Option<http.WsFrame> = wlt_read_frame(fd, mut inbox)
+    let .Some(f1) = open_opt else { return false }
+    if f1.opcode != 1u8 || wlt_text(f1) != "welcome:room1:admin" { return false }
+    if !wlt_send_masked(fd, 1u8, b"hello") { return false }
+    let echo_opt: Option<http.WsFrame> = wlt_read_frame(fd, mut inbox)
+    let .Some(f2) = echo_opt else { return false }
+    if f2.opcode != 1u8 || wlt_text(f2) != "echo:hello" { return false }
+    if !wlt_send_masked(fd, 2u8, b"\x01\x02\x03") { return false }
+    let bin_opt: Option<http.WsFrame> = wlt_read_frame(fd, mut inbox)
+    let .Some(f3) = bin_opt else { return false }
+    if f3.opcode != 1u8 || wlt_text(f3) != "bin:3" { return false }
+    if !wlt_send_masked(fd, 1u8, b"store") { return false }
+    let st_opt: Option<http.WsFrame> = wlt_read_frame(fd, mut inbox)
+    let .Some(f4) = st_opt else { return false }
+    if f4.opcode != 1u8 || wlt_text(f4) != "hits:7" { return false }
+    // A client ping gets an automatic pong.
+    if !wlt_send_masked(fd, 0x9u8, b"ping!") { return false }
+    let pong_opt: Option<http.WsFrame> = wlt_read_frame(fd, mut inbox)
+    let .Some(f5) = pong_opt else { return false }
+    if f5.opcode != 0xAu8 || wlt_text(f5) != "ping!" { return false }
+    // Fragmented text message: "frag" + "ment".
+    let part1: std.bytes.Bytes = http.ws_encode_frame(false, 0x1u8, b"frag", Option.Some([1u8, 2u8, 3u8, 4u8]))
+    let part2: std.bytes.Bytes = http.ws_encode_frame(true, 0x0u8, b"ment", Option.Some([1u8, 2u8, 3u8, 4u8]))
+    match try std.sys.Net.send(fd, part1.view_of()) {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    match try std.sys.Net.send(fd, part2.view_of()) {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    let frag_opt: Option<http.WsFrame> = wlt_read_frame(fd, mut inbox)
+    let .Some(f6) = frag_opt else { return false }
+    if f6.opcode != 1u8 || wlt_text(f6) != "echo:fragment" { return false }
+    // Close handshake.
+    if !wlt_send_masked(fd, 1u8, b"bye") { return false }
+    let bye_opt: Option<http.WsFrame> = wlt_read_frame(fd, mut inbox)
+    let .Some(f7) = bye_opt else { return false }
+    if f7.opcode != 1u8 || wlt_text(f7) != "goodbye" { return false }
+    let close_opt: Option<http.WsFrame> = wlt_read_frame(fd, mut inbox)
+    let .Some(f8) = close_opt else { return false }
+    f8.opcode == 0x8u8
+}
+
+/// Connects to `port`, runs the client half of the conversation, and closes the socket.
+priv fn wlt_client_connect(port: u16) -> bool needs { std.sys.Net } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = fd_opt else { return false }
+    defer std.sys.Net.close_quiet(move fd)
+    wlt_client(fd)
+}
+
+test "websocket: session loop echoes, reassembles fragments, answers pings and closes" {
+    provide { std.sys.Net.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let store: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex<Store>(Store { slots: Map.new() })
+        defer std.sync.Shared.release_mutex<Store>(move store)
+        let listener: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let ok: bool = scope {
+            let t_cli = fork { wlt_client_connect(port) }
+            let srv_ok: bool = match try std.sys.Net.accept(listener) {
+                .Ok(srv_fd) => {
+                    let keys: Map<str, str> = Map.new()
+                    keys.insert("user", "admin")
+                    let params: Vec<(str, str)> = []
+                    params.push(("room", "room1"))
+                    let info: WsOpenInfo = WsOpenInfo {
+                        params: move params,
+                        query_pairs: [],
+                        headers: [],
+                        keys: move keys,
+                        cfg: Map.new(),
+                        path_str: "/ws/room1",
+                        pattern: "/ws/:room",
+                    }
+                    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+                    run_ws_session(move srv_fd, move empty, wlt_echo, move info, store)
+                    true
+                },
+                .Err(_) => false,
+            }
+            let cli_ok: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => false,
+            }
+            srv_ok && cli_ok
+        }
+        assert ok
+        // The handler wrote through the shared store during the session.
+        let hits: u64 = std.sync.Shared.with_mutex<Store, u64>(store, |mut s: Store| -> u64 {
+            match s.slots.get_view("hits") {
+                .Some(v) => if v == "7" { 7u64 } else { 0u64 },
+                .None => 0u64,
+            }
+        })
+        assert hits == 7u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking driver (`websocket/driver.blood`, used by `serve_exchange_poll` for concurrent sessions)
+// ---------------------------------------------------------------------------
+
+priv service WltProbe {
+    fn closed_code() -> u64
+}
+
+priv fn wlt_drop_store(move s: std.sync.Shared<std.sync.Mutex<Store>>) {
+    std.sync.Shared.release_mutex<Store>(move s)
+}
+
+priv layer WltControlLive(): WsControl, WltProbe {
+    let store: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex<Store>(Store { slots: Map.new() })
+    defer wlt_drop_store(move store)
+
+    fn take_ready() -> Vec<WsJob> {
+        []
+    }
+
+    fn take_broadcasts() -> Vec<WsBroadcast> {
+        []
+    }
+
+    fn subscribers(topic: str) -> Vec<u64> {
+        let _ = topic
+        []
+    }
+
+    fn invoke(key: u64, ev: u8, move payload: Vec<u8>) -> WsInvoke {
+        let keys: Map<str, str> = Map.new()
+        keys.insert("user", "admin")
+        let params: Vec<(str, str)> = []
+        params.push(("room", "room1"))
+        let ws: WsConn = WsConn {
+            store,
+            event: .Open,
+            payload: [],
+            params: move params,
+            query_pairs: [],
+            headers: [],
+            keys: move keys,
+            cfg: Map.new(),
+            path_str: "/ws/room1",
+            pattern: "/ws/:room",
+            outgoing: [],
+            close_requested: false,
+            close_code: 0u16,
+            close_reason: "",
+        }
+        if ev == 3u8 {
+            ws.event = .Close
+            let (code, reason): (u16, str) = parse_close_payload(payload.view_of())
+            ws.close_code = code
+            ws.close_reason = reason.clone()
+        } else if ev == 1u8 {
+            ws.event = .Text
+            ws.payload = move payload
+        } else if ev == 2u8 {
+            ws.event = .Binary
+            ws.payload = move payload
+        }
+        if key == 99u64 {
+            wlt_on_close(mut ws)
+        } else {
+            wlt_echo(mut ws)
+        }
+        let bytes: std.bytes.Bytes = ws_encode_outgoing(ws)
+        WsInvoke { bytes: move bytes, close_requested: ws.close_requested }
+    }
+
+    fn finish(key: u64) {
+        let _ = key
+    }
+
+    fn closed_code() -> u64 {
+        std.sync.Shared.with_mutex<Store, u64>(store, |mut s: Store| -> u64 {
+            match s.slots.get_view("closed_with") {
+                .Some(v) => if v == "1001" { 1001u64 } else { 0u64 },
+                .None => 0u64,
+            }
+        })
+    }
+}
+
+/// Sends one masked client frame with explicit FIN/opcode (for fragmented messages).
+priv fn wlt_send_frame(fd: std.os.Fd, fin: bool, opcode: u8, payload: [u8]) -> bool needs { std.sys.Net } {
+    let frame: std.bytes.Bytes = http.ws_encode_frame(fin, opcode, payload, Option.Some([5u8, 6u8, 7u8, 8u8]))
+    match try std.sys.Net.send(fd, frame.view_of()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Waits for one readiness event on the server socket and runs `ws_live_handle_event`.
+priv fn wlt_nb_pump(mut live: WsLive, mut ws_poll: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll, WsControl } {
+    let evs: Vec<std.sys.PollEvent> = []
+    let _ = try std.sys.Poll.wait(mut ws_poll, mut evs, Option.Some(1_000_000_000u64))
+    let alive: bool = true
+    for i in 0..evs.len() {
+        let ev: std.sys.PollEvent = evs[i]
+        if ev.token.raw == live.key {
+            alive = ws_live_handle_event(mut live, mut ws_poll, ev.readable, ev.writable, ev.hangup, ev.error)
+        }
+    }
+    alive
+}
+
+test "websocket: non-blocking driver echoes, answers pings, reassembles fragments and closes" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, WltControlLive() } {
+        let pair: Result<(std.os.Fd, std.os.Fd), std.sys.IoError> = try wlt_pair()
+        let .Ok(fds) = pair else { assert false; return }
+        let (srv_fd, cli_fd): (std.os.Fd, std.os.Fd) = fds
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let fd_raw: i32 = std.os.into_raw(move srv_fd)
+        let ws_poll: std.sys.Poller = std.sys.Poll.open()?
+        defer close_poller_quiet(mut ws_poll)
+        let job: WsJob = WsJob { key: 7u64, fd_raw, buffered: std.bytes.Bytes.new(), max_message: 1024u64 }
+        let start_opt: Option<WsLive> = ws_live_start(move job)
+        let .Some(live) = start_opt else { assert false; return }
+        let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut ws_poll, live.fd_raw, std.sys.Token { raw: 7u64 }, std.sys.Interest.of(.Readable))
+        assert reg is .Ok(_)
+        // Open event
+        let open_inv: WsInvoke = WsControl.invoke(7u64, 0u8, [])
+        ws_live_append(mut live, open_inv.bytes)
+        assert ws_live_flush(mut live)
+        ws_live_refresh_interest(mut live, mut ws_poll)
+
+        let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+        let f1_opt: Option<http.WsFrame> = wlt_read_frame(cli_fd, mut inbox)
+        let .Some(f1) = f1_opt else { assert false; return }
+        assert f1.opcode == 1u8 && wlt_text(f1) == "welcome:room1:admin"
+
+        // Text
+        assert wlt_send_masked(cli_fd, 1u8, b"hello")
+        let alive1: bool = wlt_nb_pump(mut live, mut ws_poll)
+        assert alive1
+        let f2_opt: Option<http.WsFrame> = wlt_read_frame(cli_fd, mut inbox)
+        let .Some(f2) = f2_opt else { assert false; return }
+        assert wlt_text(f2) == "echo:hello"
+
+        // Ping gets an automatic pong
+        assert wlt_send_masked(cli_fd, 0x9u8, b"ping!")
+        assert wlt_nb_pump(mut live, mut ws_poll)
+        let f3_opt: Option<http.WsFrame> = wlt_read_frame(cli_fd, mut inbox)
+        let .Some(f3) = f3_opt else { assert false; return }
+        assert f3.opcode == 0xAu8 && wlt_text(f3) == "ping!"
+
+        // Fragmented text message
+        assert wlt_send_frame(cli_fd, false, 0x1u8, b"frag")
+        assert wlt_send_frame(cli_fd, true, 0x0u8, b"ment")
+        assert wlt_nb_pump(mut live, mut ws_poll)
+        let f4_opt: Option<http.WsFrame> = wlt_read_frame(cli_fd, mut inbox)
+        let .Some(f4) = f4_opt else { assert false; return }
+        assert f4.opcode == 1u8 && wlt_text(f4) == "echo:fragment"
+
+        // Handler close: goodbye + close frame, then the driver retires the session
+        assert wlt_send_masked(cli_fd, 1u8, b"bye")
+        let alive_bye: bool = wlt_nb_pump(mut live, mut ws_poll)
+        assert !alive_bye
+        let f5_opt: Option<http.WsFrame> = wlt_read_frame(cli_fd, mut inbox)
+        let .Some(f5) = f5_opt else { assert false; return }
+        assert f5.opcode == 1u8 && wlt_text(f5) == "goodbye"
+        let f6_opt: Option<http.WsFrame> = wlt_read_frame(cli_fd, mut inbox)
+        let .Some(f6) = f6_opt else { assert false; return }
+        assert f6.opcode == 0x8u8
+        ws_live_retire(move live, mut ws_poll)
+    }
+}
+
+test "websocket: non-blocking driver delivers Close event for a client-initiated close" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, WltControlLive() } {
+        let pair: Result<(std.os.Fd, std.os.Fd), std.sys.IoError> = try wlt_pair()
+        let .Ok(fds) = pair else { assert false; return }
+        let (srv_fd, cli_fd): (std.os.Fd, std.os.Fd) = fds
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let fd_raw: i32 = std.os.into_raw(move srv_fd)
+        let ws_poll: std.sys.Poller = std.sys.Poll.open()?
+        defer close_poller_quiet(mut ws_poll)
+        let job: WsJob = WsJob { key: 99u64, fd_raw, buffered: std.bytes.Bytes.new(), max_message: 1024u64 }
+        let start_opt: Option<WsLive> = ws_live_start(move job)
+        let .Some(live) = start_opt else { assert false; return }
+        let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut ws_poll, live.fd_raw, std.sys.Token { raw: 99u64 }, std.sys.Interest.of(.Readable))
+        assert reg is .Ok(_)
+        let payload: [u8] = b"\x03\xe9going away"
+        assert wlt_send_masked(cli_fd, 0x8u8, payload)
+        let alive: bool = wlt_nb_pump(mut live, mut ws_poll)
+        assert !alive
+        let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+        let cf_opt: Option<http.WsFrame> = wlt_read_frame(cli_fd, mut inbox)
+        let .Some(cf) = cf_opt else { assert false; return }
+        assert cf.opcode == 0x8u8
+        assert WltProbe.closed_code() == 1001u64
+        ws_live_retire(move live, mut ws_poll)
+    }
+}

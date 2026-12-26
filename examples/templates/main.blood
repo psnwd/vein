@@ -1,0 +1,76 @@
+namespace vein.examples.templates
+
+// HTML templates + static assets: server-side rendered pages with a base layout, a partial,
+// escaped variables, loops/conditionals and a static CSS asset under `/assets`.
+//
+// Run from the `vein` package root:
+//   blood run vein.examples.templates.main      (PORT overrides :8080)
+//   curl http://localhost:8080/                 (rendered home page)
+//   curl "http://localhost:8080/?name=Grace"    (escaped variable)
+//   curl http://localhost:8080/about
+//   curl http://localhost:8080/assets/style.css (static file via e.static_dir)
+//
+// Templates live in code here (`e.template` / `e.template_layout`); for file-based templates see
+// `e.load_templates(dir)` / `e.load_template_glob(pattern)` / `e.enable_template_reload(true)`.
+
+pub fn app(public_dir: str) -> vein.Engine {
+    let e = vein.new()
+    e.use(vein.logger)
+
+    e.template("nav", "<nav><a href=\"/\">Home</a> <a href=\"/about\">About</a></nav>")
+    let base_html: str = ""
+    base_html.push("<!doctype html><html><head><meta charset=\"utf-8\"><title>{{ title }}</title>")
+    base_html.push("<link rel=\"stylesheet\" href=\"/assets/style.css\"></head><body>{{{ body }}}</body></html>")
+    e.template("base", base_html)
+    let home_html: str = ""
+    home_html.push("<h1>{{ title }}</h1>{{> nav}}<p>Hello {{ user }} — {{ count }} items.</p>")
+    home_html.push("{{#if notes}}<ul>{{#each notes}}<li>{{ title }} (done: {{ done }})</li>{{/each}}</ul>")
+    home_html.push("{{else}}<p>No notes yet.</p>{{/if}}")
+    e.template("home", home_html)
+    e.template("about",
+        "<h1>{{ title }}</h1>{{> nav}}<p>{{ body_text }}</p><p>{{{ raw_html }}}</p>")
+    e.template_layout("home", "base")
+    e.template_layout("about", "base")
+
+    e.static_dir("/assets", public_dir)
+    e.get("/", home)
+    e.get("/about", about)
+    e
+}
+
+pub fn home(mut c: vein.Context) {
+    let d: vein.TemplateData = vein.TemplateData.new()
+    d.text("title", "Vein Templates")
+    d.text("user", c.query_or("name", "Ada"))
+    let notes: Vec<vein.TemplateValue> = [
+        vein.TemplateValue.object([("title", "Write handlers"), ("done", "yes")]),
+        vein.TemplateValue.object([("title", "Add a layout"), ("done", "no")]),
+    ]
+    d.number("count", notes.len().to_i64())
+    d.list("notes", notes)
+    c.render_template(200u16, "home", d)
+}
+
+pub fn about(mut c: vein.Context) {
+    let d: vein.TemplateData = vein.TemplateData.new()
+    d.text("title", "About")
+    d.text("body_text", "<escaped> & safe")
+    d.text("raw_html", "<strong>trusted raw HTML</strong>")
+    c.render_template(200u16, "about", d)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let e: vein.Engine = app("examples/templates/public")
+        let port: str = std.sys.Env.var("PORT") ?? ":8080"
+        let result: Result<(), vein.Error> = try vein.run_on_signals(move e, port)
+        match result {
+            .Ok(_) => 0,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("vein templates: $err")
+                1
+            },
+        }
+    }
+}
+

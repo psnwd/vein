@@ -1,0 +1,440 @@
+/// Cookie attributes, signed cookies, and the cookie half of server-side sessions.
+/// `Context.set_cookie` / `set_cookie_secure` keep their simple fixed attributes; use
+/// `Context.set_cookie_with` (a `Cookie` struct) when Path, Domain, Expires, SameSite or the
+/// HttpOnly / Secure / Partitioned flags need custom values.
+namespace vein
+
+/// `SameSite` cookie attribute value. `.Default` omits the attribute.
+@derive(Copy, std.Eq, std.Show)
+pub enum SameSite {
+    /// Omit the `SameSite` attribute.
+    Default,
+    Lax,
+    Strict,
+    None,
+}
+
+/// A `Set-Cookie` description used by `Context.set_cookie_with`.
+///
+///     c.set_cookie_with(vein.Cookie {
+///         name: "sid", value: sid,
+///         path: "/app", domain: "example.com",
+///         max_age_secs: 3600, same_site: .Strict, secure: true,
+///         expires: "Wed, 21 Oct 2026 07:28:00 GMT",
+///     })
+@derive(std.Eq, std.Show)
+pub struct Cookie {
+    pub name: str,
+    pub value: str,
+    /// `Path` attribute (`"/"` by default; `""` omits it).
+    pub path: str = "/",
+    /// `Domain` attribute (`""` omits it).
+    pub domain: str = "",
+    /// `Max-Age` in seconds: `> 0` sets it, `< 0` writes `Max-Age=0` (deletes the cookie) and
+    /// adds the epoch `Expires` when `expires` is empty, `0` omits `Max-Age` (session cookie).
+    pub max_age_secs: i64 = 0i64,
+    /// Raw `Expires` attribute text (an HTTP-date such as `"Wed, 21 Oct 2026 07:28:00 GMT"`);
+    /// `""` omits it.
+    pub expires: str = "",
+    pub secure: bool = false,
+    pub http_only: bool = true,
+    pub same_site: SameSite = .Lax,
+    pub partitioned: bool = false,
+}
+
+/// A cookie that deletes `name` on the client (`Max-Age=0` plus an epoch `Expires`).
+pub fn Cookie.deleted(name: str, path: str = "/", domain: str = "") -> Cookie {
+    Cookie {
+        name: name.clone(),
+        value: "",
+        path: path.clone(),
+        domain: domain.clone(),
+        max_age_secs: -1i64,
+        expires: "Thu, 01 Jan 1970 00:00:00 GMT",
+        same_site: .Lax,
+    }
+}
+
+priv fn valid_cookie_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 256u64 { return false }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\''
+            || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_'
+            || b == '`' || b == '|' || b == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_cookie_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == ';' || b == ',' { return false }
+    }
+    true
+}
+
+priv fn valid_cookie_attr(text: str, allow_space: bool) -> bool {
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == ';' { return false }
+        if !allow_space && b == ' ' { return false }
+    }
+    true
+}
+
+/// Formats `cookie` as a `Set-Cookie` header value, or `None` when the name, value or an
+/// attribute contains a control character / separator that would corrupt the header.
+pub fn format_cookie(cookie: Cookie) -> Option<str> {
+    if !valid_cookie_name(cookie.name) || !valid_cookie_value(cookie.value) { return .None }
+    let path: str = cookie.path.clone()
+    if path.len() > 0u64 {
+        if path.byte(0) != '/' || !valid_cookie_attr(path, false) { return .None }
+    }
+    let domain: str = cookie.domain.clone()
+    if domain.len() > 0u64 && !valid_cookie_attr(domain, false) { return .None }
+    let expires: str = cookie.expires.clone()
+    if expires.len() > 0u64 && !valid_cookie_attr(expires, true) { return .None }
+    let out: str = ""
+    out.push(cookie.name)
+    out.push("=")
+    out.push(cookie.value)
+    if cookie.http_only { out.push("; HttpOnly") }
+    if cookie.secure { out.push("; Secure") }
+    if cookie.partitioned { out.push("; Partitioned") }
+    match cookie.same_site {
+        .Default => {},
+        .Lax => out.push("; SameSite=Lax"),
+        .Strict => out.push("; SameSite=Strict"),
+        .None => out.push("; SameSite=None"),
+    }
+    if path.len() > 0u64 {
+        out.push("; Path=")
+        out.push(path)
+    }
+    if domain.len() > 0u64 {
+        out.push("; Domain=")
+        out.push(domain)
+    }
+    if cookie.max_age_secs > 0i64 {
+        out.push("; Max-Age=")
+        out.push_i64(cookie.max_age_secs)
+    } else if cookie.max_age_secs < 0i64 {
+        out.push("; Max-Age=0")
+    }
+    if expires.len() > 0u64 {
+        out.push("; Expires=")
+        out.push(expires)
+    } else if cookie.max_age_secs < 0i64 {
+        out.push("; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+    }
+    .Some(out)
+}
+
+/// Adds the `Set-Cookie` header for `cookie`. Returns `false` (and changes nothing) when the
+/// cookie is malformed (bad name/value or header-breaking attribute).
+pub fn Context.set_cookie_with(mut c: Context, cookie: Cookie) -> bool {
+    match format_cookie(cookie) {
+        .Some(line) => {
+            let _ = c.headers.push("Set-Cookie", line)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Deletes cookie `name` on the client (`Max-Age=0` with an epoch `Expires`), optionally with
+/// explicit `path` / `domain` matching how it was set.
+pub fn Context.delete_cookie(mut c: Context, name: str, path: str = "/", domain: str = "") {
+    let _ = c.set_cookie_with(Cookie.deleted(name, path, domain))
+}
+
+/// Hex-encodes bytes (lowercase).
+pub fn hex_encode(bytes: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = std.text.with_capacity(bytes.len * 2u64)
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        let hi: u64 = (b >> 4u8).to_u64()
+        let lo: u64 = (b & 15u8).to_u64()
+        out.push_byte(digits.byte(hi) & 127u8)
+        out.push_byte(digits.byte(lo) & 127u8)
+    }
+    out
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// Decodes lowercase/uppercase hex text; `None` on odd length or a non-hex byte.
+pub fn hex_decode(text: str) -> Option<Vec<u8>> {
+    if text.len() % 2u64 != 0u64 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < text.len() {
+        let .Some(hi) = hex_nibble(text.byte(i)) else { return .None }
+        let .Some(lo) = hex_nibble(text.byte(i + 1u64)) else { return .None }
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    .Some(out)
+}
+
+priv fn signing_key(secret: str) -> [u8; 32] {
+    std.hash.blake3(secret)
+}
+
+/// Signs an arbitrary string value for use in a cookie: hex-encoded value, a `.`, and the hex
+/// BLAKE3 keyed MAC (derived from `secret`). The result is safe cookie text.
+///
+///     let signed: str = vein.sign_cookie_value("user=42", "secret")
+pub fn sign_cookie_value(value: str, secret: str) -> str {
+    let body: str = hex_encode(value)
+    let mac: [u8; 32] = std.hash.blake3_keyed(signing_key(secret), body)
+    let out: str = body.clone()
+    out.push(".")
+    out.push(hex_encode(mac))
+    out
+}
+
+/// Verifies a value produced by `sign_cookie_value` and returns the original text, or `None`
+/// when the format, MAC, or UTF-8 is invalid.
+pub fn verify_cookie_value(signed: str, secret: str) -> Option<str> {
+    let dot: u64 = match try signed.find(".") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let body: str = signed[..dot].clone()
+    let mac_hex: str = signed[dot + 1u64..].clone()
+    let .Some(mac_got) = hex_decode(mac_hex) else { return .None }
+    if mac_got.len() != 32u64 { return .None }
+    let mac_expected: [u8; 32] = std.hash.blake3_keyed(signing_key(secret), body)
+    if !std.crypto.ct_eq(mac_expected, mac_got.view_of()) { return .None }
+    let .Some(raw) = hex_decode(body) else { return .None }
+    let text: str = try {
+        std.text.from_utf8(raw)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+/// Writes a signed cookie: `cookie.value` is signed with `secret` and the cookie attributes are
+/// kept. Returns `false` when the cookie is malformed.
+pub fn Context.set_cookie_signed_with(mut c: Context, cookie: Cookie, secret: str) -> bool {
+    let signed_value: str = sign_cookie_value(cookie.value, secret)
+    let signed_cookie: Cookie = Cookie {
+        name: cookie.name.clone(),
+        value: signed_value,
+        path: cookie.path.clone(),
+        domain: cookie.domain.clone(),
+        max_age_secs: cookie.max_age_secs,
+        expires: cookie.expires.clone(),
+        secure: cookie.secure,
+        http_only: cookie.http_only,
+        same_site: cookie.same_site,
+        partitioned: cookie.partitioned,
+    }
+    c.set_cookie_with(signed_cookie)
+}
+
+/// Writes a signed cookie with default attributes (`HttpOnly; SameSite=Lax; Path=/`).
+pub fn Context.set_cookie_signed(mut c: Context, name: str, value: str, secret: str, max_age_secs: u64, secure: bool) {
+    let cookie: Cookie = Cookie {
+        name: name.clone(),
+        value: value.clone(),
+        max_age_secs: max_age_secs.to_i64(),
+        secure,
+    }
+    let _ = c.set_cookie_signed_with(cookie, secret)
+}
+
+/// Reads cookie `name` and verifies its signature with `secret`; `None` when missing, tampered,
+/// or signed with another secret.
+pub fn Context.cookie_signed(c: Context, name: str, secret: str) -> Option<str> {
+    let raw: Option<str> = c.cookie(name)
+    match raw {
+        .Some(v) => verify_cookie_value(v, secret),
+        .None => .None,
+    }
+}
+
+/// Verifies a signed cookie value against a key ring: `secrets[0]` is the current signing key and
+/// the rest are previous keys kept for verification during rotation. Returns the original text
+/// from the first secret that verifies it, or `None`.
+pub fn verify_cookie_value_ring(signed: str, secrets: [str]) -> Option<str> {
+    for secret in secrets {
+        match verify_cookie_value(signed, secret) {
+            .Some(v) => return .Some(v),
+            .None => {},
+        }
+    }
+    .None
+}
+
+/// Writes a signed cookie using `secrets[0]` as the signing key. Pair with
+/// `Context.cookie_signed_ring` to rotate keys: sign with the new secret while still accepting
+/// cookies signed with any old secret in the list.
+pub fn Context.set_cookie_signed_ring(mut c: Context, name: str, value: str, secrets: [str], max_age_secs: u64, secure: bool) {
+    if secrets.len() == 0u64 { return }
+    c.set_cookie_signed(name, value, secrets[0], max_age_secs, secure)
+}
+
+/// Reads cookie `name` and verifies it against any secret in the ring (see
+/// `Context.set_cookie_signed_ring`). `None` when missing or signed by none of the secrets.
+pub fn Context.cookie_signed_ring(c: Context, name: str, secrets: [str]) -> Option<str> {
+    let raw: Option<str> = c.cookie(name)
+    match raw {
+        .Some(v) => verify_cookie_value_ring(v, secrets),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted (private) cookies: XChaCha20-Poly1305-style ChaCha20-Poly1305 AEAD
+// ---------------------------------------------------------------------------
+
+/// Encrypts `value` under `secret` (BLAKE3-derived 256-bit key) with an explicit 12-byte
+/// `nonce` and authenticates it. Returns hex text safe for a cookie: 12-byte nonce followed by
+/// the ciphertext + 16-byte Poly1305 tag. `None` when sealing fails (for example oversized input).
+///
+/// The nonce must never repeat for the same secret with different values under ChaCha20-Poly1305.
+/// Prefer `Context.set_cookie_private` (unique per-engine nonces) or a random 12-byte nonce.
+pub fn seal_cookie_value(value: str, secret: str, nonce: [u8; 12]) -> Option<str> {
+    let key: [u8; 32] = std.hash.blake3(secret)
+    let plain: Vec<u8> = std.bytes.of_str(value)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(value.len() + 16u64)
+    let sealed: Result<(), std.crypto.AeadSealError> = try std.crypto.chacha20_poly1305_seal(
+        key, nonce, b"", plain.view_of(), mut out,
+    )
+    match sealed {
+        .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    let raw: str = hex_encode(out.view_of())
+    let prefix: str = ""
+    for i in 0..12u64 {
+        let b: u8 = nonce[i]
+        let hi: u8 = b >> 4u8
+        let lo: u8 = b & 15u8
+        let digits: str = "0123456789abcdef"
+        prefix.push_byte(digits.byte(hi.to_u64()))
+        prefix.push_byte(digits.byte(lo.to_u64()))
+    }
+    let text: str = prefix.clone()
+    text.push(raw)
+    .Some(text)
+}
+
+/// Decrypts a value produced by `seal_cookie_value` using `secret`; `None` when the encoding is
+/// malformed, the authentication tag does not verify, or the plaintext is not UTF-8.
+pub fn open_cookie_value(sealed: str, secret: str) -> Option<str> {
+    let .Some(raw) = hex_decode(sealed) else { return .None }
+    if raw.len() < 28u64 { return .None } // 12-byte nonce + 16-byte tag
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { nonce[i] = raw[i] }
+    let key: [u8; 32] = std.hash.blake3(secret)
+    let sealed_bytes: Vec<u8> = raw.slice(12u64, raw.len())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() - 28u64)
+    let opened: Result<(), std.crypto.AeadOpenError> = try std.crypto.chacha20_poly1305_open(
+        key, nonce, b"", sealed_bytes.view_of(), mut out,
+    )
+    match opened {
+        .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    let text: str = match try std.text.from_utf8(out.into_vec()) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    .Some(text)
+}
+
+/// Generates a unique 12-byte nonce for private cookies from a per-engine counter in the shared
+/// store mixed with the request's wall-clock sample (so nonces remain distinct across engine
+/// restarts that reuse the same secret). Not a substitute for a CSPRNG; `pkg/tls`/`std.crypto`
+/// are pre-alpha and unaudited.
+priv fn cookie_nonce_for(mut c: Context) -> [u8; 12] {
+    let next: u64 = std.sync.Shared.with_mutex<Store, u64>(c.store, |mut s: Store| -> u64 {
+        let prev: u64 = match s.slots.get_view("v.cookie.nonce") {
+            .Some(v) => {
+                let parsed: Option<u64> = try {
+                    Option.Some(std.num.parse_u64(v.clone())?)
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                    std.Overflow { .. } => Option.None,
+                }
+                parsed ?? 0u64
+            },
+            .None => 0u64,
+        }
+        let n: u64 = prev + 1u64
+        let text: str = ""
+        text.push_u64(n)
+        s.slots.insert("v.cookie.nonce", text)
+        s.dirty = true
+        n
+    })
+    let seed: str = "vein-private-cookie:"
+    seed.push_u64(next)
+    seed.push(":")
+    seed.push_u64(c.now_unix_ns)
+    let digest: [u8; 32] = std.hash.blake3(seed)
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { nonce[i] = digest[i] }
+    nonce
+}
+
+/// Writes an encrypted (private) cookie with default attributes (`HttpOnly; SameSite=Lax;
+/// Path=/` and `Secure` when requested). Signing/encryption key is `secrets[0]` (or `secret` for
+/// the single-key form). Hidden from JavaScript clients, and not readable or forgeable without
+/// the secret.
+pub fn Context.set_cookie_private(mut c: Context, name: str, value: str, secret: str, max_age_secs: u64, secure: bool) {
+    let nonce: [u8; 12] = cookie_nonce_for(mut c)
+    let .Some(enc) = seal_cookie_value(value, secret, nonce) else { return }
+    let cookie: Cookie = Cookie {
+        name: name.clone(),
+        value: enc,
+        max_age_secs: max_age_secs.to_i64(),
+        secure,
+    }
+    let _ = c.set_cookie_with(cookie)
+}
+
+/// Reads and decrypts private cookie `name` with `secret`; `None` when missing, tampered, or
+/// encrypted with another secret.
+pub fn Context.cookie_private(c: Context, name: str, secret: str) -> Option<str> {
+    match c.cookie(name) {
+        .Some(v) => open_cookie_value(v, secret),
+        .None => .None,
+    }
+}
+
+/// Private-cookie key rotation: encrypts with `secrets[0]`, using a unique per-engine nonce.
+pub fn Context.set_cookie_private_ring(mut c: Context, name: str, value: str, secrets: [str], max_age_secs: u64, secure: bool) {
+    if secrets.len() == 0u64 { return }
+    c.set_cookie_private(name, value, secrets[0], max_age_secs, secure)
+}
+
+/// Private-cookie key rotation: decrypts with the first secret in the ring that authenticates.
+pub fn Context.cookie_private_ring(c: Context, name: str, secrets: [str]) -> Option<str> {
+    let raw: Option<str> = c.cookie(name)
+    let .Some(v) = raw else { return .None }
+    for secret in secrets {
+        match open_cookie_value(v, secret) {
+            .Some(plain) => return .Some(plain),
+            .None => {},
+        }
+    }
+    .None
+}
+
+
+
+

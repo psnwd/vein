@@ -1,0 +1,126 @@
+/// HTTP helpers handlers can use directly: JSON text responses, ETag / conditional request
+/// handling (`If-None-Match`, `If-Match`, `304`), and store-backed `Idempotency-Key` replays.
+namespace vein
+
+/// Quotes an entity tag for `ETag` / `If-Match` / `If-None-Match`:
+/// `etag_quote("t-1-v2")` -> `"t-1-v2"` (including the surrounding double quotes).
+pub fn etag_quote(tag: str) -> str {
+    let out: str = "\""
+    out.push(tag)
+    out.push("\"")
+    out
+}
+
+/// Sets the `ETag` response header.
+pub fn Context.set_etag(mut c: Context, etag: str) {
+    c.header_set("ETag", etag)
+}
+
+/// Whether the request's `If-None-Match` header matches `etag` (weak comparison: `W/` prefixes
+/// are ignored, `*` matches any current representation, comma-separated lists are scanned).
+/// Returns `false` when the header is absent.
+pub fn Context.if_none_match(c: Context, etag: str) -> bool {
+    let raw_opt: Option<str> = c.header("If-None-Match")
+    let .Some(raw) = raw_opt else { return false }
+    etag_header_matches(raw, etag)
+}
+
+/// Whether the request may proceed under `If-Match`: true when the header is absent, is `*`, or
+/// lists `etag` (strong comparison: weak `W/` candidates do not match). When this returns
+/// `false`, answer `412 Precondition Failed` (for example `c.json_text(412u16, body)`).
+pub fn Context.if_match(c: Context, etag: str) -> bool {
+    let raw_opt: Option<str> = c.header("If-Match")
+    let .Some(raw) = raw_opt else { return true }
+    if raw.trim() == "*" { return true }
+    for part in raw.split(",") {
+        let cand: str = part.trim().clone()
+        if cand.len() == 0u64 { continue }
+        if cand.starts_with("W/") || cand.starts_with("w/") { continue }
+        if cand == etag { return true }
+    }
+    false
+}
+
+/// Sets `ETag: etag`, answers `304 Not Modified` with an empty body, and aborts the chain (the
+/// handler should `return` immediately). Use after `Context.if_none_match`.
+pub fn Context.send_not_modified(mut c: Context, etag: str) {
+    c.header_set("ETag", etag)
+    c.status = 304u16
+    c.body.clear()
+    let _ = c.headers.remove("Content-Type")
+    c.abort()
+}
+
+/// Writes status `code` with `Content-Type: application/json; charset=utf-8` and the
+/// already-encoded JSON text `json` as the body (no re-encoding — useful to store/replay bodies
+/// verbatim).
+pub fn Context.json_text(mut c: Context, code: u16, json: str) {
+    c.status = code
+    let _ = c.headers.set("Content-Type", "application/json; charset=utf-8")
+    c.body.clear()
+    c.body.push_bytes(std.bytes.of_str(json))
+}
+
+priv fn etag_header_matches(raw: str, etag: str) -> bool {
+    let target: str = etag_strong(etag)
+    for part in raw.split(",") {
+        let cand: str = part.trim().clone()
+        if cand == "*" { return true }
+        if cand.len() == 0u64 { continue }
+        if etag_strong(cand) == target { return true }
+    }
+    false
+}
+
+/// Strips a `W/` weakness prefix (weak comparison form of an entity tag).
+priv fn etag_strong(tag: str) -> str {
+    let t: str = tag.trim().clone()
+    if t.starts_with("W/") || t.starts_with("w/") { return t[2u64..].trim().clone() }
+    t
+}
+
+// ---------------------------------------------------------------------------
+// Store-backed idempotency keys
+// ---------------------------------------------------------------------------
+
+/// Store slot prefix for idempotency records.
+const IDEM_PREFIX: str = "v.idem."
+
+/// Stored response for one `Idempotency-Key`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct IdempotencyRecord {
+    pub status: u16,
+    pub body: str,
+    pub created_at: i64,
+}
+
+/// The request's `Idempotency-Key` header trimmed to 1..=255 bytes, or `None`.
+pub fn Context.idempotency_key(c: Context) -> Option<str> {
+    let raw: str = c.get_header("Idempotency-Key").trim().clone()
+    if raw.len() == 0u64 || raw.len() > 255u64 { return .None }
+    .Some(raw)
+}
+
+/// Looks up a stored idempotency record under `key` (stored as `"v.idem.$key"`; include the caller
+/// identity in `key` when keys are client-chosen). When a record exists and is at most `ttl_secs`
+/// old (`0` disables expiry), writes it back as the response — header `Idempotent-Replayed: true`,
+/// stored status and JSON body — aborts the chain, and returns `true`. Returns `false` (and
+/// changes nothing) when there is no fresh record.
+pub fn Context.idempotency_replay(mut c: Context, key: str, ttl_secs: u64) -> bool {
+    let slot: str = "$IDEM_PREFIX$key"
+    let rec_opt: Option<IdempotencyRecord> = c.store_get<IdempotencyRecord>(slot)
+    let .Some(rec) = rec_opt else { return false }
+    let now: i64 = c.now_unix()
+    let age: i64 = if now >= rec.created_at { now - rec.created_at } else { 0i64 }
+    if ttl_secs > 0u64 && age > ttl_secs.to_i64() { return false }
+    c.header_set("Idempotent-Replayed", "true")
+    c.json_text(rec.status, rec.body.clone())
+    c.abort()
+    true
+}
+
+/// Stores `(status, body)` under `key` for later `Context.idempotency_replay` calls (`body` is
+/// the JSON text that was returned).
+pub fn Context.idempotency_save(mut c: Context, key: str, status: u16, body: str) {
+    c.store_set("$IDEM_PREFIX$key", IdempotencyRecord { status, body: body.clone(), created_at: c.now_unix() })
+}

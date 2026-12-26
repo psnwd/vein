@@ -1,0 +1,19 @@
+namespace vein.examples.hello.tests
+
+test "hello example: ping JSON, path param and custom 404" {
+    let e = vein.examples.hello.app()
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let ping = vein.get("/ping")
+        assert ping.status == 200
+        assert ping.text() == r#"{"message":"pong"}"#
+        assert ping.header("Content-Type") == .Some("application/json; charset=utf-8")
+
+        let greet = vein.get("/hello/Ada")
+        assert greet.status == 200
+        assert greet.text() == "hello Ada\n"
+
+        let missing = vein.get("/nope")
+        assert missing.status == 404
+        assert missing.text() == r#"{"message":"no such route"}"#
+    }
+}

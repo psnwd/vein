@@ -1,0 +1,119 @@
+/// Media-type helpers: `Context.accepts`, `Context.negotiate` (Accept header with q-values,
+/// wildcards, type/* matching and server offer order tie-breaks), and `Context.content_type_is`.
+namespace vein
+
+priv fn media_base(raw: str) -> str {
+    let lower: str = std.text.ascii_lower_str(raw.trim().clone())
+    match try lower.find(";") {
+        .Ok(at) => lower[..at].trim().clone(),
+        .Err(_) => lower,
+    }
+}
+
+priv fn media_split(base: str) -> Option<(str, str)> {
+    let slash: u64 = match try base.find("/") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let ty: str = base[..slash].trim().clone()
+    let sub: str = base[slash + 1u64..].trim().clone()
+    if ty.len() == 0u64 || sub.len() == 0u64 { return .None }
+    .Some((ty, sub))
+}
+
+priv fn accept_q(params: str) -> u64 {
+    for part in params.split(";") {
+        let p: str = part.trim().clone()
+        if p.len() >= 2u64 && std.text.ascii_lower_str(p[..2u64].clone()) == "q=" {
+            let text: str = p[2u64..].trim().clone()
+            let f: f64 = std.num.parse_f64(text) ?? 0.0f64
+            if f <= 0.0f64 { return 0u64 }
+            if f >= 1.0f64 { return 1000u64 }
+            return (f * 1000.0f64).to_u64()
+        }
+    }
+    1000u64
+}
+
+/// Negotiates the best server offer for an `Accept` header value. Each offer is a media type
+/// such as `"application/json"`; `Accept` ranges may include `;q=...`, `type/*` and `*/*`.
+/// Returns `None` when every offer is unacceptable (`q=0`) or `offers` is empty; missing/empty
+/// `accept` picks the first offer.
+pub fn negotiate_media(accept: str, offers: [str]) -> Option<str> {
+    if offers.len() == 0u64 { return .None }
+    let header: str = std.text.ascii_lower_str(accept.trim().clone())
+    if header.len() == 0u64 { return .Some(offers[0].clone()) }
+    let best_offer: Option<str> = .None
+    let best_q: i64 = -1i64
+    let best_spec: u64 = 999u64
+    for offer in offers {
+        let base: str = media_base(offer)
+        let .Some(offer_parts) = media_split(base) else { continue }
+        let offer_ty: str = offer_parts.0
+        let offer_sub: str = offer_parts.1
+        let offer_q: i64 = -1i64
+        let offer_spec: u64 = 999u64
+        for item in header.split(",") {
+            let text: str = item.trim().clone()
+            if text.len() == 0u64 { continue }
+            let semi: u64 = match try text.find(";") {
+                .Ok(v) => v,
+                .Err(_) => text.len(),
+            }
+            let range: str = text[..semi].trim().clone()
+            let params: str = if semi < text.len() { text[semi + 1u64..].clone() } else { "" }
+            let .Some(rparts) = media_split(range) else { continue }
+            let rty: str = rparts.0
+            let rsub: str = rparts.1
+            let matched: bool = if rty == "*" && rsub == "*" {
+                true
+            } else if rty == offer_ty && rsub == "*" {
+                true
+            } else {
+                rty == offer_ty && rsub == offer_sub
+            }
+            if !matched { continue }
+            let spec: u64 = if rty == "*" && rsub == "*" { 2u64 } else if rsub == "*" { 1u64 } else { 0u64 }
+            let q: i64 = accept_q(params).to_i64()
+            if q > offer_q || (q == offer_q && spec < offer_spec) {
+                offer_q = q
+                offer_spec = spec
+            }
+        }
+        if offer_q <= 0i64 { continue }
+        if offer_q > best_q || (offer_q == best_q && offer_spec < best_spec) {
+            best_q = offer_q
+            best_spec = offer_spec
+            best_offer = .Some(offer.clone())
+        }
+    }
+    best_offer
+}
+
+/// Whether the request's `Accept` header allows media type `media` (true when `Accept` is
+/// absent, or any matching range has `q > 0`; truthful wildcard and `type/*` support).
+pub fn Context.accepts(c: Context, media: str) -> bool {
+    match c.header("Accept") {
+        .Some(accept) => negotiate_media(accept, [media.clone()]) is .Some(_),
+        .None => true,
+    }
+}
+
+/// Picks the first (server-preferred) offer accepted by the request, honoring the `Accept`
+/// header's q-values and wildcards. With no `Accept` header returns the first offer.
+///
+///     let kind: str = c.negotiate(["application/json", "text/html"]) ?? "application/json"
+pub fn Context.negotiate(c: Context, offers: [str]) -> Option<str> {
+    match c.header("Accept") {
+        .Some(accept) => negotiate_media(accept, offers),
+        .None => if offers.len() > 0u64 { .Some(offers[0].clone()) } else { .None },
+    }
+}
+
+/// Whether the request's `Content-Type` base media type equals `media` (parameters such as
+/// `; charset=utf-8` are ignored, comparison is ASCII case-insensitive).
+pub fn Context.content_type_is(c: Context, media: str) -> bool {
+    let got: str = media_base(c.content_type())
+    let want: str = media_base(media)
+    got.len() > 0u64 && got == want
+}

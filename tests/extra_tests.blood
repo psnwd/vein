@@ -1,0 +1,254 @@
+namespace vein.tests
+
+// Query/form binding, static files, trailing-slash redirects, CORS, request IDs, secure headers.
+
+@derive(std.Json, std.Eq, std.Show, http.Query)
+pub struct PageQuery {
+    pub page: u64 = 1u64,
+    pub q: str = "",
+    pub active: Option<bool> = .None,
+}
+
+pub fn h_bind_query(mut c: vein.Context) {
+    let .Some(query) = c.bind_query<PageQuery>() else { return }
+    c.json(200u16, query)
+}
+
+pub fn h_bind_form(mut c: vein.Context) {
+    let .Some(form) = c.bind_form<PageQuery>() else { return }
+    c.json(200u16, form)
+}
+
+pub fn h_pretty(mut c: vein.Context) {
+    c.json_pretty(200u16, Message { message: "pong" })
+}
+
+pub fn h_users(mut c: vein.Context) {
+    c.string(200u16, "users")
+}
+
+pub fn h_auth_x(mut c: vein.Context) {
+    if c.get_header("X-Auth") == "ok" {
+        c.next()
+    } else {
+        c.abort_with_status(401u16)
+    }
+}
+
+pub fn h_header_override(mut c: vein.Context) {
+    c.header_set("X-Frame-Options", "SAMEORIGIN")
+    c.string(200u16, "ok")
+}
+
+pub fn h_request_id(mut c: vein.Context) {
+    c.string(200u16, c.must_get("request_id"))
+}
+
+test "bind_query decodes defaults, values and errors" {
+    let e = vein.new()
+    e.get("/search", h_bind_query)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/search")
+        assert r.status == 200
+        assert r.text() == r#"{"page":1,"q":"","active":null}"#
+        let r2 = vein.get("/search?page=2&q=blood&active=true")
+        assert r2.text() == r#"{"page":2,"q":"blood","active":true}"#
+        let bad = vein.get("/search?page=abc")
+        assert bad.status == 400
+        assert bad.text() == r#"{"error":"invalid query"}"#
+    }
+}
+
+test "bind_form decodes urlencoded bodies" {
+    let e = vein.new()
+    e.post("/form", h_bind_form)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request(
+            "POST", "/form",
+            headers: "Content-Type: application/x-www-form-urlencoded",
+            body: "page=3&q=web+api&active=false",
+        )
+        assert r.status == 200
+        assert r.text() == r#"{"page":3,"q":"web api","active":false}"#
+        let wrong_type = vein.post_json("/form", r#"{"page":2}"#)
+        assert wrong_type.status == 400
+        assert wrong_type.text() == r#"{"error":"invalid form"}"#
+    }
+}
+
+test "json_pretty indents objects" {
+    let e = vein.new()
+    e.get("/pretty", h_pretty)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/pretty")
+        assert r.status == 200
+        assert r.header("Content-Type") == .Some("application/json; charset=utf-8")
+        assert r.text().contains("\n")
+        assert r.text().contains("\"message\"")
+        let parsed: Option<Message> = r.json<Message>()
+        assert parsed == .Some(Message { message: "pong" })
+    }
+}
+
+test "static_dir serves files, index, HEAD, and rejects traversal" {
+    let e = vein.new()
+    e.secure_headers()
+    e.static_dir("/assets", "/pub")
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        std.sys.Fs.make_dir_all("/pub")?
+        std.sys.write_text("/pub/hello.txt", "hello static")?
+        std.sys.write_text("/pub/index.html", "<h1>index</h1>")?
+        let r = vein.get("/assets/hello.txt")
+        assert r.status == 200
+        assert r.text() == "hello static"
+        assert r.header("Content-Type") == .Some("text/plain; charset=utf-8")
+        assert r.header("ETag") is .Some(_)
+        assert r.header("X-Content-Type-Options") == .Some("nosniff")
+        assert r.header("X-Frame-Options") == .Some("DENY")
+        let idx = vein.get("/assets/")
+        assert idx.status == 200
+        assert idx.text() == "<h1>index</h1>"
+        let bare = vein.get("/assets")
+        assert bare.status == 200
+        assert bare.text() == "<h1>index</h1>"
+        let head = vein.request("HEAD", "/assets/hello.txt")
+        assert head.status == 200
+        assert head.body.len() == 0
+        let missing = vein.get("/assets/nope.txt")
+        assert missing.status == 404
+        let traversal = vein.get("/assets/../hello.txt")
+        assert traversal.status == 404
+    }
+}
+
+test "static_file serves one file at an exact path" {
+    let e = vein.new()
+    e.static_file("/logo.txt", "/pub/hello.txt")
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        std.sys.Fs.make_dir_all("/pub")?
+        std.sys.write_text("/pub/hello.txt", "hello static")?
+        let r = vein.get("/logo.txt")
+        assert r.status == 200
+        assert r.text() == "hello static"
+        assert vein.get("/logo.txt/extra").status == 404
+    }
+}
+
+test "middleware guards static routes and may abort before files are sent" {
+    let e = vein.new()
+    e.group("/priv") { mut g =>
+        g.use(h_auth_x)
+        g.static_dir("/files", "/private")
+    }
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        std.sys.Fs.make_dir_all("/private")?
+        std.sys.write_text("/private/secret.txt", "top secret")?
+        let denied = vein.get("/priv/files/secret.txt")
+        assert denied.status == 401
+        assert denied.text() == ""
+        let ok = vein.request("GET", "/priv/files/secret.txt", headers: "X-Auth: ok")
+        assert ok.status == 200
+        assert ok.text() == "top secret"
+    }
+}
+
+test "trailing slash redirect when enabled" {
+    let e = vein.new()
+    e.set_redirect_trailing_slash(true)
+    e.get("/users", h_users)
+    e.post("/items", h_any)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/users/")
+        assert r.status == 301
+        assert r.header("Location") == .Some("/users")
+        assert r.body.len() == 0
+        let rq = vein.get("/users/?x=1&y=2")
+        assert rq.status == 301
+        assert rq.header("Location") == .Some("/users?x=1&y=2")
+        let p = vein.request("POST", "/items/")
+        assert p.status == 307
+        assert p.header("Location") == .Some("/items")
+        assert vein.get("/users").status == 200
+        assert vein.get("/other/").status == 404
+        assert vein.request("DELETE", "/items/").status == 404
+    }
+}
+
+test "trailing slash redirect is off by default" {
+    let e = vein.new()
+    e.get("/users", h_users)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/users/").status == 404
+    }
+}
+
+test "cors middleware handles wildcard, explicit origins and preflight" {
+    let e = vein.new()
+    e.cors("*")
+    e.get("/api/x", h_hello)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let pre = vein.request(
+            "OPTIONS", "/api/x",
+            headers: "Origin: https://a.test\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: X-Custom",
+        )
+        assert pre.status == 204
+        assert pre.body.len() == 0
+        assert pre.header("Access-Control-Allow-Origin") == .Some("*")
+        assert pre.header("Access-Control-Allow-Methods") == .Some("GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
+        assert pre.header("Access-Control-Allow-Headers") == .Some("X-Custom")
+        let plain = vein.request("GET", "/api/x", headers: "Origin: https://a.test")
+        assert plain.status == 200
+        assert plain.text() == "hello"
+        assert plain.header("Access-Control-Allow-Origin") == .Some("*")
+        let no_origin = vein.get("/api/x")
+        assert no_origin.header("Access-Control-Allow-Origin") == .None
+    }
+    let e2 = vein.new()
+    e2.cors("https://ok.test")
+    e2.get("/x", h_hello)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e2) } {
+        let ok = vein.request("GET", "/x", headers: "Origin: https://ok.test")
+        assert ok.header("Access-Control-Allow-Origin") == .Some("https://ok.test")
+        assert ok.header("Vary") == .Some("Origin")
+        let bad = vein.request("GET", "/x", headers: "Origin: https://evil.test")
+        assert bad.header("Access-Control-Allow-Origin") == .None
+        let pre_bad = vein.request(
+            "OPTIONS", "/x",
+            headers: "Origin: https://evil.test\r\nAccess-Control-Request-Method: GET",
+        )
+        assert pre_bad.header("Access-Control-Allow-Origin") == .None
+    }
+}
+
+test "request_id middleware echoes or assigns ids" {
+    let e = vein.new()
+    e.request_id()
+    e.get("/id", h_request_id)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let a = vein.get("/id")
+        assert a.text() == "req-1"
+        assert a.header("X-Request-ID") == .Some("req-1")
+        let b = vein.get("/id")
+        assert b.text() == "req-2"
+        let c = vein.request("GET", "/id", headers: "X-Request-ID: abc-123")
+        assert c.text() == "abc-123"
+        assert c.header("X-Request-ID") == .Some("abc-123")
+        let d = vein.get("/id")
+        assert d.text() == "req-3"
+    }
+}
+
+test "secure_headers fills missing headers without overriding the handler" {
+    let e = vein.new()
+    e.secure_headers()
+    e.get("/a", h_hello)
+    e.get("/b", h_header_override)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let a = vein.get("/a")
+        assert a.header("X-Content-Type-Options") == .Some("nosniff")
+        assert a.header("X-Frame-Options") == .Some("DENY")
+        assert a.header("Referrer-Policy") == .Some("no-referrer")
+        let b = vein.get("/b")
+        assert b.header("X-Frame-Options") == .Some("SAMEORIGIN")
+    }
+}

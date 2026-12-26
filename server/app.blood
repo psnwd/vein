@@ -1,0 +1,718 @@
+/// Serving an `Engine`: the `VeinApp` `http.App` layer, `Engine.run`, and the in-memory test
+/// helpers (`vein.request`, `vein.request_json`, `vein.get`, `vein.post_json`).
+namespace vein
+
+/// Failure type returned by `Engine.run`.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    BadAddr { addr: str },
+    RouteConflict {},
+    ServeFailed {},
+}
+
+/// `http.App` layer that serves an `Engine` through `pkg/http`. It needs `std.sys.Stdio` (log
+/// lines, logger middleware) and `std.sys.Fs` (static-file routes).
+///
+/// `vein.run` provides it from `std.sys.Host` for you. In tests, provide it directly together
+/// with `std.sys.Stdio.Null` and `std.sys.MemFs()`, and call the `vein.request` family inside the
+/// block so the engine (and its state store) persists across requests:
+///
+///     provide { std.sys.Stdio.Null, std.sys.MemFs(), vein.VeinApp(move e) } {
+///         let r = vein.get("/ping")
+///         assert r.status == 200
+///     }
+pub layer VeinApp(move engine: Engine): http.App, CronControl needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    defer drop_engine(move engine)
+    defer store_flush_quiet(engine)
+    defer run_shutdown_hooks(engine)
+    let _loaded: () = store_load_from_file(engine)
+    let _boot: () = run_startup_hooks(engine)
+
+    fn tick(now_ms: u64) -> u64 {
+        let fired: u64 = Engine.cron_tick(engine, now_ms)
+        // Buffered `VeinApp` has no SSE or WebSocket transport: drop cron events/broadcasts.
+        let _ = Engine.take_cron_events(engine)
+        let _ = Engine.take_ws_broadcasts(engine)
+        fired
+    }
+
+    fn next_ms() -> Option<u64> {
+        Engine.cron_next_ms(engine)
+    }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..engine.route_table.len() {
+            let r = engine.route_table[i]
+            b.add(r.method, r.router_path, i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        template_reload_if_enabled(engine)
+        let mstatus: u16 = req.match_status
+        let rid: u32 = req.route_id()
+        let matched: bool = mstatus == 200u16 && rid != http.NO_ROUTE
+            && rid.to_u64() < engine.route_table.len()
+        let method: http.Method = req.method()
+        let raw_path: str = std.bytes.to_str(req.path()) ?? ""
+        let raw_query: str = std.bytes.to_str(req.query()) ?? ""
+        if matched && !route_accepts_request(engine.route_table[rid.to_u64()], req) {
+            matched = false
+        }
+        if !matched && mstatus == 404u16 && (engine.redirect_trailing_slash || engine.redirect_fixed_path) {
+            let target: Option<str> = redirect_location(
+                engine, method, raw_path, raw_query, engine.redirect_trailing_slash, engine.redirect_fixed_path,
+            )
+            match target {
+                .Some(loc) => {
+                    let code: u16 = if method is .Get { 301u16 } else { 307u16 }
+                    return http.Response.empty(code).with_header("Location", loc)
+                },
+                .None => {},
+            }
+        }
+        let query_pairs: Vec<(str, str)> = http.Form.parse(raw_query)
+        let params: Vec<(str, str)> = []
+        let handlers: Vec<fn(mut Context) -> ()> = []
+        // Matched routes use their registration-time snapshot; unmatched (404/405) requests use
+        // the engine's current config so engine-level middleware like CORS can read its settings.
+        let config: Map<str, str> = engine.cfg.clone()
+        let pattern: str = ""
+        let unmatched_status: u16 = 0u16
+        let unmatched_allow: str = ""
+        let file_base: Option<http.Response> = .None
+        if matched {
+            let r = engine.route_table[rid.to_u64()]
+            pattern = r.path.clone()
+            config = r.config.clone()
+            for h in r.handlers { handlers.push(h) }
+            for i in 0..r.params.len() {
+                let raw: str = req.param(i) ?? ""
+                params.push((r.params[i].clone(), decode_segment(raw)))
+            }
+            match r.static_root {
+                .Some(root) => {
+                    let rel: str = static_relative_path(r.static_prefix, r.static_raw, raw_path)
+                    let root_path: std.path.OsPath = std.path.OsPath.from_str(root)
+                    file_base = .Some(http.serve_file(root_path, rel, req, http.FileOptions {}))
+                },
+                .None => {},
+            }
+        } else if mstatus == 405u16 && engine.method_not_allowed {
+            unmatched_status = 405u16
+            unmatched_allow = req.allow.clone()
+            // Engine-level middleware also wraps 405 replies (like Gin's allNoRoute chain), so
+            // things like CORS preflight and the logger see unmatched requests.
+            for mw in engine.middleware { handlers.push(mw) }
+            for h in engine.no_method_handlers { handlers.push(h) }
+        } else {
+            unmatched_status = 404u16
+            for mw in engine.middleware { handlers.push(mw) }
+            for h in engine.no_route_handlers { handlers.push(h) }
+        }
+        let empty_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let wire: http.WireRequest = req.wire()
+        let saved_req: http.Request = std.mem.replace(mut req, http.Request.from_wire(wire, move empty_rx))
+        let now_unix_ns: u64 = wall_unix_ns()
+        let c: Context = Context.from_parts(
+            move saved_req,
+            engine.store,
+            engine.shutdown,
+            engine.telemetry,
+            now_unix_ns,
+            move config,
+            method,
+            move raw_path,
+            move pattern,
+            move params,
+            move query_pairs,
+            move handlers,
+        )
+        if unmatched_status == 405u16 {
+            c.header_set("Allow", unmatched_allow)
+            c.string(405u16, "405 method not allowed")
+        } else if unmatched_status == 404u16 {
+            c.string(404u16, "404 page not found")
+        }
+        c.next()
+        let write_ok: bool = flush_pending_writes(mut c)
+        if !write_ok {
+            c.send_file_path = ""
+            c.string(500u16, "failed to save uploaded file")
+        }
+        let _ = process_pending_uploads(mut c)
+        apply_catcher(mut c, engine)
+        if engine.store_autosave {
+            store_flush_quiet(engine)
+        }
+        if c.proxy_request is .Some(_) {
+            let _discard: Option<ProxyRequest> = std.mem.replace(mut c.proxy_request, Option.None)
+            c.send_file_path = ""
+            c.string(501u16, "proxying requires the Exchange layer (run_exchange)")
+        }
+        let done: (http.Request, http.Response) = if c.send_file_path.len() > 0u64 {
+            serve_pending_file(move c)
+        } else {
+            let was_aborted: bool = c.is_aborted()
+            match file_base {
+                .Some(fr) => {
+                    if was_aborted {
+                        into_response(move c)
+                    } else {
+                        finish_with(move c, move fr)
+                    }
+                },
+                .None => into_response(move c),
+            }
+        }
+        req = done.0
+        done.1
+    }
+}
+
+/// Performs the `Context.save_uploaded_file` writes queued during the handler chain. Returns
+/// `false` when any write failed.
+priv fn flush_pending_writes(mut c: Context) -> bool needs { std.sys.Fs } {
+    let ok: bool = true
+    for i in 0..c.pending_writes.len() {
+        let path: str = c.pending_writes[i].0.clone()
+        let data: Vec<u8> = c.pending_writes[i].1.clone()
+        match try std.sys.Fs.write(path, data) {
+            .Ok(_) => {},
+            .Err(_) => { ok = false },
+        }
+    }
+    c.pending_writes.clear()
+    ok
+}
+
+/// Serves the file queued by `Context.file` / `Context.file_attachment` through
+/// `http.serve_file`, keeping the handler/middleware headers.
+priv fn serve_pending_file(move c: Context) -> (http.Request, http.Response) needs { std.sys.Stdio, std.sys.Fs } {
+    let path: str = c.send_file_path.clone()
+    let (dir, name): (str, str) = split_file_path(path)
+    let root_path: std.path.OsPath = std.path.OsPath.from_str(dir)
+    let raw: str = "/$name"
+    let file_res: http.Response = http.serve_file(root_path, raw, c.req, http.FileOptions {})
+    finish_with(move c, move file_res)
+}
+
+/// Relative path handed to `http.serve_file` for a static route: the fixed path for a single-file
+/// route, otherwise the request path with the mount prefix stripped.
+priv fn static_relative_path(prefix: str, fixed_raw: str, req_path: str) -> str {
+    if fixed_raw.len() > 0u64 { return fixed_raw.clone() }
+    if prefix.len() > 0u64 && req_path.starts_with(prefix) {
+        let cut: str = req_path[prefix.len()..].clone()
+        if cut.len() == 0u64 { return "/" }
+        if cut.byte(0) == '/' { return cut }
+        let out: str = "/"
+        out.push(cut)
+        return out
+    }
+    req_path.clone()
+}
+
+/// Location for a redirect on a missed path: tries the trailing-slash toggle (`toggle`), then
+/// the cleaned path and its trailing-slash toggle (`fixed`). Returns the first candidate that
+/// matches a non-static route for `method`, with the query string preserved.
+priv fn redirect_location(
+    e: Engine,
+    method: http.Method,
+    raw_path: str,
+    raw_query: str,
+    toggle: bool,
+    fixed: bool,
+) -> Option<str> {
+    if toggle {
+        let toggled: str = toggle_trailing_slash(raw_path)
+        if toggled != raw_path && matches_route(e, method, toggled) {
+            return .Some(with_query(toggled, raw_query))
+        }
+    }
+    if fixed {
+        let cleaned: str = clean_request_path(raw_path)
+        if cleaned != raw_path && matches_route(e, method, cleaned) {
+            return .Some(with_query(cleaned, raw_query))
+        }
+        let toggled_clean: str = toggle_trailing_slash(cleaned)
+        if toggled_clean != raw_path && toggled_clean != cleaned && matches_route(e, method, toggled_clean) {
+            return .Some(with_query(toggled_clean, raw_query))
+        }
+    }
+    .None
+}
+
+priv fn toggle_trailing_slash(path: str) -> str {
+    if path.len() <= 1u64 { return path.clone() }
+    if path.ends_with("/") {
+        return path[..path.len() - 1u64].clone()
+    }
+    let s: str = path.clone()
+    s.push("/")
+    s
+}
+
+priv fn with_query(path: str, raw_query: str) -> str {
+    if raw_query.len() > 0u64 {
+        return "$path?$raw_query"
+    }
+    path.clone()
+}
+
+priv fn matches_route(e: Engine, method: http.Method, path: str) -> bool {
+    let routes: Vec<http.Endpoint> = []
+    for r in e.route_table {
+        if r.static_root is .None {
+            routes.push(http.route(r.method, r.router_path))
+        }
+    }
+    let hit: http.Hit = http.Hit { index: 0u64, params: [], query: "" }
+    match http.resolve(routes, method, path, "", mut hit) {
+        .Some { .. } => true,
+        _ => false,
+    }
+}
+
+/// Releases the engine's shared state store and shutdown flag when it is dropped.
+priv fn drop_engine(move e: Engine) {
+    std.sync.Shared.release_mutex<Store>(move e.store)
+    std.sync.Shared.release_mutex<ShutdownFlag>(move e.shutdown)
+    std.sync.Shared.release_mutex<CronState>(move e.cron)
+    drop_telemetry(move e.telemetry)
+}
+
+/// Parses a listen address into `(bind_any, port)`:
+/// `""` (default `:8080`), `":8080"`, `"8080"`, `"0.0.0.0:8080"` bind every IPv4 interface;
+/// `"127.0.0.1:8080"` and `"localhost:8080"` bind loopback only.
+priv fn parse_addr(addr: str) -> (bool, u16) fails { Error } {
+    let text: str = addr.trim()
+    if text.len() == 0u64 { return (true, 8080u16) }
+    let colon: Option<u64> = try {
+        .Some(text.find(":")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let port_text: str = ""
+    let bind_any: bool = true
+    match colon {
+        .Some(at) => {
+            let host: str = text[..at].trim().clone()
+            port_text = text[at + 1u64..].trim().clone()
+            if host.len() == 0u64 || host == "0.0.0.0" || host == "*" {
+                bind_any = true
+            } else if host == "127.0.0.1" || host == "localhost" {
+                bind_any = false
+            } else {
+                fail Error.BadAddr { addr: addr.clone() }
+            }
+        },
+        .None => {
+            port_text = text.clone()
+            bind_any = true
+        },
+    }
+    let parsed_port: Option<u64> = try {
+        .Some(std.num.parse_u64(port_text.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(port) = parsed_port else { fail Error.BadAddr { addr: addr.clone() } }
+    if port > 65535u64 { fail Error.BadAddr { addr: addr.clone() } }
+    (bind_any, port.to_u16())
+}
+
+/// Poll-reactor serving loop for `VeinApp` (used by `Engine.run*`): waits for I/O, dispatches
+/// buffered requests, runs the tick hook, and drains (stops accepting, lets in-flight replies
+/// finish within `drain_ms`) when a `Shutdown` is requested or the hook returns
+/// `http.TickAction.Stop`. `listener` stays owned by the caller.
+priv fn serve_app_poll(
+    move router: http.Router,
+    listener: std.os.Fd,
+    options: http.ServeOptions,
+    stop: Shutdown,
+    on_tick: |u64| -> http.TickAction,
+) needs { http.App, CronControl, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let lraw: i32 = listener.borrow().raw_fd()
+    let max_conns: u64 = if options.max_conns == 0u64 { 1024u64 } else { options.max_conns }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let r: http.Reactor = http.Reactor.open(options.config, lraw, max_conns)?
+    let t: http.SocketTransport = http.SocketTransport { listener: lraw }
+    defer r.close_sockets(t)
+    let date_cache: http.DateCache = http.DateCache.new()
+    let eff_tick: Option<u64> = normalize_tick_ms(options.tick_ms)
+    let next_tick_ms: u64 = first_tick_at(eff_tick, std.sys.Clock.now() / 1_000_000u64)
+    while true {
+        let before_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        let cron_next: Option<u64> = CronControl.next_ms()
+        let wait_cap: Option<u64> = wait_cap_ms_cron(r.is_draining(), eff_tick, before_ms, next_tick_ms, cron_next, SHUTDOWN_POLL_MS)
+        r.wait_until(before_ms, wait_cap)?
+        let cur: http.Now = date_cache.now()
+        if !r.is_draining() && Shutdown.is_requested(stop) {
+            r.begin_drain_sockets(t, cur.ms, options.drain_ms)
+        }
+        r.dispatch_service_sockets(t, router, cur)?
+        if !r.is_draining() {
+            let _cron_fired: u64 = CronControl.tick(cur.ms)
+            match tick_due(eff_tick, cur.ms, next_tick_ms) {
+                .Some(ms) => match on_tick(ms) {
+                    .Stop => r.begin_drain_sockets(t, cur.ms, options.drain_ms),
+                    .Continue => next_tick_ms = next_tick_after(eff_tick, cur.ms, next_tick_ms),
+                },
+                .None => {},
+            }
+        }
+        if r.is_drained() { break }
+    }
+}
+
+/// `serve_app_poll` with a signal watcher: a pending `SIGINT`/`SIGTERM` starts the same drain.
+priv fn serve_app_poll_signals(
+    move router: http.Router,
+    listener: std.os.Fd,
+    options: http.ServeOptions,
+    stop: Shutdown,
+    signals: std.sys.SignalWatcher,
+    on_tick: |u64| -> http.TickAction,
+) needs { http.App, CronControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let lraw: i32 = listener.borrow().raw_fd()
+    let max_conns: u64 = if options.max_conns == 0u64 { 1024u64 } else { options.max_conns }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let r: http.Reactor = http.Reactor.open(options.config, lraw, max_conns)?
+    let t: http.SocketTransport = http.SocketTransport { listener: lraw }
+    defer r.close_sockets(t)
+    let watched: bool = false
+    match std.sys.Signals.poll_fd(signals) {
+        .Some(sfd) => {
+            r.watch_signal_fd(sfd)?
+            watched = true
+        },
+        .None => {},
+    }
+    defer {
+        if watched {
+            match std.sys.Signals.poll_fd(signals) {
+                .Some(sfd) => r.unwatch_signal_fd(sfd),
+                .None => {},
+            }
+        }
+    }
+    let date_cache: http.DateCache = http.DateCache.new()
+    let eff_tick: Option<u64> = normalize_tick_ms(options.tick_ms)
+    let next_tick_ms: u64 = first_tick_at(eff_tick, std.sys.Clock.now() / 1_000_000u64)
+    while true {
+        let before_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        let cron_next: Option<u64> = CronControl.next_ms()
+        let wait_cap: Option<u64> = wait_cap_ms_cron(r.is_draining(), eff_tick, before_ms, next_tick_ms, cron_next, SHUTDOWN_POLL_MS)
+        r.wait_until(before_ms, wait_cap)?
+        let cur: http.Now = date_cache.now()
+        if !r.is_draining() {
+            let signal_hit: bool = std.sys.Signals.try_recv(signals)? is .Some(_)
+            if signal_hit || Shutdown.is_requested(stop) {
+                r.begin_drain_sockets(t, cur.ms, options.drain_ms)
+                if watched {
+                    match std.sys.Signals.poll_fd(signals) {
+                        .Some(sfd) => r.unwatch_signal_fd(sfd),
+                        .None => {},
+                    }
+                    watched = false
+                }
+            }
+        }
+        r.dispatch_service_sockets(t, router, cur)?
+        if !r.is_draining() {
+            let _cron_fired: u64 = CronControl.tick(cur.ms)
+            match tick_due(eff_tick, cur.ms, next_tick_ms) {
+                .Some(ms) => match on_tick(ms) {
+                    .Stop => r.begin_drain_sockets(t, cur.ms, options.drain_ms),
+                    .Continue => next_tick_ms = next_tick_after(eff_tick, cur.ms, next_tick_ms),
+                },
+                .None => {},
+            }
+        }
+        if r.is_drained() { break }
+    }
+}
+
+/// Compiles the `VeinApp` router and serves it on a fresh listener at `options.addr:port`
+/// through `serve_app_poll`.
+priv fn serve_app_http(
+    port: u16,
+    options: http.ServeOptions,
+    stop: Shutdown,
+    on_tick: |u64| -> http.TickAction,
+) needs { http.App, CronControl, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    let router: http.Router = http.compile_app()?
+    let listener: std.os.Fd = http.listen_on(options.addr, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    serve_app_poll(router, listener, options, stop, on_tick)?
+}
+
+/// Like `serve_app_http`, with a signal watcher passed to `serve_app_poll_signals`.
+priv fn serve_app_http_signals(
+    port: u16,
+    options: http.ServeOptions,
+    stop: Shutdown,
+    signals: std.sys.SignalWatcher,
+    on_tick: |u64| -> http.TickAction,
+) needs { http.App, CronControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let router: http.Router = http.compile_app()?
+    let listener: std.os.Fd = http.listen_on(options.addr, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    serve_app_poll_signals(router, listener, options, stop, signals, on_tick)?
+}
+
+/// Opens the SIGINT/SIGTERM watcher used by `Engine.run_on_signals`; `None` when the host
+/// refuses it.
+priv fn open_stop_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    let res: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])
+    match res {
+        .Ok(w) => .Some(move w),
+        .Err(_) => .None,
+    }
+}
+
+/// Serves the engine over HTTP on `addr` until shutdown: the process ends, a handler calls
+/// `Context.request_shutdown()` / a `Shutdown` handle requests it, or (with `run_with`) the tick
+/// hook returns `http.TickAction.Stop`. The drain stops accepting, lets in-flight replies finish
+/// within `ServerConfig.drain_ms`, and then returns `Ok(())`. Server limits and timeouts come
+/// from `Engine.set_server_config`. Needs the host network, poll loop, clock and stdio services;
+/// provide `std.sys.Host` in `main`:
+///
+///     pub fn main() -> u8 {
+///         let e = vein.default()
+///         e.get("/ping", ping)
+///         provide { std.sys.Host } {
+///             let result: Result<(), vein.Error> = try vein.run(move e, ":8080")
+///             match result {
+///                 .Ok(_) => 0,
+///                 .Err(err) => { std.sys.Stdio.eprintln("vein: $err"); 1 },
+///             }
+///         }
+///     }
+pub fn Engine.run(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Error } {
+    run_app(move e, addr, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+}
+
+/// `Engine.run` with a tick hook called every `ServerConfig.tick_ms` (or on every reactor wakeup
+/// when that is `None`). Return `http.TickAction.Stop` to begin a graceful drain (the hook's
+/// tick function keeps its own state; inline closures may capture locals such as an atomic).
+pub fn Engine.run_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Error } {
+    run_app(move e, addr, on_tick)?
+}
+
+/// `Engine.run` that also watches `SIGINT` and `SIGTERM`: either signal starts the graceful
+/// drain, so `run_on_signals` returns `Ok(())` once in-flight replies finish (and Ctrl-C no longer
+/// kills the process immediately). Needs `std.sys.Signals` as well (`std.sys.Host` provides it).
+pub fn Engine.run_on_signals(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals } fails { Error } {
+    run_app_signals(move e, addr, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+}
+
+/// `Engine.run_on_signals` with a tick hook (see `Engine.run_with`).
+pub fn Engine.run_on_signals_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals } fails { Error } {
+    run_app_signals(move e, addr, on_tick)?
+}
+
+priv fn run_app(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Error } {
+    let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
+    let bind_any: bool = false
+    let port: u16 = 0u16
+    match parsed {
+        .Ok(v) => {
+            bind_any = v.0
+            port = v.1
+        },
+        .Err(err) => {
+            drop_engine(move e)
+            fail err
+        },
+    }
+    let options: http.ServeOptions = serve_options(e, bind_any)
+    let stop: Shutdown = e.shutdown_handle()
+    defer Shutdown.release(move stop)
+    try {
+        provide { VeinApp(move e) } {
+            serve_app_http(port, options, stop, on_tick)?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Error.ServeFailed {},
+        _ => fail Error.RouteConflict {},
+    }
+}
+
+priv fn run_app_signals(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals } fails { Error } {
+    let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
+    let bind_any: bool = false
+    let port: u16 = 0u16
+    match parsed {
+        .Ok(v) => {
+            bind_any = v.0
+            port = v.1
+        },
+        .Err(err) => {
+            drop_engine(move e)
+            fail err
+        },
+    }
+    let options: http.ServeOptions = serve_options(e, bind_any)
+    let stop: Shutdown = e.shutdown_handle()
+    defer Shutdown.release(move stop)
+    let sig_opt: Option<std.sys.SignalWatcher> = open_stop_signals()
+    let .Some(signals) = sig_opt else {
+        drop_engine(move e)
+        fail Error.ServeFailed {}
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    try {
+        provide { VeinApp(move e) } {
+            serve_app_http_signals(port, options, stop, signals, on_tick)?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Error.ServeFailed {},
+        _ => fail Error.RouteConflict {},
+    }
+}
+
+/// Top-level form of `Engine.run`.
+pub fn run(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Error } {
+    e.run(addr)?
+}
+
+/// Top-level form of `Engine.run_with`.
+pub fn run_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Error } {
+    e.run_with(addr, on_tick)?
+}
+
+/// Top-level form of `Engine.run_on_signals`.
+pub fn run_on_signals(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals } fails { Error } {
+    e.run_on_signals(addr)?
+}
+
+/// Top-level form of `Engine.run_on_signals_with`.
+pub fn run_on_signals_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Signals } fails { Error } {
+    e.run_on_signals_with(addr, on_tick)?
+}
+
+// ---------------------------------------------------------------------------
+// In-memory test helpers
+// ---------------------------------------------------------------------------
+
+/// Result of an in-memory request made by `vein.request`, `vein.request_json`, `vein.get` or
+/// `vein.post_json` inside `provide { ..., vein.VeinApp(move engine) } { ... }`.
+pub struct TestResponse {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    /// Non-`None` when the request could not be routed or the response was malformed.
+    pub error: Option<str>,
+}
+
+/// Response body decoded as UTF-8, or `""` when it is not valid UTF-8.
+pub fn TestResponse.text(r: TestResponse) -> str {
+    std.bytes.to_str(r.body.view_of()) ?? ""
+}
+
+/// Response body decoded as JSON `T`, or `None`.
+pub fn TestResponse.json<T: std.Json>(r: TestResponse) -> Option<T> {
+    let raw: str = std.bytes.to_str(r.body.view_of()) ?? ""
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// First response header named `name` (ASCII case-insensitive), or `None`.
+pub fn TestResponse.header(r: TestResponse, name: str) -> Option<str> {
+    for pair in r.headers {
+        if pair.0.eq_ignore_ascii_case(name) { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+/// Whether the request completed without error and produced a `2xx` status.
+pub fn TestResponse.ok(r: TestResponse) -> bool {
+    r.error is .None && r.status >= 200u16 && r.status <= 299u16
+}
+
+/// Whether the request completed without error and produced exactly `status`.
+pub fn TestResponse.is(r: TestResponse, status: u16) -> bool {
+    r.error is .None && r.status == status
+}
+
+priv fn from_test_res(move res: http.TestRes) -> TestResponse {
+    let err_opt: Option<http.TestCallError> = move res.error
+    let err: Option<str> = match err_opt {
+        .Some(e) => .Some(std.text.show(e)),
+        .None => .None,
+    }
+    let status: u16 = res.status
+    let headers: Vec<(str, str)> = move res.headers
+    let body: Vec<u8> = move res.body
+    TestResponse { status, headers: move headers, body: move body, error: err }
+}
+
+priv fn apply_headers(move req: http.TestReq, headers: str) -> http.TestReq {
+    let r: http.TestReq = req
+    for line in headers.lines() {
+        let l: str = line.trim()
+        if l.len() == 0u64 { continue }
+        let colon: u64 = try {
+            l.find(":")?
+        } catch {
+            NotFound { .. } => continue,
+        }
+        let name: str = l[..colon].trim().clone()
+        let value: str = l[colon + 1u64..].trim().clone()
+        r = r.header(name, value)
+    }
+    r
+}
+
+/// Options for `vein.request`: extra header lines and a raw request body.
+pub struct RequestOptions {
+    pub headers: str = "",
+    pub body: str = "",
+}
+
+/// Sends an in-memory HTTP request through the provided `http.App` (`vein.VeinApp`). `headers`
+/// is a block of `Name: value` lines separated by newlines (pass it by label); `body` is the raw
+/// body text:
+///
+///     let r = vein.request("POST", "/form", headers: "Content-Type: application/x-www-form-urlencoded", body: "a=1")
+pub fn request(method: str, target: str, opts: RequestOptions = RequestOptions {}) -> TestResponse needs { http.App } {
+    let m: http.Method = match method_from_name(method) {
+        .Some(v) => v,
+        .None => return TestResponse {
+            status: 0u16, headers: [], body: [], error: .Some("unknown HTTP method: $method"),
+        },
+    }
+    let req: http.TestReq = http.TestReq.new(m, target)
+    let req: http.TestReq = apply_headers(req, opts.headers)
+    let req: http.TestReq = req.body_text(opts.body)
+    let res: http.TestRes = http.call_req(req)
+    from_test_res(move res)
+}
+
+/// Sends an in-memory request with `json` as the body and `Content-Type: application/json`.
+pub fn request_json(method: str, target: str, json: str) -> TestResponse needs { http.App } {
+    let m: http.Method = match method_from_name(method) {
+        .Some(v) => v,
+        .None => return TestResponse {
+            status: 0u16, headers: [], body: [], error: .Some("unknown HTTP method: $method"),
+        },
+    }
+    let req: http.TestReq = http.TestReq.new(m, target)
+    let req: http.TestReq = req.body_json(json)
+    let res: http.TestRes = http.call_req(req)
+    from_test_res(move res)
+}
+
+/// Sends an in-memory `GET target` request.
+pub fn get(target: str) -> TestResponse needs { http.App } {
+    request("GET", target)
+}
+
+/// Sends an in-memory `POST target` request with a JSON body.
+pub fn post_json(target: str, json: str) -> TestResponse needs { http.App } {
+    request_json("POST", target, json)
+}

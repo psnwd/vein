@@ -1,0 +1,563 @@
+namespace vein
+
+// RFC 7692 permessage-deflate: negotiation, payload helpers, blocking session loop and
+// non-blocking driver over raw loopback sockets.
+
+priv fn wsd_text(frame: http.WsFrame) -> str {
+    std.bytes.to_str(frame.payload.view_of()) ?? ""
+}
+
+priv fn wsd_long(part: str, n: u64) -> str {
+    let out: str = ""
+    for _i in 0..n { out.push(part) }
+    out
+}
+
+/// Builds a masked client frame; `rsv1` sets the compression bit on the first byte.
+priv fn wsd_make_frame(fin: bool, opcode: u8, payload: [u8], rsv1: bool) -> std.bytes.Bytes {
+    let frame: std.bytes.Bytes = http.ws_encode_frame(fin, opcode, payload, Option.Some([1u8, 2u8, 3u8, 4u8]))
+    if rsv1 {
+        let head: [u8] = frame.slice_mut(0u64, 1u64)
+        head[0] = head[0] | 0x40u8
+    }
+    frame
+}
+
+priv fn wsd_send_bytes(fd: std.os.Fd, bytes: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.send(fd, bytes.view_of()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn wsd_read(fd: std.os.Fd, mut inbox: std.bytes.Bytes, deflate: bool) -> Option<(http.WsFrame, bool)> needs { std.sys.Net } {
+    loop {
+        let (decoded, compressed): (http.WsDecoded, bool) = ws_decode_frame_deflate(
+            inbox.view_of(), 1_048_576u64, deflate,
+        )
+        match decoded {
+            .Frame { frame, consumed } => {
+                if consumed < inbox.len() {
+                    let rest: Vec<u8> = []
+                    rest.push_bytes(inbox.view_range(consumed, inbox.len()))
+                    inbox.clear()
+                    inbox.push_bytes(rest.view_of())
+                } else {
+                    inbox.clear()
+                }
+                return .Some((frame, compressed))
+            },
+            .Incomplete => {
+                let n: u64 = match try std.sys.Net.recv_upto(fd, mut inbox, 8192u64) {
+                    .Ok(v) => v,
+                    .Err(_) => 0u64,
+                }
+                if n == 0u64 { return .None }
+            },
+            _ => return .None,
+        }
+    }
+}
+
+priv fn wsd_close_code(frame: http.WsFrame) -> u16 {
+    let p: [u8] = frame.payload.view_of()
+    if p.len < 2u64 { return 0u16 }
+    (p[0].to_u16() << 8u8) | p[1].to_u16()
+}
+
+priv fn wsd_echo(mut ws: WsConn) {
+    if ws.kind() is .Open {
+        ws.send_text("deflate=${ws.deflate_enabled()}")
+    } else if ws.kind() is .Text {
+        let t: str = ws.text()
+        if t == "bye" {
+            ws.send_text("goodbye")
+            ws.close(1000u16, "done")
+        } else {
+            ws.send_text("echo:$t")
+        }
+    } else if ws.kind() is .Binary {
+        let d: Vec<u8> = []
+        d.push_bytes(ws.data())
+        ws.send_binary(d.view_of())
+    }
+}
+
+priv fn wsd_deflate_text(text: str) -> Vec<u8> {
+    let bytes: [u8] = text
+    std.compress.deflate.deflate(bytes)
+}
+
+test "permessage-deflate: negotiation and payload helpers" {
+    let (ok1, resp1): (bool, str) = ws_negotiate_deflate(true, "permessage-deflate")
+    assert ok1 && resp1 == WS_DEFLATE_RESPONSE
+    let (ok2, _r2) = ws_negotiate_deflate(true, "x-custom, permessage-deflate; client_max_window_bits")
+    assert ok2
+    let (ok3, _r3) = ws_negotiate_deflate(true, "permessage-deflate; server_max_window_bits=10")
+    assert !ok3
+    let (ok4, _r4) = ws_negotiate_deflate(true, "other-ext")
+    assert !ok4
+    let (ok5, _r5) = ws_negotiate_deflate(false, "permessage-deflate")
+    assert !ok5
+    assert WS_DEFLATE_RESPONSE == "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+    let head_opt: Option<http.ResponseHead> = ws_accept_head("dGhlIHNhbXBsZSBub25jZQ==", "", WS_DEFLATE_RESPONSE)
+    let .Some(head) = head_opt else { assert false; return }
+    assert head.headers.get("Sec-WebSocket-Extensions") == .Some(WS_DEFLATE_RESPONSE)
+
+    // Round trip through raw DEFLATE (our encoder) and through an RFC 7692 sync-flushed payload
+    // (non-final stored block with the trailing 00 00 ff ff removed, as zlib-based peers send).
+    let text: str = wsd_long("round-trip-", 20)
+    let comp: Vec<u8> = wsd_deflate_text(text)
+    let dec_opt: Option<Vec<u8>> = ws_deflate_decompress(comp.view_of(), 1_048_576u64)
+    let .Some(dec) = dec_opt else { assert false; return }
+    assert (std.bytes.to_str(dec.view_of()) ?? "") == text
+
+    let sync: Vec<u8> = []
+    let msg: [u8] = b"sync flush"
+    sync.push_byte(0x00u8)               // stored block header: BFINAL=0, BTYPE=00
+    sync.push_u16_le(msg.len.to_u16())   // LEN
+    sync.push_byte((~msg.len.to_u16()).to_u8())
+    sync.push_byte((~msg.len.to_u16() >> 8u8).to_u8())  // NLEN = one's complement of LEN
+    sync.push_bytes(msg)
+    sync.push_byte(0x00u8)               // header byte of the sync-flush empty stored block
+    let sync_dec: Option<Vec<u8>> = ws_deflate_decompress(sync.view_of(), 1024u64)
+    let .Some(sd) = sync_dec else { assert false; return }
+    assert (std.bytes.to_str(sd.view_of()) ?? "") == "sync flush"
+
+    assert ws_deflate_decompress(b"definitely not deflate", 1024u64) is .None
+    assert ws_deflate_decompress(comp.view_of(), 4u64) is .None
+
+    // A masked compressed data frame with RSV1 is accepted by the deflate-aware decoder,
+    // while the same frame without negotiation is rejected as Malformed.
+    let framed: std.bytes.Bytes = wsd_make_frame(true, 0x1u8, comp.view_of(), true)
+    let (dec_ok, was_compressed): (http.WsDecoded, bool) = ws_decode_frame_deflate(framed.view_of(), 1_048_576u64, true)
+    match dec_ok {
+        .Frame { frame, consumed } => {
+            assert was_compressed
+            assert consumed == framed.len()
+            assert frame.opcode == 1u8 && frame.fin && frame.masked
+            assert frame.payload.len() == comp.len()
+        },
+        _ => assert false,
+    }
+    let (dec_no, _wc): (http.WsDecoded, bool) = ws_decode_frame_deflate(framed.view_of(), 1_048_576u64, false)
+    assert dec_no is .Malformed
+}
+
+// ---------------------------------------------------------------------------
+// Blocking loop (`run_ws_session`) over a loopback TCP pair
+// ---------------------------------------------------------------------------
+
+priv fn wsd_blocking_client(port: u16) -> bool needs { std.sys.Net } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = fd_opt else { return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // Open message announces that the connection negotiated deflate; it is small -> uncompressed.
+    let .Some((f0, c0)) = wsd_read(fd, mut inbox, true) else { return false }
+    if f0.opcode != 1u8 || c0 || wsd_text(f0) != "deflate=true" { return false }
+
+    // Compressed text message -> compressed echo.
+    let text: str = wsd_long("deflate-me-", 12)
+    let comp: Vec<u8> = wsd_deflate_text(text)
+    if !wsd_send_bytes(fd, wsd_make_frame(true, 0x1u8, comp.view_of(), true)) { return false }
+    let .Some((f1, c1)) = wsd_read(fd, mut inbox, true) else { return false }
+    if !c1 || f1.opcode != 1u8 { return false }
+    let .Some(inflated) = ws_deflate_decompress(f1.payload.view_of(), 1_048_576u64) else { return false }
+    if (std.bytes.to_str(inflated.view_of()) ?? "") != "echo:$text" { return false }
+
+    // Small message stays uncompressed (RSV1 clear).
+    if !wsd_send_bytes(fd, wsd_make_frame(true, 0x1u8, b"ok", false)) { return false }
+    let .Some((f2, c2)) = wsd_read(fd, mut inbox, true) else { return false }
+    if c2 || f2.opcode != 1u8 || wsd_text(f2) != "echo:ok" { return false }
+
+    // Fragmented compressed message: compressed bytes split across a start and continuation frame.
+    let text2: str = wsd_long("fragmented-chunk-", 10)
+    let comp2: Vec<u8> = wsd_deflate_text(text2)
+    let mid: u64 = comp2.len() / 2u64
+    if !wsd_send_bytes(fd, wsd_make_frame(false, 0x1u8, comp2[..mid], true)) { return false }
+    if !wsd_send_bytes(fd, wsd_make_frame(true, 0x0u8, comp2[mid..], false)) { return false }
+    let .Some((f3, c3)) = wsd_read(fd, mut inbox, true) else { return false }
+    if !c3 || f3.opcode != 1u8 { return false }
+    let .Some(inflated3) = ws_deflate_decompress(f3.payload.view_of(), 1_048_576u64) else { return false }
+    if (std.bytes.to_str(inflated3.view_of()) ?? "") != "echo:$text2" { return false }
+
+    // Compressed binary message -> compressed binary echo.
+    let bin_text: str = wsd_long("binary-payload-", 8)
+    let bin_comp: Vec<u8> = wsd_deflate_text(bin_text)
+    if !wsd_send_bytes(fd, wsd_make_frame(true, 0x2u8, bin_comp.view_of(), true)) { return false }
+    let .Some((f4, c4)) = wsd_read(fd, mut inbox, true) else { return false }
+    if !c4 || f4.opcode != 2u8 { return false }
+    let .Some(inflated4) = ws_deflate_decompress(f4.payload.view_of(), 1_048_576u64) else { return false }
+    let want_bin: [u8] = bin_text
+    if inflated4.len() != want_bin.len { return false }
+    for bi in 0..want_bin.len {
+        if inflated4[bi] != want_bin[bi] { return false }
+    }
+
+    // Control frames are never compressed.
+    if !wsd_send_bytes(fd, wsd_make_frame(true, 0x9u8, b"p", false)) { return false }
+    let .Some((f5, c5)) = wsd_read(fd, mut inbox, true) else { return false }
+    if c5 || f5.opcode != 0xAu8 || wsd_text(f5) != "p" { return false }
+
+    // Close handshake.
+    if !wsd_send_bytes(fd, wsd_make_frame(true, 0x8u8, b"\x03\xe8", false)) { return false }
+    let .Some((f6, _c6)) = wsd_read(fd, mut inbox, true) else { return false }
+    f6.opcode == 0x8u8
+}
+
+test "permessage-deflate: blocking session inflates compressed frames and compresses replies" {
+    provide { std.sys.Net.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let store: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex<Store>(Store { slots: Map.new() })
+        defer std.sync.Shared.release_mutex<Store>(move store)
+        let listener: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let ok: bool = scope {
+            let t_cli = fork { wsd_blocking_client(port) }
+            let srv_ok: bool = match try std.sys.Net.accept(listener) {
+                .Ok(srv_fd) => {
+                    let info: WsOpenInfo = WsOpenInfo { path_str: "/ws", pattern: "/ws", deflate: true }
+                    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+                    run_ws_session(move srv_fd, move empty, wsd_echo, move info, store)
+                    true
+                },
+                .Err(_) => false,
+            }
+            let cli_ok: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => false,
+            }
+            srv_ok && cli_ok
+        }
+        assert ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error handling: bad compressed payload -> 1007; RSV1 without negotiation -> 1002
+// ---------------------------------------------------------------------------
+
+priv fn wsd_connect(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Sends one compressed invalid payload (RSV1 set) and returns the close status code the server
+/// answers.
+priv fn wsd_bad_compressed_client(port: u16) -> u16 needs { std.sys.Net } {
+    let .Some(fd) = wsd_connect(port) else { return 0u16 }
+    defer std.sys.Net.close_quiet(move fd)
+    let payload: [u8] = b"\x07garbage"
+    if !wsd_send_bytes(fd, wsd_make_frame(true, 0x1u8, payload, true)) { return 0u16 }
+    let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    let .Some((_welcome, _wc)) = wsd_read(fd, mut inbox, true) else { return 0u16 }
+    let .Some((f, _c)) = wsd_read(fd, mut inbox, true) else { return 0u16 }
+    if f.opcode != 0x8u8 { return 0u16 }
+    wsd_close_code(f)
+}
+
+/// Sends a valid compressed frame with RSV1 set to a server that did not negotiate deflate.
+priv fn wsd_unnegotiated_client(port: u16) -> u16 needs { std.sys.Net } {
+    let .Some(fd) = wsd_connect(port) else { return 0u16 }
+    defer std.sys.Net.close_quiet(move fd)
+    let text: str = wsd_long("no-negotiation-", 8)
+    let comp: Vec<u8> = wsd_deflate_text(text)
+    if !wsd_send_bytes(fd, wsd_make_frame(true, 0x1u8, comp.view_of(), true)) { return 0u16 }
+    let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    let .Some((_welcome, _wc)) = wsd_read(fd, mut inbox, true) else { return 0u16 }
+    let .Some((f, _c)) = wsd_read(fd, mut inbox, true) else { return 0u16 }
+    if f.opcode != 0x8u8 { return 0u16 }
+    wsd_close_code(f)
+}
+
+test "permessage-deflate: invalid payload closes 1007 and unnegotiated RSV1 closes 1002" {
+    provide { std.sys.Net.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Bad compressed payload with deflate negotiated.
+        let l1: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move l1)
+        let port1: u16 = std.sys.Net.local_port(l1)?
+        let store1: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex<Store>(Store { slots: Map.new() })
+        let code1: u16 = scope {
+            let t_cli = fork { wsd_bad_compressed_client(port1) }
+            match try std.sys.Net.accept(l1) {
+                .Ok(srv_fd) => {
+                    let info: WsOpenInfo = WsOpenInfo { path_str: "/ws", pattern: "/ws", deflate: true }
+                    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+                    run_ws_session(move srv_fd, move empty, wsd_echo, move info, store1)
+                },
+                .Err(_) => {},
+            }
+            match std.tasks.Task.join<u16, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => 0u16,
+            }
+        }
+        std.sync.Shared.release_mutex<Store>(move store1)
+        assert code1 == 1007u16
+
+        // RSV1 frame when deflate was not negotiated.
+        let l2: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move l2)
+        let port2: u16 = std.sys.Net.local_port(l2)?
+        let store2: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex<Store>(Store { slots: Map.new() })
+        let code2: u16 = scope {
+            let t_cli = fork { wsd_unnegotiated_client(port2) }
+            match try std.sys.Net.accept(l2) {
+                .Ok(srv_fd) => {
+                    let info: WsOpenInfo = WsOpenInfo { path_str: "/ws", pattern: "/ws", deflate: false }
+                    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+                    run_ws_session(move srv_fd, move empty, wsd_echo, move info, store2)
+                },
+                .Err(_) => {},
+            }
+            match std.tasks.Task.join<u16, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => 0u16,
+            }
+        }
+        std.sync.Shared.release_mutex<Store>(move store2)
+        assert code2 == 1002u16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking driver (`websocket/driver.blood`)
+// ---------------------------------------------------------------------------
+
+priv fn wsd_drop_store(move s: std.sync.Shared<std.sync.Mutex<Store>>) {
+    std.sync.Shared.release_mutex<Store>(move s)
+}
+
+priv layer WsdControlLive(): WsControl {
+    let store: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex<Store>(Store { slots: Map.new() })
+    defer wsd_drop_store(move store)
+
+    fn take_ready() -> Vec<WsJob> {
+        []
+    }
+
+    fn take_broadcasts() -> Vec<WsBroadcast> {
+        []
+    }
+
+    fn subscribers(topic: str) -> Vec<u64> {
+        let _ = topic
+        []
+    }
+
+    fn invoke(key: u64, ev: u8, move payload: Vec<u8>) -> WsInvoke {
+        let _ = key
+        let ws: WsConn = WsConn {
+            store,
+            event: .Open,
+            payload: [],
+            params: [],
+            query_pairs: [],
+            headers: [],
+            keys: Map.new(),
+            cfg: Map.new(),
+            path_str: "/ws",
+            pattern: "/ws",
+            outgoing: [],
+            close_requested: false,
+            close_code: 0u16,
+            close_reason: "",
+            deflate: true,
+        }
+        if ev == 3u8 {
+            ws.event = .Close
+            let (code, reason): (u16, str) = parse_close_payload(payload.view_of())
+            ws.close_code = code
+            ws.close_reason = reason.clone()
+        } else if ev == 1u8 {
+            ws.event = .Text
+            ws.payload = move payload
+        } else if ev == 2u8 {
+            ws.event = .Binary
+            ws.payload = move payload
+        }
+        wsd_echo(mut ws)
+        let bytes: std.bytes.Bytes = ws_encode_outgoing(ws)
+        WsInvoke { bytes: move bytes, close_requested: ws.close_requested }
+    }
+
+    fn finish(key: u64) {
+        let _ = key
+    }
+}
+
+priv fn wsd_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?
+    let server: std.os.Fd = match try std.sys.Net.accept(listener) {
+        .Ok(fd) => move fd,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move client)
+            fail err
+        },
+    }
+    (move server, move client)
+}
+
+priv fn wsd_nb_pump(mut live: WsLive, mut ws_poll: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll, WsControl } {
+    let evs: Vec<std.sys.PollEvent> = []
+    let _ = try std.sys.Poll.wait(mut ws_poll, mut evs, Option.Some(1_000_000_000u64))
+    let alive: bool = true
+    for i in 0..evs.len() {
+        let ev: std.sys.PollEvent = evs[i]
+        if ev.token.raw == live.key {
+            alive = ws_live_handle_event(mut live, mut ws_poll, ev.readable, ev.writable, ev.hangup, ev.error)
+        }
+    }
+    alive
+}
+
+test "permessage-deflate: non-blocking driver compresses, inflates and reassembles" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, WsdControlLive() } {
+        let pair: Result<(std.os.Fd, std.os.Fd), std.sys.IoError> = try wsd_pair()
+        let .Ok(fds) = pair else { assert false; return }
+        let (srv_fd, cli_fd): (std.os.Fd, std.os.Fd) = fds
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let fd_raw: i32 = std.os.into_raw(move srv_fd)
+        let ws_poll: std.sys.Poller = std.sys.Poll.open()?
+        defer close_poller_quiet(mut ws_poll)
+        let job: WsJob = WsJob { key: 7u64, fd_raw, buffered: std.bytes.Bytes.new(), max_message: 1_048_576u64, deflate: true }
+        let .Some(live) = ws_live_start(move job) else { assert false; return }
+        let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut ws_poll, live.fd_raw, std.sys.Token { raw: 7u64 }, std.sys.Interest.of(.Readable))
+        assert reg is .Ok(_)
+        let open_inv: WsInvoke = WsControl.invoke(7u64, 0u8, [])
+        ws_live_append(mut live, open_inv.bytes)
+        assert ws_live_flush(mut live)
+        ws_live_refresh_interest(mut live, mut ws_poll)
+
+        let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+        let .Some((f0, c0)) = wsd_read(cli_fd, mut inbox, true) else { assert false; return }
+        assert f0.opcode == 1u8 && !c0 && wsd_text(f0) == "deflate=true"
+
+        // Compressed text in -> compressed echo out.
+        let text: str = wsd_long("driver-deflate-", 12)
+        let comp: Vec<u8> = wsd_deflate_text(text)
+        assert wsd_send_bytes(cli_fd, wsd_make_frame(true, 0x1u8, comp.view_of(), true))
+        assert wsd_nb_pump(mut live, mut ws_poll)
+        let .Some((f1, c1)) = wsd_read(cli_fd, mut inbox, true) else { assert false; return }
+        assert c1 && f1.opcode == 1u8
+        let .Some(inflated) = ws_deflate_decompress(f1.payload.view_of(), 1_048_576u64) else { assert false; return }
+        assert (std.bytes.to_str(inflated.view_of()) ?? "") == "echo:$text"
+
+        // Small message stays uncompressed.
+        assert wsd_send_bytes(cli_fd, wsd_make_frame(true, 0x1u8, b"ok", false))
+        assert wsd_nb_pump(mut live, mut ws_poll)
+        let .Some((f2, c2)) = wsd_read(cli_fd, mut inbox, true) else { assert false; return }
+        assert !c2 && wsd_text(f2) == "echo:ok"
+
+        // Fragmented compressed message.
+        let text2: str = wsd_long("driver-fragment-", 10)
+        let comp2: Vec<u8> = wsd_deflate_text(text2)
+        let mid: u64 = comp2.len() / 2u64
+        assert wsd_send_bytes(cli_fd, wsd_make_frame(false, 0x1u8, comp2[..mid], true))
+        assert wsd_send_bytes(cli_fd, wsd_make_frame(true, 0x0u8, comp2[mid..], false))
+        assert wsd_nb_pump(mut live, mut ws_poll)
+        let .Some((f3, c3)) = wsd_read(cli_fd, mut inbox, true) else { assert false; return }
+        assert c3 && f3.opcode == 1u8
+        let .Some(inflated3) = ws_deflate_decompress(f3.payload.view_of(), 1_048_576u64) else { assert false; return }
+        assert (std.bytes.to_str(inflated3.view_of()) ?? "") == "echo:$text2"
+
+        // Ping/pong stays uncompressed.
+        assert wsd_send_bytes(cli_fd, wsd_make_frame(true, 0x9u8, b"ping!", false))
+        assert wsd_nb_pump(mut live, mut ws_poll)
+        let .Some((f4, c4)) = wsd_read(cli_fd, mut inbox, true) else { assert false; return }
+        assert !c4 && f4.opcode == 0xAu8 && wsd_text(f4) == "ping!"
+
+        // Client close: driver echoes close and retires the session.
+        assert wsd_send_bytes(cli_fd, wsd_make_frame(true, 0x8u8, b"\x03\xe8", false))
+        let alive: bool = wsd_nb_pump(mut live, mut ws_poll)
+        assert !alive
+        let .Some((f5, _c5)) = wsd_read(cli_fd, mut inbox, true) else { assert false; return }
+        assert f5.opcode == 0x8u8
+        ws_live_retire(move live, mut ws_poll)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handshake through the Exchange layer
+// ---------------------------------------------------------------------------
+
+priv fn wsd_route_raw(raw: str, router: http.Router) -> Option<http.Request> {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    let parsed: http.Parsed = http.next_request(rx.view_of(), mut scan, rx.len())
+    match parsed {
+        .Whole { req: wire } => {
+            let req: http.Request = http.Request.from_wire(wire, move rx)
+            let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+            let path_off: u64 = req.head.target.off.to_u64()
+            match router.match_bytes(req.head.method, req.path(), mut spans) {
+                .Found { index, param_count } => {
+                    req.route_id = index.to_u32()
+                    req.match_status = 200u16
+                    req.param_count = param_count
+                    for i in 0..param_count.to_u64() {
+                        let sp: http.ParamSpan = spans[i]
+                        req.params[i] = std.bytes.Span { off: (path_off + sp.off.to_u64()).to_u32(), len: sp.len }
+                    }
+                    .Some(req)
+                },
+                _ => {
+                    req.match_status = 404u16
+                    .Some(req)
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
+test "permessage-deflate: Exchange handshake accepts the extension only when enabled" {
+    let e = Engine.new()
+    e.set_websocket_deflate(true)
+    assert e.websocket_deflate_enabled()
+    e.websocket("/ws", wsd_echo)
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([3u8; 16])
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Net.Live, std.sys.Clock.Live, http.SseHub.None, VeinExchange(move e) } {
+        let router: http.Router = http.compile_exchange()?
+        let raw: str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+        let .Some(req) = wsd_route_raw(raw, router) else { assert false; return }
+        let conn: http.ConnId = http.ConnId { slot: 21u32, gen: 1u32 }
+        let meta: http.RequestMeta = http.RequestMeta.from_request(req, conn, 501u64, 0u64, http.BodyPlan.Buffer {})
+        let out: http.Outcome = http.Exchange.handle(meta, mut req, http.CompletedBody.Empty)
+        match out {
+            .Upgrade { head, .. } => {
+                assert head.status == 101u16
+                assert head.headers.get("Sec-WebSocket-Extensions") == .Some(WS_DEFLATE_RESPONSE)
+            },
+            _ => assert false,
+        }
+
+        // Client does not offer the extension: no extension header in the response.
+        let raw2: str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        let .Some(req2) = wsd_route_raw(raw2, router) else { assert false; return }
+        let conn2: http.ConnId = http.ConnId { slot: 22u32, gen: 1u32 }
+        let meta2: http.RequestMeta = http.RequestMeta.from_request(req2, conn2, 502u64, 0u64, http.BodyPlan.Buffer {})
+        let out2: http.Outcome = http.Exchange.handle(meta2, mut req2, http.CompletedBody.Empty)
+        match out2 {
+            .Upgrade { head, .. } => {
+                assert head.status == 101u16
+                assert head.headers.get("Sec-WebSocket-Extensions") is .None
+            },
+            _ => assert false,
+        }
+    }
+    let _ = key
+}

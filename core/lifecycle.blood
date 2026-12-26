@@ -1,0 +1,101 @@
+/// Lifecycle hooks: run plain functions when a serving layer starts (`Engine.on_startup`) and
+/// after it stops (`Engine.on_shutdown`). Hooks receive a [`Lifecycle`] handle with typed access
+/// to the engine's shared JSON store and config snapshot, so startup work can seed state that
+/// handlers read with `Context.managed` and shutdown work can record/clean it up:
+///
+///     fn boot(l: vein.Lifecycle) {
+///         l.set("started", "yes")
+///     }
+///     e.on_startup(boot)
+///     // handler: c.string(200u16, c.managed::<str>("started") ?? "no")
+///
+/// Hooks are plain function pointers (`fn(mut Lifecycle)`) because stored closures cannot capture
+/// state and cannot declare `needs`. They run once in registration order in the `VeinApp` and
+/// `VeinExchange` layers (both live servers and in-memory tests).
+namespace vein
+
+/// State handle passed to startup/shutdown hooks.
+pub struct Lifecycle {
+    priv store: view std.sync.Shared<std.sync.Mutex<Store>>,
+    priv cfg: Map<str, str>,
+}
+
+/// Registers `h` to run once when a serving layer starts (in registration order).
+pub fn Engine.on_startup(mut e: Engine, h: fn(mut Lifecycle)) {
+    e.startup_hooks.push(h)
+}
+
+/// Registers `h` to run once after a serving layer stops, before the engine is released (in
+/// registration order).
+pub fn Engine.on_shutdown(mut e: Engine, h: fn(mut Lifecycle)) {
+    e.shutdown_hooks.push(h)
+}
+
+/// Number of startup hooks registered (useful in tests).
+pub fn Engine.startup_hook_count(e: Engine) -> u64 {
+    e.startup_hooks.len()
+}
+
+/// Number of shutdown hooks registered.
+pub fn Engine.shutdown_hook_count(e: Engine) -> u64 {
+    e.shutdown_hooks.len()
+}
+
+/// Stores a typed value (`@derive(std.Json)`) in the engine store under `key`; handlers read it
+/// with `Context.managed::<T>(key)`.
+pub fn Lifecycle.set<T: std.Json>(l: Lifecycle, key: str, value: T) {
+    let raw: str = std.json.encode(value)
+    std.sync.Shared.with_mutex<Store, ()>(l.store, |mut s: Store| -> () {
+        s.slots.insert(key.clone(), raw.clone())
+        s.dirty = true
+    })
+}
+
+/// Reads a typed value from the engine store under `key`, or `None`.
+pub fn Lifecycle.get<T: std.Json>(l: Lifecycle, key: str) -> Option<T> {
+    let found: Option<str> = std.sync.Shared.with_mutex<Store, Option<str>>(l.store, |mut s: Store| -> Option<str> {
+        match s.slots.get_view(key) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        }
+    })
+    let .Some(raw) = found else { return .None }
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Removes `key` from the engine store.
+pub fn Lifecycle.remove(l: Lifecycle, key: str) {
+    std.sync.Shared.with_mutex<Store, ()>(l.store, |mut s: Store| -> () {
+        let _ = s.slots.remove(key)
+        s.dirty = true
+    })
+}
+
+/// Reads a config entry from the engine config snapshot (`Engine.set_config` / config files).
+pub fn Lifecycle.config(l: Lifecycle, key: str) -> Option<str> {
+    match l.cfg.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Runs startup hooks in registration order.
+priv fn run_startup_hooks(e: Engine) {
+    let hooks: Vec<fn(mut Lifecycle)> = e.startup_hooks.clone()
+    for h in hooks {
+        let l: Lifecycle = Lifecycle { store: e.store, cfg: e.cfg.clone() }
+        h(mut l)
+    }
+}
+
+/// Runs shutdown hooks in registration order.
+priv fn run_shutdown_hooks(e: Engine) {
+    let hooks: Vec<fn(mut Lifecycle)> = e.shutdown_hooks.clone()
+    for h in hooks {
+        let l: Lifecycle = Lifecycle { store: e.store, cfg: e.cfg.clone() }
+        h(mut l)
+    }
+}

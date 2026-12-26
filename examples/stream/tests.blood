@@ -1,0 +1,25 @@
+namespace vein.examples.stream.tests
+
+// In-memory tests for the streaming example's ordinary and chunked routes. Live loopback
+// SSE/WebSocket behavior is covered by vein's own tests; here we verify the example routes build
+// and answer through `VeinExchange`.
+
+test "stream example: ping and chunked stream over the Exchange layer" {
+    let e = vein.examples.stream.app()
+    provide {
+        std.sys.Stdio.Null,
+        std.sys.MemFs(),
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([4u8; 16]), http.SseHubConfig {}),
+        vein.VeinExchange(move e),
+    } {
+        let ping = vein.xget("/ping")
+        assert ping.status == 200
+        assert ping.text() == "pong\n"
+
+        let stream = vein.xget("/stream")
+        assert stream.status == 200
+        assert stream.text() == "line 0\nline 1\nline 2\n"
+    }
+}

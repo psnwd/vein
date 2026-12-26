@@ -1,0 +1,629 @@
+/// WebSocket support: the `WsConn` passed to `Engine.websocket` handlers and the blocking
+/// frame loop the `VeinExchange` layer runs after a `101` upgrade detaches the socket.
+namespace vein
+
+/// Kind of WebSocket event delivered to a `WsConn` handler.
+@derive(Copy, std.Eq, std.Show)
+pub enum WsEvent {
+    /// The handshake completed; the handler runs once with this event before any messages.
+    Open,
+    /// A complete text message arrived (see `WsConn.text`).
+    Text,
+    /// A complete binary message arrived (see `WsConn.data`).
+    Binary,
+    /// The peer sent a close frame (the last event of a session). `WsConn.close_code` and
+    /// `WsConn.close_reason` report the peer's status code and reason; outgoing sends are
+    /// flushed before the close handshake is completed.
+    Close,
+}
+
+@derive(Copy, std.Eq)
+priv enum WsOutKind {
+    Text,
+    Binary,
+    Ping,
+    Close,
+}
+
+priv struct WsOut {
+    priv kind: WsOutKind,
+    priv text: str = "",
+    priv bytes: Vec<u8> = [],
+    priv code: u16 = 0u16,
+    priv reason: str = "",
+}
+
+/// Request snapshot and WebSocket connection state handed to a `fn(mut WsConn)` handler.
+///
+/// The handler runs on the connection thread: once with `WsEvent.Open`, then once per complete
+/// text or binary message. It can send any number of messages with `send_text`/`send_binary`/
+/// `ping` and end the session with `close`; all methods are pure, the layer performs the socket
+/// I/O after the handler returns.
+///
+/// Accessors mirror the `Context` request side: `param`, `query`, `header`, `key`, `config`,
+/// `path`, `route_pattern`, and the shared state store (`store_get`, `store_set`, ...).
+pub struct WsConn {
+    priv store: view std.sync.Shared<std.sync.Mutex<Store>>,
+    priv event: WsEvent,
+    priv payload: Vec<u8>,
+    priv params: Vec<(str, str)>,
+    priv query_pairs: Vec<(str, str)>,
+    priv headers: Vec<(str, str)>,
+    priv keys: Map<str, str>,
+    priv cfg: Map<str, str>,
+    priv path_str: str,
+    priv pattern: str,
+    priv outgoing: Vec<WsOut>,
+    priv close_requested: bool,
+    priv close_code: u16,
+    priv close_reason: str,
+    /// Negotiated `permessage-deflate` for this connection (RFC 7692).
+    priv deflate: bool = false,
+    /// Session key assigned by the Exchange layer (used for broadcast subscriptions).
+    priv key: u64 = 0u64,
+    /// Topics this session receives broadcasts for (`WsConn.subscribe`).
+    priv subscriptions: Vec<str> = [],
+}
+
+/// One upgraded WebSocket connection handed from `VeinExchange.on_upgrade` to the poll loop
+/// (`serve_exchange_poll`): the socket plus the facts the non-blocking driver needs. The handler
+/// and request snapshot stay in the layer behind [[WsControl]].
+pub struct WsJob {
+    pub key: u64,
+    pub fd_raw: i32,
+    pub buffered: std.bytes.Bytes,
+    pub max_message: u64 = 1_048_576u64,
+    pub deflate: bool = false,
+}
+
+/// Result of one handler invocation through [[WsControl.invoke]]: the encoded outgoing frames and
+/// whether the handler ended the session (`ws.close`).
+pub struct WsInvoke {
+    pub bytes: std.bytes.Bytes,
+    pub close_requested: bool,
+    /// Topics the session is subscribed to after this invocation (`WsConn.subscribe`).
+    pub subscriptions: Vec<str> = [],
+}
+
+/// Snapshot captured at handshake time and handed to `on_upgrade`.
+priv struct WsOpenInfo {
+    priv route_id: u32 = 0u32,
+    priv max_message: u64 = 1_048_576u64,
+    priv params: Vec<(str, str)> = [],
+    priv query_pairs: Vec<(str, str)> = [],
+    priv headers: Vec<(str, str)> = [],
+    priv keys: Map<str, str> = Map.new(),
+    priv cfg: Map<str, str> = Map.new(),
+    priv path_str: str = "",
+    priv pattern: str = "",
+    priv deflate: bool = false,
+}
+
+// ---------------------------------------------------------------------------
+// WsConn accessors
+// ---------------------------------------------------------------------------
+
+/// The event kind for this invocation: `.Open` for the first call, then `.Text` or `.Binary`
+/// for each complete message.
+pub fn WsConn.kind(ws: WsConn) -> WsEvent {
+    ws.event
+}
+
+/// Text of a `.Text` message, decoded as UTF-8 (the frame loop rejects invalid UTF-8 first);
+/// `""` for other events.
+pub fn WsConn.text(ws: WsConn) -> str {
+    if ws.event is .Text {
+        std.bytes.to_str(ws.payload.view_of()) ?? ""
+    } else {
+        ""
+    }
+}
+
+/// Raw payload bytes of the current `.Text` or `.Binary` message.
+pub fn WsConn.data(ws: WsConn) -> [u8] from { ws } {
+    ws.payload.view_of()
+}
+
+/// URL path of the upgrade request.
+pub fn WsConn.path(ws: WsConn) -> str {
+    ws.path_str.clone()
+}
+
+/// The matched route pattern (`"/ws/chat/:room"`).
+pub fn WsConn.route_pattern(ws: WsConn) -> str {
+    ws.pattern.clone()
+}
+
+/// Decoded route parameter `name`, or `""`.
+pub fn WsConn.param(ws: WsConn, name: str) -> str {
+    for pair in ws.params {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+/// Query parameter `key` of the upgrade request, or `None`.
+pub fn WsConn.query(ws: WsConn, key: str) -> Option<str> {
+    http.Form.get_cloned(ws.query_pairs, key)
+}
+
+/// Query parameter `key`, or `fallback`.
+pub fn WsConn.query_or(ws: WsConn, key: str, fallback: str) -> str {
+    match ws.query(key) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+/// Request header `name` (ASCII case-insensitive), or `""`.
+pub fn WsConn.header(ws: WsConn, name: str) -> str {
+    for pair in ws.headers {
+        if pair.0.eq_ignore_ascii_case(name) { return pair.1.clone() }
+    }
+    ""
+}
+
+/// Context key set by middleware during the handshake (for example `"user"` after
+/// `basic_auth`), or `None`.
+pub fn WsConn.key(ws: WsConn, key: str) -> Option<str> {
+    match ws.keys.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Context key `key`, or `""`.
+pub fn WsConn.must_key(ws: WsConn, key: str) -> str {
+    ws.key(key) ?? ""
+}
+
+/// Route config entry `key` captured at registration (see `Engine.set_config`), or `None`.
+pub fn WsConn.config(ws: WsConn, key: str) -> Option<str> {
+    match ws.cfg.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Queues a text frame to send when the handler returns.
+pub fn WsConn.send_text(mut ws: WsConn, text: str) {
+    ws.outgoing.push(WsOut { kind: .Text, text: text.clone() })
+}
+
+/// Queues a binary frame to send when the handler returns.
+pub fn WsConn.send_binary(mut ws: WsConn, bytes: [u8]) {
+    let copy: Vec<u8> = []
+    copy.push_bytes(bytes)
+    ws.outgoing.push(WsOut { kind: .Binary, bytes: move copy })
+}
+
+/// Queues a ping control frame.
+pub fn WsConn.ping(mut ws: WsConn, text: str) {
+    ws.outgoing.push(WsOut { kind: .Ping, text: text.clone() })
+}
+
+/// Queues a close frame with `code` and `reason` and ends the session after the current handler
+/// returns (outgoing messages queued before `close` are sent first).
+pub fn WsConn.close(mut ws: WsConn, code: u16, reason: str) {
+    ws.outgoing.push(WsOut { kind: .Close, code, reason: reason.clone() })
+    ws.close_requested = true
+}
+
+/// Close status code sent by the peer: valid inside the `.Close` event; `1005` when the peer's
+/// close frame carried no status code.
+pub fn WsConn.close_code(ws: WsConn) -> u16 {
+    ws.close_code
+}
+
+/// Close reason sent by the peer (valid inside the `.Close` event; empty when none).
+pub fn WsConn.close_reason(ws: WsConn) -> str {
+    ws.close_reason.clone()
+}
+
+/// Subscribes this session to broadcast `topic`: messages queued with `Context.ws_broadcast` or
+/// `WsConn.broadcast` for that topic are sent to this connection as text frames.
+pub fn WsConn.subscribe(mut ws: WsConn, topic: str) {
+    if topic.len() == 0u64 { return }
+    if !ws.subscriptions.contains(topic) { ws.subscriptions.push(topic.clone()) }
+}
+
+/// Removes a subscription added with `WsConn.subscribe`.
+pub fn WsConn.unsubscribe(mut ws: WsConn, topic: str) {
+    let kept: Vec<str> = []
+    for t in ws.subscriptions {
+        if t != topic { kept.push(t.clone()) }
+    }
+    ws.subscriptions = move kept
+}
+
+/// Topics this session is currently subscribed to.
+pub fn WsConn.subscribed_topics(ws: WsConn) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in ws.subscriptions { out.push(t.clone()) }
+    out
+}
+
+/// Queues a text broadcast for every WebSocket session subscribed to `topic`
+/// (`WsConn.subscribe` / `Context.ws_broadcast`). Delivered by `Engine.run_exchange*` on its next
+/// reactor turn.
+pub fn WsConn.broadcast(ws: WsConn, topic: str, text: str) {
+    let msg: WsBroadcast = WsBroadcast { topic: topic.clone(), text: text.clone() }
+    std.sync.Shared.with_mutex<Store, ()>(ws.store, |mut s: Store| -> () {
+        s.ws_outbox.push(msg.clone())
+    })
+}
+
+/// Stores `value` as JSON under `key` in the engine-wide shared store.
+pub fn WsConn.store_set<T: std.Json>(mut ws: WsConn, key: str, value: T) {
+    let text: str = std.json.encode(value)
+    std.sync.Shared.with_mutex<Store, ()>(ws.store, |mut s: Store| -> () {
+        s.slots.insert(key.clone(), text.clone())
+        s.dirty = true
+    })
+}
+
+/// Reads and decodes the JSON value stored under `key`, or `None`.
+pub fn WsConn.store_get<T: std.Json>(ws: WsConn, key: str) -> Option<T> {
+    let found: Option<str> = std.sync.Shared.with_mutex<Store, Option<str>>(ws.store, |mut s: Store| -> Option<str> {
+        match s.slots.get_view(key) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        }
+    })
+    let .Some(raw) = found else { return .None }
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handshake and frame loop (used by the VeinExchange layer)
+// ---------------------------------------------------------------------------
+
+/// Builds the `101 Switching Protocols` head for a WebSocket handshake, or `None` when
+/// `client_key` is not a valid `Sec-WebSocket-Key`. Non-empty `extension` is sent as
+/// `Sec-WebSocket-Extensions` (for example the accepted `permessage-deflate` parameters).
+priv fn ws_accept_head(client_key: str, protocol: str = "", extension: str = "") -> Option<http.ResponseHead> {
+    let accept: str = http.websocket_accept_key(client_key)
+    if accept.len() == 0u64 { return .None }
+    let head: http.ResponseHead = http.ResponseHead.new(101u16)
+    let ok: bool = true
+    match try head.headers.set("Upgrade", "websocket") {
+        .Ok(_) => {},
+        .Err(_) => { ok = false },
+    }
+    match try head.headers.set("Connection", "Upgrade") {
+        .Ok(_) => {},
+        .Err(_) => { ok = false },
+    }
+    match try head.headers.set("Sec-WebSocket-Accept", accept) {
+        .Ok(_) => {},
+        .Err(_) => { ok = false },
+    }
+    if protocol.len() > 0u64 {
+        match try head.headers.set("Sec-WebSocket-Protocol", protocol) {
+            .Ok(_) => {},
+            .Err(_) => { ok = false },
+        }
+    }
+    if extension.len() > 0u64 {
+        match try head.headers.set("Sec-WebSocket-Extensions", extension) {
+            .Ok(_) => {},
+            .Err(_) => { ok = false },
+        }
+    }
+    if !ok { return .None }
+    .Some(head)
+}
+
+/// Selects `configured` as the WebSocket subprotocol when the client's
+/// `Sec-WebSocket-Protocol` header offers it (comma-separated tokens); otherwise `""`.
+priv fn select_subprotocol(offered: str, configured: str) -> str {
+    if configured.len() == 0u64 || offered.len() == 0u64 { return "" }
+    for part in offered.split(",") {
+        if part.trim() == configured { return configured.clone() }
+    }
+    ""
+}
+
+/// Decodes a close frame payload into `(status code, reason)`; `1005` when the payload is empty.
+priv fn parse_close_payload(payload: [u8]) -> (u16, str) {
+    if payload.len < 2u64 { return (1005u16, "") }
+    let hi: u16 = payload[0].to_u16() << 8u8
+    let code: u16 = hi | payload[1].to_u16()
+    let reason: str = if payload.len > 2u64 {
+        std.bytes.to_str(payload[2..payload.len]) ?? ""
+    } else {
+        ""
+    }
+    (code, reason)
+}
+
+/// Snapshots the header block of `req` into lowercase `(name, value)` pairs.
+priv fn snapshot_request_headers(req: http.Request) -> Vec<(str, str)> {
+    let raw: [u8] = req.rx.view_span(req.head.headers)
+    let text: str = std.bytes.to_str(raw) ?? ""
+    let out: Vec<(str, str)> = []
+    for line in text.split("\r\n") {
+        let l: str = line.trim()
+        if l.len() == 0u64 { continue }
+        let colon: u64 = match try l.find(":") {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let name: str = std.text.ascii_lower_str(l[..colon].trim())
+        out.push((name, l[colon + 1u64..].trim().clone()))
+    }
+    out
+}
+
+priv fn ws_try_send(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.send(fd, bytes) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Sends a close frame with `code` and `reason` (best effort).
+priv fn ws_send_close(fd: std.os.Fd, code: u16, reason: str) needs { std.sys.Net } {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + reason.len())
+    payload.push_u16_be(code)
+    payload.push_str(reason)
+    let tx: std.bytes.Bytes = http.ws_encode_frame(true, 0x8u8, payload.view_of(), Option.None)
+    let _ = ws_try_send(fd, tx.view_of())
+}
+
+/// Sends an unsolicited pong frame (answer to a ping).
+priv fn ws_send_pong(fd: std.os.Fd, payload: [u8]) needs { std.sys.Net } {
+    let tx: std.bytes.Bytes = http.ws_encode_frame(true, 0xAu8, payload, Option.None)
+    let _ = ws_try_send(fd, tx.view_of())
+}
+
+/// Encodes every queued outgoing frame in `ws.outgoing` into one byte buffer.
+priv fn ws_encode_outgoing(ws: WsConn) -> std.bytes.Bytes {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    if ws.outgoing.len() == 0u64 { return tx }
+    for i in 0..ws.outgoing.len() {
+        let out = ws.outgoing[i]
+        match out.kind {
+            .Text => {
+                let tb: [u8] = out.text
+                ws_encode_data_frame_into(mut tx, 0x1u8, tb, ws.deflate)
+            },
+            .Binary => ws_encode_data_frame_into(mut tx, 0x2u8, out.bytes.view_of(), ws.deflate),
+            .Ping => {
+                let tb: [u8] = out.text
+                http.ws_encode_frame_into(mut tx, true, 0x9u8, tb, Option.None)
+            },
+            .Close => {
+                let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + out.reason.len())
+                payload.push_u16_be(out.code)
+                payload.push_str(out.reason)
+                http.ws_encode_frame_into(mut tx, true, 0x8u8, payload.view_of(), Option.None)
+            },
+        }
+    }
+    tx
+}
+
+/// Encodes one close control frame (`code` + `reason`).
+priv fn ws_close_frame_bytes(code: u16, reason: str) -> std.bytes.Bytes {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + reason.len())
+    payload.push_u16_be(code)
+    payload.push_str(reason)
+    http.ws_encode_frame(true, 0x8u8, payload.view_of(), Option.None)
+}
+
+/// Encodes one pong control frame.
+priv fn ws_pong_frame_bytes(payload: [u8]) -> std.bytes.Bytes {
+    http.ws_encode_frame(true, 0xAu8, payload, Option.None)
+}
+
+/// Encodes every queued outgoing frame in `ws.outgoing` and writes it to `fd`. Returns `false`
+/// on a socket error.
+priv fn ws_flush_outgoing(fd: std.os.Fd, ws: WsConn) -> bool needs { std.sys.Net } {
+    if ws.outgoing.len() == 0u64 { return true }
+    let tx: std.bytes.Bytes = ws_encode_outgoing(ws)
+    if tx.len() > 0u64 {
+        return ws_try_send(fd, tx.view_of())
+    }
+    true
+}
+
+/// Invokes `h` for the `Open` event and flushes its outgoing frames. Returns `false` when the
+/// handler closed the session or the socket write failed.
+priv fn ws_open(fd: std.os.Fd, h: fn(mut WsConn) -> (), mut ws: WsConn) -> bool needs { std.sys.Net } {
+    ws.event = .Open
+    ws.payload.clear()
+    ws.outgoing.clear()
+    ws.close_requested = false
+    h(mut ws)
+    let ok: bool = ws_flush_outgoing(fd, ws)
+    !ws.close_requested && ok
+}
+
+/// Invokes `h` for one complete text/binary message and flushes its outgoing frames.
+priv fn ws_deliver(fd: std.os.Fd, h: fn(mut WsConn) -> (), mut ws: WsConn, opcode: u8, payload: [u8]) -> bool needs { std.sys.Net } {
+    if opcode == 0x1u8 {
+        ws.event = .Text
+    } else {
+        ws.event = .Binary
+    }
+    ws.payload.clear()
+    ws.payload.push_bytes(payload)
+    ws.outgoing.clear()
+    ws.close_requested = false
+    h(mut ws)
+    let ok: bool = ws_flush_outgoing(fd, ws)
+    ws.payload.clear()
+    !ws.close_requested && ok
+}
+
+/// Blocking WebSocket session loop over a detached upgrade socket: runs the `Open` event, then
+/// reads masked client frames, answers pings, reassembles fragments, invokes `h` for each text
+/// or binary message, and finishes the close handshake.
+priv fn run_ws_session(
+    move fd: std.os.Fd,
+    move buffered: std.bytes.Bytes,
+    h: fn(mut WsConn) -> (),
+    move info: WsOpenInfo,
+    store: view std.sync.Shared<std.sync.Mutex<Store>>,
+) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, false)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let max_message: u64 = info.max_message
+    let deflate: bool = info.deflate
+    let WsOpenInfo { params, query_pairs, headers, keys, cfg, path_str, pattern, .. } = move info
+    let ws: WsConn = WsConn {
+        store,
+        event: .Open,
+        payload: [],
+        params: move params,
+        query_pairs: move query_pairs,
+        headers: move headers,
+        keys: move keys,
+        cfg: move cfg,
+        path_str: move path_str,
+        pattern: move pattern,
+        outgoing: [],
+        close_requested: false,
+        close_code: 0u16,
+        close_reason: "",
+        deflate,
+    }
+    if !ws_open(fd, h, mut ws) { return }
+    let inbox: std.bytes.Bytes = move buffered
+    let frag: std.bytes.Bytes = std.bytes.Bytes.new()
+    let frag_opcode: u8 = 0u8
+    let frag_compressed: bool = false
+    let pos: u64 = 0u64
+    loop {
+        let (decoded, compressed): (http.WsDecoded, bool) = ws_decode_frame_deflate(
+            inbox.view_range(pos, inbox.len()), max_message, deflate,
+        )
+        match decoded {
+            .Incomplete => {
+                // Drop the consumed prefix so the buffer does not grow forever.
+                if pos > 0u64 {
+                    let rest: Vec<u8> = []
+                    rest.push_bytes(inbox.view_range(pos, inbox.len()))
+                    inbox.clear()
+                    inbox.push_bytes(rest.view_of())
+                    pos = 0u64
+                }
+                let got: u64 = match try std.sys.Net.recv(fd, mut inbox) {
+                    .Ok(n) => n,
+                    .Err(_) => break,
+                }
+                if got == 0u64 { break }
+            },
+            .TooLarge { .. } => {
+                ws_send_close(fd, 1009u16, "message too big")
+                break
+            },
+            .Malformed => {
+                ws_send_close(fd, 1002u16, "protocol error")
+                break
+            },
+            .Frame { frame, consumed } => {
+                pos += consumed
+                if !frame.masked {
+                    ws_send_close(fd, 1002u16, "client frame must be masked")
+                    break
+                }
+                let op: u8 = frame.opcode
+                if op == 0x8u8 {
+                    if compressed {
+                        ws_send_close(fd, 1002u16, "protocol error")
+                        break
+                    }
+                    let (code, reason): (u16, str) = parse_close_payload(frame.payload.view_of())
+                    ws.event = .Close
+                    ws.payload.clear()
+                    ws.close_code = code
+                    ws.close_reason = reason.clone()
+                    ws.outgoing.clear()
+                    ws.close_requested = false
+                    h(mut ws)
+                    let _ = ws_flush_outgoing(fd, ws)
+                    if !ws.close_requested {
+                        // Echo the peer's close code when it is a valid status code.
+                        let echo: u16 = if code >= 1000u16 && code <= 4999u16 { code } else { 1000u16 }
+                        ws_send_close(fd, echo, "")
+                    }
+                    break
+                } else if op == 0x9u8 {
+                    if compressed {
+                        ws_send_close(fd, 1002u16, "protocol error")
+                        break
+                    }
+                    ws_send_pong(fd, frame.payload.view_of())
+                } else if op == 0xAu8 {
+                    if compressed {
+                        ws_send_close(fd, 1002u16, "protocol error")
+                        break
+                    }
+                } else if op == 0x1u8 || op == 0x2u8 {
+                    if !frame.fin {
+                        frag.clear()
+                        frag.push_bytes(frame.payload.view_of())
+                        frag_opcode = op
+                        frag_compressed = compressed
+                    } else if compressed {
+                        let .Some(inflated) = ws_deflate_decompress(frame.payload.view_of(), max_message) else {
+                            ws_send_close(fd, 1007u16, "invalid payload")
+                            break
+                        }
+                        if op == 0x1u8 && !std.bytes.is_valid_utf8(inflated.view_of()) {
+                            ws_send_close(fd, 1007u16, "invalid payload")
+                            break
+                        }
+                        if !ws_deliver(fd, h, mut ws, op, inflated.view_of()) {
+                            break
+                        }
+                    } else if !ws_deliver(fd, h, mut ws, op, frame.payload.view_of()) {
+                        break
+                    }
+                } else if op == 0x0u8 {
+                    if frag_opcode == 0u8 {
+                        ws_send_close(fd, 1002u16, "unexpected continuation")
+                        break
+                    }
+                    frag.push_bytes(frame.payload.view_of())
+                    if frame.fin {
+                        let opc: u8 = frag_opcode
+                        frag_opcode = 0u8
+                        let was_compressed: bool = frag_compressed
+                        frag_compressed = false
+                        let ok: bool = true
+                        if was_compressed {
+                            match ws_deflate_decompress(frag.view_of(), max_message) {
+                                .Some(inflated) => {
+                                    if opc == 0x1u8 && !std.bytes.is_valid_utf8(inflated.view_of()) {
+                                        ws_send_close(fd, 1007u16, "invalid payload")
+                                        ok = false
+                                    } else {
+                                        ok = ws_deliver(fd, h, mut ws, opc, inflated.view_of())
+                                    }
+                                },
+                                .None => {
+                                    ws_send_close(fd, 1007u16, "invalid payload")
+                                    ok = false
+                                },
+                            }
+                        } else {
+                            ok = ws_deliver(fd, h, mut ws, opc, frag.view_of())
+                        }
+                        frag.clear()
+                        if !ok { break }
+                    }
+                }
+            },
+        }
+    }
+}

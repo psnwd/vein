@@ -1,0 +1,50 @@
+namespace vein.examples.hello
+
+// Run with `blood run examples/hello/main.blood` (or `blood run vein.examples.hello.main`) from the
+// workspace root, then:
+//   curl http://localhost:8080/ping
+//   curl http://localhost:8080/hello/Ada
+// Ctrl-C (SIGINT) or SIGTERM drains in-flight requests and exits cleanly (`run_on_signals`).
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Pong {
+    pub message: str,
+}
+
+pub fn ping(mut c: vein.Context) {
+    c.json(200u16, Pong { message: "pong" })
+}
+
+pub fn greet(mut c: vein.Context) {
+    let name: str = c.param("name")
+    c.string(200u16, "hello $name\n")
+}
+
+pub fn not_found(mut c: vein.Context) {
+    c.json(404u16, Pong { message: "no such route" })
+}
+
+/// Builds the hello engine (used by `main` and the in-memory tests).
+pub fn app() -> vein.Engine {
+    let e = vein.default()
+    e.get("/ping", ping)
+    e.get("/hello/:name", greet)
+    e.no_route(not_found)
+    e
+}
+
+pub fn main() -> u8 {
+    let e = app()
+    provide { std.sys.Host } {
+        let port: str = std.sys.Env.var("PORT") ?? ":8080"
+        let result: Result<(), vein.Error> = try vein.run_on_signals(move e, port)
+        match result {
+            .Ok(_) => 0,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("vein hello: $err")
+                1
+            },
+        }
+    }
+}
+

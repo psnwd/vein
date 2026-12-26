@@ -1,0 +1,22 @@
+/// Access-logger middleware (Gin's `Logger`).
+namespace vein
+
+/// Access-logger middleware (Gin's `Logger`): measures the handler chain and records
+/// `[vein] METHOD PATH -> STATUS (Nus)` through `Context.log`. The `VeinApp` layer writes the
+/// recorded lines to stderr after the chain finishes.
+pub fn logger(mut c: Context) {
+    let start: u64 = std.perf.now_ns()
+    c.next()
+    let end: u64 = std.perf.now_ns()
+    let elapsed_us: u64 = if end >= start { (end - start) / 1000u64 } else { 0u64 }
+    let line: str = "[vein] "
+    line.push(c.method_name())
+    line.push(" ")
+    line.push(c.req_path)
+    line.push(" -> ")
+    line.push_u64(c.status.to_u64())
+    line.push(" (")
+    line.push_u64(elapsed_us)
+    line.push("us)")
+    c.log(line)
+}

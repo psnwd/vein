@@ -1,0 +1,462 @@
+/// Server tuning (`ServerConfig`), graceful-shutdown handles (`Shutdown`), and the helpers that
+/// turn engine settings into `pkg/http` serve options.
+namespace vein
+
+/// How long the serving loops sleep between checks when no timer is due: bounds how quickly an
+/// externally requested `Shutdown` handle is noticed while the server is idle.
+priv const SHUTDOWN_POLL_MS: u64 = 50u64;
+
+/// Socket and connection tuning for `Engine.run*` / `Engine.run_exchange*`. Every field mirrors
+/// the `pkg/http` server default unless set; pass only what you change:
+///
+///     e.set_server_config(vein.ServerConfig {
+///         max_conns: 256u64,
+///         idle_ms: 30_000u64,
+///         drain_ms: 10_000u64,
+///         ..vein.ServerConfig.default()
+///     })
+@derive(std.Eq, std.Show)
+pub struct ServerConfig {
+    /// Maximum simultaneous open connections (`0` = `pkg/http` default, 1024).
+    pub max_conns: u64 = 0u64,
+    /// How long in-flight requests and WebSocket sessions may take to finish after a graceful
+    /// shutdown begins, in milliseconds (`0` closes everything at once).
+    pub drain_ms: u64 = 5_000u64,
+    /// Interval in milliseconds for the tick hook (`Engine.run_with` /
+    /// `Engine.run_exchange_with`). `None` or `Some(0)` runs the hook once per reactor wakeup.
+    pub tick_ms: Option<u64> = Option.None,
+    /// Largest accepted request body in bytes. `0` falls back to `Engine.set_max_body`, then
+    /// the `pkg/http` default of 1 MiB.
+    pub max_body: u64 = 0u64,
+    /// Max wire bytes allowed for a chunked request body (`0` = `max_body * 2 + 65536`), bounding
+    /// chunk-extension framing amplification.
+    pub max_chunked_wire: u64 = 0u64,
+    /// How long a whole request may take to arrive, from the connection opening or its last
+    /// answer going out, in milliseconds.
+    pub idle_ms: u64 = 60_000u64,
+    /// Max gap in milliseconds between arriving request chunks while reading a request
+    /// (`0` = disabled; clamped to `idle_ms`).
+    pub read_progress_ms: u64 = 0u64,
+    /// How long in milliseconds the peer may take to read the answers written in one turn.
+    pub write_ms: u64 = 30_000u64,
+    /// How long in milliseconds a closing connection waits for the peer to close its side.
+    pub linger_ms: u64 = 2_000u64,
+    /// Max unread peer bytes drained while closing (`0` = unlimited).
+    pub linger_max_bytes: u64 = 0u64,
+    /// Max requests answered on one keep-alive connection (`0` = unlimited).
+    pub max_requests: u64 = 0u64,
+    /// When `true`, pause accepting at `max_conns` instead of closing excess connections.
+    pub queue_at_cap: bool = false,
+}
+
+/// Default `ServerConfig` (every field at the `pkg/http` default).
+pub fn ServerConfig.default() -> ServerConfig {
+    ServerConfig {}
+}
+
+/// Stores the server tuning used by the next `Engine.run*` / `Engine.run_exchange*`.
+pub fn Engine.set_server_config(mut e: Engine, cfg: ServerConfig) {
+    e.server_cfg = cfg.clone()
+}
+
+/// The server tuning currently stored on the engine (defaults when never set).
+pub fn Engine.server_config(e: Engine) -> ServerConfig {
+    e.server_cfg.clone()
+}
+
+/// Shared flag behind `Shutdown`, `Engine.request_shutdown` and `Context.request_shutdown`.
+@derive(Copy)
+priv struct ShutdownFlag {
+    priv requested: bool = false,
+}
+
+/// A handle that asks an `Engine`'s running server to begin a graceful shutdown: stop accepting,
+/// let in-flight replies finish within `ServerConfig.drain_ms`, close WebSocket sessions with
+/// `1001 going away`, and return from the `run*` call. Every handle is linear; hand out more
+/// with `Shutdown.share` and release each with `Shutdown.release`.
+pub linear struct Shutdown {
+    priv flag: std.sync.Shared<std.sync.Mutex<ShutdownFlag>>,
+}
+
+/// Creates a handle to the engine's shutdown flag. The running server observes the request on
+/// its next turn (within ~50 ms while idle), and the call to `Engine.run*` returns once the
+/// drain finishes.
+pub fn Engine.shutdown_handle(e: Engine) -> Shutdown {
+    Shutdown { flag: std.sync.Shared.share<std.sync.Mutex<ShutdownFlag>>(e.shutdown) }
+}
+
+/// Requests a graceful shutdown of the engine's server; see `Engine.shutdown_handle`.
+pub fn Engine.request_shutdown(e: Engine) {
+    std.sync.Shared.with_mutex<ShutdownFlag, ()>(e.shutdown, |mut f: ShutdownFlag| -> () {
+        f.requested = true
+    })
+}
+
+/// Whether a graceful shutdown has been requested for this engine.
+pub fn Engine.is_shutdown_requested(e: Engine) -> bool {
+    std.sync.Shared.with_mutex<ShutdownFlag, bool>(e.shutdown, |mut f: ShutdownFlag| -> bool {
+        f.requested
+    })
+}
+
+/// Requests a graceful shutdown; safe to call repeatedly or from another thread/task.
+pub fn Shutdown.request(s: Shutdown) {
+    std.sync.Shared.with_mutex<ShutdownFlag, ()>(s.flag, |mut f: ShutdownFlag| -> () {
+        f.requested = true
+    })
+}
+
+/// Whether shutdown has been requested through this or any other handle.
+pub fn Shutdown.is_requested(s: Shutdown) -> bool {
+    std.sync.Shared.with_mutex<ShutdownFlag, bool>(s.flag, |mut f: ShutdownFlag| -> bool {
+        f.requested
+    })
+}
+
+/// Creates another handle to the same shutdown flag.
+pub fn Shutdown.share(s: Shutdown) -> Shutdown {
+    Shutdown { flag: std.sync.Shared.share<std.sync.Mutex<ShutdownFlag>>(s.flag) }
+}
+
+/// Releases this handle. The engine keeps the flag alive until it is closed as well.
+pub fn Shutdown.release(move s: Shutdown) {
+    let Shutdown { flag } = move s
+    std.sync.Shared.release_mutex<ShutdownFlag>(move flag)
+}
+
+/// The body of a tick hook that never stops the server.
+priv fn no_tick(_now_ms: u64) -> http.TickAction {
+    http.TickAction.Continue
+}
+
+/// Normalizes `tick_ms`: `Some(0)` means no periodic idle tick (`None`).
+priv fn normalize_tick_ms(tick_ms: Option<u64>) -> Option<u64> {
+    match tick_ms {
+        .Some(0u64) => Option.None,
+        other => other,
+    }
+}
+
+/// Saturating `a + b` milliseconds (never traps on overflow).
+priv fn sat_add_ms(a: u64, b: u64) -> u64 {
+    let max: u64 = std.u64.MAX
+    if a > max - b { max } else { a + b }
+}
+
+/// When a tick at `cur_ms` is due under `tick_ms` (`None` = every turn).
+priv fn tick_due(tick_ms: Option<u64>, cur_ms: u64, next_tick_ms: u64) -> Option<u64> {
+    match tick_ms {
+        .Some(_) => if cur_ms >= next_tick_ms { Option.Some(cur_ms) } else { Option.None },
+        .None => Option.Some(cur_ms),
+    }
+}
+
+/// The next tick deadline after a `Continue` at `cur_ms`.
+priv fn next_tick_after(tick_ms: Option<u64>, cur_ms: u64, next_tick_ms: u64) -> u64 {
+    match tick_ms {
+        .Some(iv) => if cur_ms >= next_tick_ms { sat_add_ms(cur_ms, iv) } else { next_tick_ms },
+        .None => next_tick_ms,
+    }
+}
+
+/// The first tick deadline after starting at `now_ms`.
+priv fn first_tick_at(tick_ms: Option<u64>, now_ms: u64) -> u64 {
+    match tick_ms {
+        .Some(iv) => sat_add_ms(now_ms, iv),
+        .None => 0u64,
+    }
+}
+
+/// Caps an optional wait (`None` = unbounded) at `cap_ms`.
+priv fn cap_wait_ms(wait: Option<u64>, cap_ms: u64) -> Option<u64> {
+    match wait {
+        .Some(ms) => Option.Some { value: if ms < cap_ms { ms } else { cap_ms } },
+        .None => Option.Some { value: cap_ms },
+    }
+}
+
+/// How long the next reactor wait may sleep: the time left to the next periodic tick (when
+/// `tick_ms` is `Some`), else bounded only by `cap_ms` while serving. While draining the reactor
+/// waits for its own drain deadline (returns `None`).
+priv fn wait_cap_ms(draining: bool, tick_ms: Option<u64>, now_ms: u64, next_tick_ms: u64, cap_ms: u64) -> Option<u64> {
+    if draining { return Option.None }
+    let base: Option<u64> = match tick_ms {
+        .Some(_) => Option.Some { value: if now_ms >= next_tick_ms { 0u64 } else { next_tick_ms - now_ms } },
+        .None => Option.None,
+    }
+    cap_wait_ms(base, cap_ms)
+}
+
+/// `wait_cap_ms` further capped by the earliest cron fire time (`cron_next_ms`): the serving loops
+/// wake at the next scheduled minute even when the server is idle. `Some(0)` wakes immediately
+/// (for example while cron jobs still need their initial schedule computation).
+priv fn wait_cap_ms_cron(draining: bool, tick_ms: Option<u64>, now_ms: u64, next_tick_ms: u64, cron_next_ms: Option<u64>, cap_ms: u64) -> Option<u64> {
+    if draining { return Option.None }
+    let base: Option<u64> = match tick_ms {
+        .Some(_) => Option.Some { value: if now_ms >= next_tick_ms { 0u64 } else { next_tick_ms - now_ms } },
+        .None => Option.None,
+    }
+    let capped: Option<u64> = cap_wait_ms(base, cap_ms)
+    match cron_next_ms {
+        .Some(t) => {
+            let delay: u64 = if now_ms >= t { 0u64 } else { t - now_ms }
+            match capped {
+                .Some(ms) => Option.Some { value: if delay < ms { delay } else { ms } },
+                .None => Option.Some { value: delay },
+            }
+        },
+        .None => capped,
+    }
+}
+
+/// Declarative engine/settings loaded from TOML (`Engine.load_config_toml` /
+/// `Engine.load_config_file`). Zero/empty fields leave the current engine setting unchanged;
+/// `config` entries are merged into the engine config map (`Engine.set_config` keys).
+///
+///     # vein.toml
+///     max_body = 4194304
+///     max_conns = 256
+///     drain_ms = 10000
+///     [config]
+///     "app.name" = "demo"
+///
+///     [profiles.production]
+///     max_body = 16777216
+///     [profiles.production.config]
+///     "app.name" = "demo-prod"
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConfigOptions {
+    /// `ServerConfig.max_body` (`0` leaves it unchanged).
+    pub max_body: u64 = 0u64,
+    /// `ServerConfig.max_conns` (`0` leaves it unchanged).
+    pub max_conns: u64 = 0u64,
+    /// `ServerConfig.drain_ms` (`0` leaves it unchanged).
+    pub drain_ms: u64 = 0u64,
+    /// `ServerConfig.idle_ms` (`0` leaves it unchanged).
+    pub idle_ms: u64 = 0u64,
+    /// `ServerConfig.read_progress_ms` (`0` leaves it unchanged).
+    pub read_progress_ms: u64 = 0u64,
+    /// `ServerConfig.write_ms` (`0` leaves it unchanged).
+    pub write_ms: u64 = 0u64,
+    /// `ServerConfig.linger_ms` (`0` leaves it unchanged).
+    pub linger_ms: u64 = 0u64,
+    /// `ServerConfig.linger_max_bytes` (`0` leaves it unchanged).
+    pub linger_max_bytes: u64 = 0u64,
+    /// `ServerConfig.max_requests` (`0` leaves it unchanged).
+    pub max_requests: u64 = 0u64,
+    /// `ServerConfig.max_chunked_wire` (`0` leaves it unchanged).
+    pub max_chunked_wire: u64 = 0u64,
+    /// Interval in milliseconds for the tick hook (`0` leaves `ServerConfig.tick_ms` unchanged).
+    pub tick_ms: u64 = 0u64,
+    /// When `true`, pause accepting at `max_conns` instead of closing excess connections.
+    pub queue_at_cap: bool = false,
+    /// When `true`, answer `405` for a known path under another method (`set_handle_method_not_allowed`).
+    pub method_not_allowed: bool = false,
+    /// Largest WebSocket message when non-zero (`Engine.set_websocket_max_message`).
+    pub ws_max_message: u64 = 0u64,
+    /// Engine config entries merged with `Engine.set_config`.
+    pub config: Map<str, str> = Map.new(),
+}
+
+/// A TOML config document: the same fields as [`ConfigOptions`] at top level plus named profile
+/// overrides under `[profiles.<name>]`.
+@derive(std.Json, std.Eq, std.Show)
+priv struct ConfigFile {
+    priv max_body: u64 = 0u64,
+    priv max_conns: u64 = 0u64,
+    priv drain_ms: u64 = 0u64,
+    priv idle_ms: u64 = 0u64,
+    priv read_progress_ms: u64 = 0u64,
+    priv write_ms: u64 = 0u64,
+    priv linger_ms: u64 = 0u64,
+    priv linger_max_bytes: u64 = 0u64,
+    priv max_requests: u64 = 0u64,
+    priv max_chunked_wire: u64 = 0u64,
+    priv tick_ms: u64 = 0u64,
+    priv queue_at_cap: bool = false,
+    priv method_not_allowed: bool = false,
+    priv ws_max_message: u64 = 0u64,
+    priv config: Map<str, str> = Map.new(),
+    priv profiles: Map<str, ConfigOptions> = Map.new(),
+}
+
+/// Applies a [`ConfigOptions`] layer to the engine: non-zero numeric fields update the pending
+/// `ServerConfig` / engine settings, and `config` entries are inserted into the engine config.
+pub fn Engine.apply_config_options(mut e: Engine, opts: ConfigOptions) {
+    let cfg: ServerConfig = e.server_cfg.clone()
+    if opts.max_body > 0u64 { cfg.max_body = opts.max_body }
+    if opts.max_conns > 0u64 { cfg.max_conns = opts.max_conns }
+    if opts.drain_ms > 0u64 { cfg.drain_ms = opts.drain_ms }
+    if opts.idle_ms > 0u64 { cfg.idle_ms = opts.idle_ms }
+    if opts.read_progress_ms > 0u64 { cfg.read_progress_ms = opts.read_progress_ms }
+    if opts.write_ms > 0u64 { cfg.write_ms = opts.write_ms }
+    if opts.linger_ms > 0u64 { cfg.linger_ms = opts.linger_ms }
+    if opts.linger_max_bytes > 0u64 { cfg.linger_max_bytes = opts.linger_max_bytes }
+    if opts.max_requests > 0u64 { cfg.max_requests = opts.max_requests }
+    if opts.max_chunked_wire > 0u64 { cfg.max_chunked_wire = opts.max_chunked_wire }
+    if opts.tick_ms > 0u64 { cfg.tick_ms = Option.Some { value: opts.tick_ms } }
+    if opts.queue_at_cap { cfg.queue_at_cap = true }
+    e.server_cfg = move cfg
+    if opts.method_not_allowed { e.method_not_allowed = true }
+    if opts.ws_max_message > 0u64 { e.ws_max_message = opts.ws_max_message }
+    for key in opts.config.keys_view() {
+        match opts.config.get_cloned(key.clone()) {
+            .Some(v) => { e.cfg.insert(key.clone(), v) },
+            .None => {},
+        }
+    }
+}
+
+priv fn config_file_base(f: ConfigFile) -> ConfigOptions {
+    ConfigOptions {
+        max_body: f.max_body,
+        max_conns: f.max_conns,
+        drain_ms: f.drain_ms,
+        idle_ms: f.idle_ms,
+        read_progress_ms: f.read_progress_ms,
+        write_ms: f.write_ms,
+        linger_ms: f.linger_ms,
+        linger_max_bytes: f.linger_max_bytes,
+        max_requests: f.max_requests,
+        max_chunked_wire: f.max_chunked_wire,
+        tick_ms: f.tick_ms,
+        queue_at_cap: f.queue_at_cap,
+        method_not_allowed: f.method_not_allowed,
+        ws_max_message: f.ws_max_message,
+        config: f.config.clone(),
+    }
+}
+
+priv fn apply_config_toml(mut e: Engine, text: str, profile: str) -> Result<(), str> {
+    let json: Option<str> = toml_to_json(text)
+    let .Some(raw) = json else { return .Err("invalid TOML config") }
+    let parsed: Result<ConfigFile, std.json.Bad> = try std.json.decode<ConfigFile>(raw)
+    let .Ok(doc) = parsed else { return .Err("invalid config fields") }
+    let base: ConfigOptions = config_file_base(doc)
+    Engine.apply_config_options(mut e, base)
+    if profile.len() == 0u64 { return .Ok(()) }
+    match doc.profiles.lookup(profile) {
+        .Some(over) => {
+            let copied: ConfigOptions = over.clone()
+            Engine.apply_config_options(mut e, copied)
+            .Ok(())
+        },
+        .None => {
+            let msg: str = "unknown config profile: "
+            msg.push(profile)
+            .Err(msg)
+        },
+    }
+}
+
+/// Applies a TOML config document (see [`ConfigOptions`]) to the engine, merging its top-level
+/// fields. When `profile` is non-empty, the matching `[profiles.<profile>]` table is applied on
+/// top. Unknown fields are ignored; malformed TOML answers `.Err(...)`.
+///
+///     e.load_config_toml(std.sys.Env.var("VEIN_CONFIG") ?? "")?   // or pass file text
+pub fn Engine.load_config_toml(mut e: Engine, text: str, profile: str = "") -> Result<(), str> {
+    apply_config_toml(mut e, text, profile)
+}
+
+/// Reads a TOML config file from disk and applies it (`Engine.load_config_toml`); needs
+/// `std.sys.Fs`. Read errors and parse errors are returned as `Err(message)`.
+///
+///     e.load_config_file("vein.toml", std.sys.Env.var("VEIN_PROFILE") ?? "")?
+pub fn Engine.load_config_file(mut e: Engine, path: str, profile: str = "") -> Result<(), str> needs { std.sys.Fs } {
+    let res: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = res else {
+        let msg: str = "cannot read config file: "
+        msg.push(path)
+        return .Err(msg)
+    }
+    apply_config_toml(mut e, text, profile)
+}
+
+/// Parses an unsigned decimal environment variable, or `None` when unset/malformed.
+priv fn env_u64(name: str) -> Option<u64> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => try {
+            .Some(std.num.parse_u64(raw.trim())?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Parses a boolean environment variable (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`,
+/// case-insensitive), or `None` when unset/other.
+priv fn env_bool(name: str) -> Option<bool> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            let v: str = std.text.ascii_lower_str(raw.trim().clone())
+            if v == "1" || v == "true" || v == "yes" || v == "on" { .Some(true) }
+            else if v == "0" || v == "false" || v == "no" || v == "off" { .Some(false) }
+            else { .None }
+        },
+        .None => .None,
+    }
+}
+
+/// Overrides engine/server settings from `VEIN_*` environment variables:
+/// `VEIN_MAX_BODY`, `VEIN_MAX_CONNS`, `VEIN_DRAIN_MS`, `VEIN_IDLE_MS`,
+/// `VEIN_READ_PROGRESS_MS`, `VEIN_WRITE_MS`, `VEIN_LINGER_MS`, `VEIN_LINGER_MAX_BYTES`,
+/// `VEIN_MAX_REQUESTS`, `VEIN_MAX_CHUNKED_WIRE`, `VEIN_TICK_MS`, `VEIN_QUEUE_AT_CAP`,
+/// `VEIN_METHOD_NOT_ALLOWED`, `VEIN_WS_MAX_MESSAGE`. Unset/malformed variables are ignored.
+/// Precedence: apply TOML config first, then call this to let the environment win.
+pub fn Engine.apply_env_config(mut e: Engine) needs { std.sys.Env } {
+    let opts: ConfigOptions = ConfigOptions {}
+    match env_u64("VEIN_MAX_BODY") { .Some(v) => { opts.max_body = v }, .None => {} }
+    match env_u64("VEIN_MAX_CONNS") { .Some(v) => { opts.max_conns = v }, .None => {} }
+    match env_u64("VEIN_DRAIN_MS") { .Some(v) => { opts.drain_ms = v }, .None => {} }
+    match env_u64("VEIN_IDLE_MS") { .Some(v) => { opts.idle_ms = v }, .None => {} }
+    match env_u64("VEIN_READ_PROGRESS_MS") { .Some(v) => { opts.read_progress_ms = v }, .None => {} }
+    match env_u64("VEIN_WRITE_MS") { .Some(v) => { opts.write_ms = v }, .None => {} }
+    match env_u64("VEIN_LINGER_MS") { .Some(v) => { opts.linger_ms = v }, .None => {} }
+    match env_u64("VEIN_LINGER_MAX_BYTES") { .Some(v) => { opts.linger_max_bytes = v }, .None => {} }
+    match env_u64("VEIN_MAX_REQUESTS") { .Some(v) => { opts.max_requests = v }, .None => {} }
+    match env_u64("VEIN_MAX_CHUNKED_WIRE") { .Some(v) => { opts.max_chunked_wire = v }, .None => {} }
+    match env_u64("VEIN_TICK_MS") { .Some(v) => { opts.tick_ms = v }, .None => {} }
+    match env_bool("VEIN_QUEUE_AT_CAP") { .Some(v) => { opts.queue_at_cap = v }, .None => {} }
+    match env_bool("VEIN_METHOD_NOT_ALLOWED") { .Some(v) => { opts.method_not_allowed = v }, .None => {} }
+    match env_u64("VEIN_WS_MAX_MESSAGE") { .Some(v) => { opts.ws_max_message = v }, .None => {} }
+    Engine.apply_config_options(mut e, opts)
+}
+
+/// The `pkg/http` serve options for the engine: `ServerConfig` fields plus the effective body
+/// limit (`ServerConfig.max_body`, then `Engine.set_max_body`, then 1 MiB).
+priv fn serve_options(e: Engine, bind_any: bool) -> http.ServeOptions {
+    let cfg: ServerConfig = e.server_cfg.clone()
+    let limit: u64 = if cfg.max_body > 0u64 {
+        cfg.max_body
+    } else if e.max_body_bytes > 0u64 {
+        e.max_body_bytes
+    } else {
+        1_048_576u64
+    }
+    http.ServeOptions {
+        addr: if bind_any { http.ANY_ADDR } else { http.LOOPBACK },
+        config: http.Config {
+            max_body: limit,
+            max_chunked_wire: cfg.max_chunked_wire,
+            idle_ms: cfg.idle_ms,
+            read_progress_ms: cfg.read_progress_ms,
+            write_ms: cfg.write_ms,
+            linger_ms: cfg.linger_ms,
+            linger_max_bytes: cfg.linger_max_bytes,
+            max_requests: cfg.max_requests,
+            queue_at_cap: cfg.queue_at_cap,
+        },
+        max_conns: cfg.max_conns,
+        tick_ms: cfg.tick_ms,
+        drain_ms: cfg.drain_ms,
+    }
+}
+
+

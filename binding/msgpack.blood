@@ -1,0 +1,146 @@
+/// MessagePack request binding (`application/msgpack`): decodes wire data with `pkg/msgpack`
+/// into a JSON value tree and then into any `T: std.Json` (Gin's `msgpack.go`).
+namespace vein
+
+/// Converts a decoded MessagePack node to the JSON value tree. Binary and extension payloads
+/// become arrays of byte numbers (so `Vec<u8>` fields decode), Timestamp nodes become their
+/// numeric seconds, and map keys must be strings (or numeric/bool scalars, stringified).
+priv fn msgpack_node_value(d: msgpack.Doc, node: msgpack.Node, depth: u64) -> Option<JVal> {
+    if depth > 64u64 { return .None }
+    match msgpack.Doc.kind(d, node) {
+        .Nil => .Some(JVal.Null),
+        .Bool => match msgpack.Doc.as_bool(d, node) { .Some(v) => .Some(JVal.Bool(v)), .None => .None },
+        .Int => match msgpack.Doc.as_int64(d, node) { .Some(v) => .Some(JVal.Num(mp_i64_text(v))), .None => .None },
+        .Uint => match msgpack.Doc.as_uint64(d, node) { .Some(v) => .Some(JVal.Num(mp_u64_text(v))), .None => .None },
+        .F32 => match msgpack.Doc.as_f32(d, node) { .Some(v) => .Some(mp_float_val(v.to_f64())), .None => .None },
+        .F64 => match msgpack.Doc.as_f64(d, node) { .Some(v) => .Some(mp_float_val(v)), .None => .None },
+        .Str => match msgpack.Doc.as_str(d, node) { .Some(v) => .Some(JVal.Str(v)), .None => .None },
+        .Bin => match msgpack.Doc.as_bin(d, node) {
+            .Some(bytes) => .Some(mp_bytes_val(bytes)),
+            .None => .None,
+        },
+        .Ext => match msgpack.Doc.as_ext(d, node) {
+            .Some(e) => .Some(mp_bytes_val(e.data)),
+            .None => .None,
+        },
+        .Timestamp => match msgpack.Doc.as_timestamp(d, node) {
+            .Some(ts) => .Some(JVal.Num(mp_i64_text(msgpack.Timestamp.seconds(ts)))),
+            .None => .None,
+        },
+        .Array => {
+            let items: Vec<JVal> = []
+            let it: msgpack.ArrayIter = msgpack.Doc.array_iter(d, node)
+            loop {
+                match msgpack.ArrayIter.next(mut it) {
+                    .Some(child) => {
+                        let .Some(v) = msgpack_node_value(d, child, depth + 1u64) else { return .None }
+                        items.push(move v)
+                    },
+                    .None => break,
+                }
+            }
+            .Some(JVal.Arr(move items))
+        },
+        .Map => {
+            let fields: Vec<(str, JVal)> = []
+            let it: msgpack.MapIter = msgpack.Doc.map_iter(d, node)
+            loop {
+                match msgpack.MapIter.next(mut it) {
+                    .Some(pair) => {
+                        let .Some(key) = msgpack_map_key(d, pair.0) else { return .None }
+                        let .Some(v) = msgpack_node_value(d, pair.1, depth + 1u64) else { return .None }
+                        mp_object_put(mut fields, key, v)
+                    },
+                    .None => break,
+                }
+            }
+            .Some(JVal.Obj(move fields))
+        },
+    }
+}
+
+/// Map key as text: strings as-is, integer/bool scalars stringified; other keys are refused.
+priv fn msgpack_map_key(d: msgpack.Doc, node: msgpack.Node) -> Option<str> {
+    match msgpack.Doc.kind(d, node) {
+        .Str => msgpack.Doc.as_str(d, node),
+        .Uint => match msgpack.Doc.as_uint64(d, node) { .Some(v) => .Some(mp_u64_text(v)), .None => .None },
+        .Int => match msgpack.Doc.as_int64(d, node) { .Some(v) => .Some(mp_i64_text(v)), .None => .None },
+        .Bool => match msgpack.Doc.as_bool(d, node) { .Some(v) => .Some(if v { "true" } else { "false" }), .None => .None },
+        _ => .None,
+    }
+}
+
+/// Replaces or appends `key` in an object's field list.
+priv fn mp_object_put(mut fields: Vec<(str, JVal)>, key: str, value: JVal) {
+    for i in 0..fields.len() {
+        if fields[i].0 == key {
+            fields[i].1 = value.clone()
+            return
+        }
+    }
+    fields.push((key.clone(), value.clone()))
+}
+
+/// JSON number text from an `f64` (null for non-finite values).
+priv fn mp_float_val(x: f64) -> JVal {
+    if !std.f64.is_finite(x) { return JVal.Null }
+    let out: str = ""
+    std.text.push_f64_shortest(mut out, x)
+    JVal.Num(out)
+}
+
+/// JSON array of byte numbers for a binary / extension payload.
+priv fn mp_bytes_val(bytes: [u8]) -> JVal {
+    let items: Vec<JVal> = []
+    for i in 0..bytes.len {
+        items.push(JVal.Num(mp_u64_text(bytes[i].to_u64())))
+    }
+    JVal.Arr(move items)
+}
+
+priv fn mp_u64_text(v: u64) -> str {
+    let s: str = ""
+    s.push_u64(v)
+    s
+}
+
+priv fn mp_i64_text(v: i64) -> str {
+    let s: str = ""
+    s.push_i64(v)
+    s
+}
+
+/// Decodes MessagePack wire bytes into JSON text; `None` on malformed or truncated data.
+pub fn msgpack_to_json(data: [u8]) -> Option<str> {
+    let doc_res: Result<msgpack.Doc, msgpack.Error> = try msgpack.Doc.decode(data)
+    let doc: msgpack.Doc = match doc_res {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let root: msgpack.Node = msgpack.Doc.root(doc)
+    let .Some(val) = msgpack_node_value(doc, root, 0u64) else { return .None }
+    .Some(jv_to_json(val))
+}
+
+/// Decodes a MessagePack body into `T` (`std.Json`) without touching the response.
+pub fn Context.should_bind_msgpack<T: std.Json>(c: Context) -> Option<T> {
+    let json: Option<str> = msgpack_to_json(c.raw_data())
+    let .Some(raw) = json else { return .None }
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes a MessagePack body into `T`. On failure answers `400` with
+/// `{"error":"invalid MessagePack body"}` and aborts the chain.
+pub fn Context.bind_msgpack<T: std.Json>(mut c: Context) -> Option<T> {
+    let bound: Option<T> = c.should_bind_msgpack<T>()
+    match bound {
+        .Some(v) => .Some(v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid MessagePack body" })
+            .None
+        },
+    }
+}

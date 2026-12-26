@@ -1,0 +1,182 @@
+/// Content-type driven request binding (`Context.bind` / `Context.should_bind`), multipart
+/// struct binding, and XML / YAML / TOML / MessagePack / BSON body binding. JSON and the
+/// structured formats decode through `std.Json` (XML/YAML/TOML/MessagePack/BSON convert to a JSON
+/// value tree first), while urlencoded and multipart text fields decode through the
+/// `http.Query` field mapping (so defaults, `Option<T>` and `Vec<T>` fields behave like query
+/// binding). Plain text, protobuf and rich form/file mapping live in `plain.blood`,
+/// `protobuf.blood` and `form_mapping.blood`.
+namespace vein
+
+/// Lowercased media type of a `Content-Type` value (parameters after `;` removed).
+priv fn bind_media_type(ct: str) -> str {
+    let lower: str = std.text.ascii_lower_str(ct)
+    let cut: u64 = match try lower.find(";") {
+        .Ok(v) => v,
+        .Err(_) => lower.len(),
+    }
+    lower[..cut].trim().clone()
+}
+
+/// Text fields of a multipart body as `(name, value)` pairs (file parts are skipped).
+priv fn multipart_pairs(c: Context) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let parts: Vec<FormPart> = multipart_parts(c)
+    for i in 0..parts.len() {
+        if parts[i].filename.len() == 0u64 {
+            let text: str = std.bytes.to_str(parts[i].data.view_of()) ?? ""
+            out.push((parts[i].name.clone(), text))
+        }
+    }
+    out
+}
+
+priv fn bind_pairs<Q: http.Query>(pairs: Vec<(str, str)>) -> Option<Q> {
+    match try Q.from_query_pairs(pairs) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes an XML body into `T` (`std.Json`) without touching the response; `None` on malformed
+/// XML or when the resulting tree does not fit `T`.
+pub fn Context.should_bind_xml<T: std.Json>(c: Context) -> Option<T> {
+    let json: Option<str> = xml_to_json_text(c.body_str())
+    let .Some(raw) = json else { return .None }
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes an XML body into `T`. On failure answers `400` with `{"error":"invalid XML body"}`
+/// and aborts the chain.
+pub fn Context.bind_xml<T: std.Json>(mut c: Context) -> Option<T> {
+    let bound: Option<T> = c.should_bind_xml<T>()
+    match bound {
+        .Some(v) => .Some(v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid XML body" })
+            .None
+        },
+    }
+}
+
+/// Decodes a YAML body into `T` (`std.Json`) without touching the response; `None` on malformed
+/// YAML (or unsupported YAML features) or when the tree does not fit `T`.
+pub fn Context.should_bind_yaml<T: std.Json>(c: Context) -> Option<T> {
+    let json: Option<str> = yaml_to_json_text(c.body_str())
+    let .Some(raw) = json else { return .None }
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes a YAML body into `T`. On failure answers `400` with `{"error":"invalid YAML body"}`
+/// and aborts the chain.
+pub fn Context.bind_yaml<T: std.Json>(mut c: Context) -> Option<T> {
+    let bound: Option<T> = c.should_bind_yaml<T>()
+    match bound {
+        .Some(v) => .Some(v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid YAML body" })
+            .None
+        },
+    }
+}
+
+/// Decodes the text fields of a `multipart/form-data` body into `Q` (`@derive(http.Query)`)
+/// without touching the response; file parts are ignored. `None` for other content types or on
+/// decode failure.
+pub fn Context.should_bind_multipart<Q: http.Query>(c: Context) -> Option<Q> {
+    if bind_media_type(c.content_type()) != "multipart/form-data" { return .None }
+    bind_pairs<Q>(multipart_pairs(c))
+}
+
+/// Decodes the text fields of a `multipart/form-data` body into `Q`. On failure answers `400`
+/// with `{"error":"invalid multipart form"}` and aborts the chain.
+pub fn Context.bind_multipart<Q: http.Query>(mut c: Context) -> Option<Q> {
+    let bound: Option<Q> = c.should_bind_multipart<Q>()
+    match bound {
+        .Some(v) => .Some(v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid multipart form" })
+            .None
+        },
+    }
+}
+
+/// Decodes the request body into `T` based on its `Content-Type` without touching the response;
+/// `None` on unsupported content types or invalid data:
+///
+/// - `application/json` (or `+json`) -> `std.Json`
+/// - `application/x-www-form-urlencoded` -> `http.Query` field mapping
+/// - `multipart/form-data` text fields -> `http.Query` field mapping
+/// - `application/xml` / `text/xml` (or `+xml`) -> XML tree -> `std.Json`
+/// - `application/x-yaml` / `application/yaml` / `text/yaml` -> YAML subset -> `std.Json`
+/// - `application/toml` / `application/x-toml` / `text/toml` -> TOML -> `std.Json`
+/// - `application/msgpack` / `application/x-msgpack` -> MessagePack -> `std.Json`
+/// - `application/bson` / `application/x-bson` -> BSON -> `std.Json`
+/// - an empty `Content-Type` with a body starting `{`/`[` is read as JSON; with `=` as a form.
+///
+/// Bodies that cannot produce an arbitrary `T: std.Json + http.Query` use their own methods:
+/// `bind_plain` (`text/plain`), `bind_protobuf` (`application/x-protobuf`), `bind_form_mapped`
+/// (`@derive(vein.Form)` rich form/file mapping), and `bind_validated` (decode + validate).
+pub fn Context.should_bind<T: std.Json + http.Query>(c: Context) -> Option<T> {
+    let mt: str = bind_media_type(c.content_type())
+    if mt.len() == 0u64 {
+        let body: str = c.body_str()
+        let trimmed: str = body.trim().clone()
+        if trimmed.len() == 0u64 { return .None }
+        if trimmed.starts_with("{") || trimmed.starts_with("[") {
+            return c.should_bind_json<T>()
+        }
+        if trimmed.contains("=") {
+            return bind_pairs<T>(http.Form.parse(body))
+        }
+        return .None
+    }
+    if mt == "application/json" || mt.ends_with("+json") {
+        return c.should_bind_json<T>()
+    }
+    if mt == "application/x-www-form-urlencoded" {
+        return bind_pairs<T>(http.Form.parse(c.body_str()))
+    }
+    if mt == "multipart/form-data" {
+        return bind_pairs<T>(multipart_pairs(c))
+    }
+    if mt == "application/xml" || mt == "text/xml" || mt.ends_with("+xml") {
+        return c.should_bind_xml<T>()
+    }
+    if mt == "application/x-yaml" || mt == "application/yaml" || mt == "text/yaml"
+        || mt == "text/x-yaml" || mt.ends_with("+yaml")
+    {
+        return c.should_bind_yaml<T>()
+    }
+    if mt == "application/toml" || mt == "application/x-toml" || mt == "text/toml" {
+        return c.should_bind_toml<T>()
+    }
+    if mt == "application/msgpack" || mt == "application/x-msgpack" || mt == "application/vnd.msgpack" {
+        return c.should_bind_msgpack<T>()
+    }
+    if mt == "application/bson" || mt == "application/x-bson" {
+        return c.should_bind_bson<T>()
+    }
+    .None
+}
+
+/// Decodes the request body into `T` using the same content-type dispatch as `should_bind`. On
+/// failure answers `400` with `{"error":"invalid request body"}`, aborts the chain, and returns
+/// `None`:
+///
+///     let .Some(input) = c.bind<NewUser>() else { return }
+pub fn Context.bind<T: std.Json + http.Query>(mut c: Context) -> Option<T> {
+    let bound: Option<T> = c.should_bind<T>()
+    match bound {
+        .Some(v) => .Some(v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid request body" })
+            .None
+        },
+    }
+}

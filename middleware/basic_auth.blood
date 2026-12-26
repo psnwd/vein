@@ -1,0 +1,88 @@
+/// HTTP Basic authentication middleware (`Authorization: Basic ...`).
+namespace vein
+
+/// Config key holding the base64 `user:password` token used by `require_basic_auth`.
+pub const BASIC_AUTH_CONFIG: str = "vein.basic_auth"
+
+/// Adds HTTP Basic authentication (`Authorization: Basic ...`) to the current middleware stack.
+/// Inside a `group` block it applies only to that group; as `engine.basic_auth(user, pass)` it
+/// guards routes registered afterwards.
+///
+///     e.group("/admin") { mut g =>
+///         g.basic_auth("admin", "s3cret")
+///         g.get("/stats", admin_stats)
+///     }
+pub fn Engine.basic_auth(mut e: Engine, user: str, password: str) {
+    let raw: str = "$user:$password"
+    let token: str = base64_standard(raw)
+    e.set_config(BASIC_AUTH_CONFIG, token)
+    e.use(require_basic_auth)
+}
+
+/// Middleware that requires HTTP Basic credentials matching the engine config entry
+/// `"vein.basic_auth"` (set by `Engine.basic_auth`). Answers `401` with a
+/// `WWW-Authenticate` challenge and aborts when the header is missing or wrong.
+pub fn require_basic_auth(mut c: Context) {
+    let expected: str = match cfg_get(c, BASIC_AUTH_CONFIG) {
+        .Some(v) => v,
+        .None => "",
+    }
+    let ok: bool = if expected.len() > 0u64 {
+        let auth: str = c.get_header("Authorization")
+        auth.starts_with("Basic ") && auth[6u64..].trim() == expected
+    } else {
+        false
+    }
+    if ok {
+        let creds: str = base64_standard_decode(expected) ?? ""
+        let colon: u64 = creds.find(":") ?? creds.len()
+        let user: str = creds[..colon].clone()
+        c.set("user", user)
+        c.next()
+    } else {
+        c.header_set("WWW-Authenticate", "Basic realm=\"Authorization Required\"")
+        c.abort_with_status(401u16)
+    }
+}
+
+/// Parses an `Authorization: Basic ...` header value into `(user, password)`, or `None` when
+/// the scheme is not Basic or the Base64/UTF-8 payload has no colon. Exposed for typed Basic-auth
+/// extractors and custom middleware.
+pub fn parse_basic_credentials(header_value: str) -> Option<(str, str)> {
+    if !header_value.starts_with("Basic ") && !header_value.starts_with("basic ") { return .None }
+    let token: str = header_value[6u64..].trim().clone()
+    let .Some(creds) = base64_standard_decode(token) else { return .None }
+    let colon: u64 = match try creds.find(":") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let user: str = creds[..colon].clone()
+    let pass: str = creds[colon + 1u64..].clone()
+    .Some((user, pass))
+}
+
+/// Decodes standard Base64 back to UTF-8 text, or `None` when invalid.
+priv fn base64_standard_decode(text: str) -> Option<str> {
+    if text.len() == 0u64 { return .None }
+    let bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(text), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    try {
+        .Some(std.bytes.to_str(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Standard (padded) Base64 of `text`'s UTF-8 bytes.
+priv fn base64_standard(text: str) -> str {
+    let bytes: [u8] = text
+    if bytes.len == 0u64 { return "" }
+    let enc_len: u64 = std.enc.base64_encoded_len(bytes.len, std.enc.Base64.Standard)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(enc_len)
+    let dst: [u8] = buf.slice_mut(0u64, enc_len)
+    let _ = std.enc.base64_encode_into(bytes, std.enc.Base64.Standard, mut dst)
+    std.bytes.to_str(buf.view_of()) ?? ""
+}

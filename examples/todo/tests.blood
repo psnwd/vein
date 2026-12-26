@@ -1,0 +1,39 @@
+namespace vein.examples.todo.tests
+
+fn build_engine() -> vein.Engine {
+    let e = vein.new()
+    e.group("/todos") { mut g =>
+        g.get("", vein.examples.todo.list_todos)
+        g.post("", vein.examples.todo.create_todo)
+        g.get("/:id", vein.examples.todo.get_todo)
+        g.patch("/:id", vein.examples.todo.update_todo)
+        g.delete("/:id", vein.examples.todo.delete_todo)
+    }
+    e
+}
+
+test "todo api: create, list, read, update, delete" {
+    let e = build_engine()
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/todos").text() == r#"{"items":[]}"#
+        let created = vein.post_json("/todos", r#"{"title":" write docs "}"#)
+        assert created.status == 201
+        assert created.text() == r#"{"id":1,"title":"write docs","done":false}"#
+        let c2 = vein.post_json("/todos", r#"{"title":"ship it"}"#)
+        assert c2.status == 201
+        assert vein.get("/todos/1").text() == r#"{"id":1,"title":"write docs","done":false}"#
+        let patched = vein.request_json("PATCH", "/todos/1", r#"{"done":true}"#)
+        assert patched.status == 200
+        assert patched.text() == r#"{"id":1,"title":"write docs","done":true}"#
+        let d = vein.request("DELETE", "/todos/1")
+        assert d.status == 204
+        assert vein.get("/todos").text() == r#"{"items":[{"id":2,"title":"ship it","done":false}]}"#
+        assert vein.get("/todos/1").status == 404
+        assert vein.get("/todos/abc").status == 400
+        let empty = vein.post_json("/todos", r#"{"title":"   "}"#)
+        assert empty.status == 422
+        let bad = vein.post_json("/todos", r#"{"nope":1}"#)
+        assert bad.status == 400
+    }
+}
+

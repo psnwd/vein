@@ -1,0 +1,40 @@
+/// Plain-text request binding (`text/plain`): raw UTF-8 body as `str` (Gin's `plain.go`).
+namespace vein
+
+/// Decodes a `text/plain` body into a string without touching the response; `None` when the
+/// content type is not `text/plain` or the body is not valid UTF-8.
+pub fn Context.should_bind_plain(c: Context) -> Option<str> {
+    let mt: str = bind_media_type(c.content_type())
+    if mt != "text/plain" { return .None }
+    plain_text(c.raw_data())
+}
+
+/// Reads the body as UTF-8 text regardless of `Content-Type`; `None` when it is not valid UTF-8.
+/// Unlike `bind_plain`, this is the explicit-binding equivalent of Gin's `ShouldBindWith(...,
+/// binding.Plain)` (which ignores the request's content type).
+pub fn Context.should_bind_plain_text(c: Context) -> Option<str> {
+    plain_text(c.raw_data())
+}
+
+/// Decodes a `text/plain` body into a string. On failure answers `400` with
+/// `{"error":"invalid plain text body"}` and aborts the chain.
+pub fn Context.bind_plain(mut c: Context) -> Option<str> {
+    let text: Option<str> = plain_text(c.raw_data())
+    match text {
+        .Some(v) => .Some(v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid plain text body" })
+            .None
+        },
+    }
+}
+
+/// Converts raw body bytes to a UTF-8 string, or `None` when they are not valid UTF-8.
+priv fn plain_text(bytes: Vec<u8>) -> Option<str> {
+    let s: str = try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(s)
+}

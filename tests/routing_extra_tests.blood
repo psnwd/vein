@@ -1,0 +1,202 @@
+namespace vein.tests
+
+// Routing extras: typed / regex path params, named routes + URL building, host matching,
+// mounting a sub-Engine, and richer route metadata.
+
+pub fn rx_echo_id(mut c: vein.Context) {
+    c.string(200u16, "id=${c.param("id")}")
+}
+
+pub fn rx_echo_slug(mut c: vein.Context) {
+    c.string(200u16, "slug=${c.param("slug")}")
+}
+
+pub fn rx_echo_code(mut c: vein.Context) {
+    c.string(200u16, "code=${c.param("code")}")
+}
+
+pub fn rx_echo_path(mut c: vein.Context) {
+    c.string(200u16, "path=${c.param("path")}")
+}
+
+pub fn rx_host_only(mut c: vein.Context) {
+    c.string(200u16, "admin host")
+}
+
+pub fn rx_tag(mut c: vein.Context) {
+    c.string(200u16, "tag:${c.get_header("X-Tag")}")
+}
+
+pub fn rx_mounted_user(mut c: vein.Context) {
+    c.string(200u16, "mounted:${c.param("id")}:${c.config("scope") ?? ""}")
+}
+
+test "typed and regex path params filter matches" {
+    let e = vein.new()
+    e.get("/numbers/:id<u64>", rx_echo_id)
+    e.get("/ints/:id<int>", rx_echo_id)
+    e.get("/slugs/:slug<slug>", rx_echo_slug)
+    e.get("/codes/:code<re:[A-Z]{2}-[0-9]+>", rx_echo_code)
+    e.get("/uuids/:id<uuid>", rx_echo_id)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let ok = vein.get("/numbers/42")
+        assert ok.status == 200
+        assert ok.text() == "id=42"
+        let neg = vein.get("/numbers/-7")
+        assert neg.status == 404
+        assert neg.text() == "404 page not found"
+        let alpha = vein.get("/numbers/abc")
+        assert alpha.status == 404
+        let big = vein.get("/numbers/99999999999999999999999999")
+        assert big.status == 404
+
+        assert vein.get("/ints/-7").text() == "id=-7"
+        assert vein.get("/ints/7").status == 200
+        assert vein.get("/ints/x").status == 404
+
+        assert vein.get("/slugs/hello-world_2").status == 200
+        assert vein.get("/slugs/has%20space").status == 404
+
+        assert vein.get("/codes/AB-123").text() == "code=AB-123"
+        assert vein.get("/codes/ab-123").status == 404
+        assert vein.get("/codes/AB-123x").status == 404
+
+        assert vein.get("/uuids/123e4567-e89b-12d3-a456-426614174000").status == 200
+        assert vein.get("/uuids/not-a-uuid").status == 404
+    }
+}
+
+test "typed params only accept whole values and keep the plain name" {
+    let e = vein.new()
+    e.get("/items/:id<int>/parts/:part", rx_echo_id)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/items/12/parts/x").text() == "id=12"
+        assert vein.get("/items/12x/parts/x").status == 404
+    }
+}
+
+test "named routes build URLs with constraints, wildcards and query leftovers" {
+    let e = vein.new()
+    e.get_named("user.show", "/users/:id<u64>", rx_echo_id)
+    e.get_named("file.get", "/files/*path", rx_echo_path)
+    e.post_named("user.create", "/users", rx_echo_id)
+    e.describe_route("user.show", "Show one user")
+    assert e.url("user.create") == .Some("/users")
+    assert e.url("missing") == .None
+    assert e.url("user.show") == .None
+    assert e.url_with("user.show", [("id", "42")]) == .Some("/users/42")
+    assert e.url_with("user.show", [("id", "42"), ("tab", "posts"), ("q", "a b")])
+        == .Some("/users/42?tab=posts&q=a%20b")
+    assert e.url_with("user.show", [("id", "abc")]) == .None
+    assert e.url_with("user.show", [("id", "-1")]) == .None
+    assert e.url_with("file.get", [("path", "a/b c")]) == .Some("/files/a/b%20c")
+    let info = e.route_info("user.show")
+    let .Some(i) = info else { assert false; return }
+    assert i.name == "user.show"
+    assert i.method == "GET"
+    assert i.path == "/users/:id<u64>"
+    assert i.summary == "Show one user"
+    assert i.params.len() == 1 && i.params[0] == "id"
+    assert i.constraints.len() == 1 && i.constraints[0].0 == "id" && i.constraints[0].1 == "u64"
+    let rs = e.route_list()
+    assert rs.len() == 3
+    assert rs[0].name == "user.show"
+    assert rs[2].method == "POST"
+    vein.close(move e)
+}
+
+test "named routes work through the live router" {
+    let e = vein.new()
+    e.get_named("user.show", "/users/:id<u64>", rx_echo_id)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/users/7")
+        assert r.status == 200
+        assert r.text() == "id=7"
+    }
+}
+
+test "host-scoped routes match only their host" {
+    let e = vein.new()
+    e.host("admin.example.com") { mut h =>
+        h.get("/panel", rx_host_only)
+    }
+    e.host("*.api.example.com") { mut h =>
+        h.get("/v1/ping", rx_host_only)
+    }
+    e.get("/open", rx_host_only)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let ok = vein.request("GET", "/panel", headers: "Host: admin.example.com")
+        assert ok.status == 200
+        assert ok.text() == "admin host"
+        let with_port = vein.request("GET", "/panel", headers: "Host: Admin.Example.com:8080")
+        assert with_port.status == 200
+        let wrong = vein.request("GET", "/panel", headers: "Host: www.example.com")
+        assert wrong.status == 404
+        let missing = vein.get("/panel")
+        assert missing.status == 404
+        let sub = vein.request("GET", "/v1/ping", headers: "Host: a.api.example.com")
+        assert sub.status == 200
+        let apex = vein.request("GET", "/v1/ping", headers: "Host: api.example.com")
+        assert apex.status == 404
+        assert vein.get("/open").status == 200
+        assert vein.host_matches("*.example.com", "a.b.example.com")
+        assert !vein.host_matches("*.example.com", "example.com")
+        assert vein.host_matches("*", "anything")
+    }
+}
+
+test "host matching also applies on the Exchange layer" {
+    let e = vein.new()
+    e.host("admin.example.com") { mut h =>
+        h.get("/panel", rx_host_only)
+    }
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, http.SseHub.None, vein.VeinExchange(move e) } {
+        let ok = vein.xrequest("GET", "/panel", headers: "Host: admin.example.com")
+        assert ok.status == 200
+        let no = vein.xrequest("GET", "/panel", headers: "Host: other.example.com")
+        assert no.status == 404
+    }
+}
+
+test "mounted sub-engine routes compose prefixes, middleware and config" {
+    let sub = vein.new()
+    sub.set_config("scope", "sub")
+    sub.use(rx_tag)
+    sub.get_named("mounted.user", "/users/:id<u64>", rx_mounted_user)
+    sub.get("/raw", rx_host_only)
+
+    let e = vein.new()
+    e.mount("/api", move sub)
+    e.get("/top", rx_host_only)
+    let info = e.route_info("mounted.user")
+    let .Some(i) = info else { assert false; return }
+    assert i.path == "/api/users/:id<u64>"
+    assert e.url_with("mounted.user", [("id", "5")]) == .Some("/api/users/5")
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request("GET", "/api/users/9", headers: "X-Tag: sub")
+        assert r.status == 200
+        assert r.text() == "mounted:9:sub"
+        let bad = vein.get("/api/users/abc")
+        assert bad.status == 404
+        let missing = vein.get("/users/9")
+        assert missing.status == 404
+        assert vein.get("/top").status == 200
+        assert vein.get("/api/raw").text() == "admin host"
+    }
+}
+
+test "mount prepends the parent's middleware stack to mounted routes" {
+    let sub = vein.new()
+    sub.get("/ping", rx_host_only)
+
+    let e = vein.new()
+    e.use(rx_tag)
+    e.mount("/v1/inner", move sub)
+    let info = e.route_info("missing")
+    assert info is .None
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request("GET", "/v1/inner/ping", headers: "X-Tag: outer")
+        assert r.status == 200
+        assert r.text() == "admin host"
+    }
+}

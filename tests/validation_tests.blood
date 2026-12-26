@@ -1,0 +1,110 @@
+namespace vein.tests
+
+// Declarative struct validation via @derive(vein.Validate) and bind_validated.
+
+@derive(std.Json, std.Eq, std.Show, http.Query, vein.Validate)
+pub struct ValUser {
+    @vein.Validate(required, min_len: 2, max_len: 5) pub name: str,
+    @vein.Validate(required, min: 1, max: 120) pub age: u64 = 18u64,
+    @vein.Validate(max: 100) pub score: i64 = 0i64,
+    @vein.Validate(max_len: 50) pub bio: Option<str> = .None,
+    @vein.Validate(required, min_len: 1) pub tags: Vec<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show, http.Query, vein.Validate)
+pub struct ValMotto {
+    @vein.Validate(required) pub motto: Option<str> = .None,
+}
+
+pub fn val_bind(mut c: vein.Context) {
+    let .Some(v) = c.bind_validated<ValUser>() else { return }
+    c.json(200u16, v)
+}
+
+pub fn val_bind_motto(mut c: vein.Context) {
+    let .Some(v) = c.bind_validated<ValMotto>() else { return }
+    c.json(200u16, v)
+}
+
+pub fn val_manual(mut c: vein.Context) {
+    let v: ValUser = ValUser { name: "", age: 0u64, bio: .None, tags: [] }
+    if !c.validate(v) { return }
+    c.string(200u16, "unreachable")
+}
+
+test "bind_validated accepts valid JSON and reports every failed rule" {
+    let e = vein.new()
+    e.post("/users", val_bind)
+    e.post("/manual", val_manual)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let ok = vein.request_json("POST", "/users",
+            r#"{"name":"Ada","age":36,"score":50,"bio":"hi","tags":["admin"]}"#)
+        assert ok.status == 200
+        assert ok.text() == r#"{"name":"Ada","age":36,"score":50,"bio":"hi","tags":["admin"]}"#
+
+        let bad = vein.request_json("POST", "/users",
+            r#"{"name":"","age":0,"tags":[]}"#)
+        assert bad.status == 400
+        let want_bad = r#"{"error":"validation failed","fields":[{"field":"name","message":"is required"},{"field":"name","message":"length is out of range"},{"field":"age","message":"is required"},{"field":"age","message":"is out of range"},{"field":"tags","message":"is required"},{"field":"tags","message":"length is out of range"}]}"#
+        assert bad.text() == want_bad
+
+        let long_name = vein.request_json("POST", "/users",
+            r#"{"name":"Abigail","age":20,"tags":["x"]}"#)
+        assert long_name.status == 400
+        assert long_name.text() == r#"{"error":"validation failed","fields":[{"field":"name","message":"length is out of range"}]}"#
+
+        let old = vein.request_json("POST", "/users",
+            r#"{"name":"Bob","age":121,"tags":["x"]}"#)
+        assert old.status == 400
+        assert old.text() == r#"{"error":"validation failed","fields":[{"field":"age","message":"is out of range"}]}"#
+
+        let score = vein.request_json("POST", "/users",
+            r#"{"name":"Bob","age":20,"score":101,"tags":["x"]}"#)
+        assert score.status == 400
+        assert score.text() == r#"{"error":"validation failed","fields":[{"field":"score","message":"is out of range"}]}"#
+
+        let bio = vein.request_json("POST", "/users",
+            r#"{"name":"Bob","age":20,"bio":"(longer than fifty characters is definitely more than fifty)","tags":["x"]}"#)
+        assert bio.status == 400
+        assert bio.text() == r#"{"error":"validation failed","fields":[{"field":"bio","message":"length is out of range"}]}"#
+
+        // Defaults fill age/score/bio before validation; empty tags array fails required/length.
+        let dflt = vein.request_json("POST", "/users", r#"{"name":"Bob","tags":["x"]}"#)
+        assert dflt.status == 200
+        assert dflt.text() == r#"{"name":"Bob","age":18,"score":0,"bio":null,"tags":["x"]}"#
+
+        let man = vein.request("POST", "/manual")
+        assert man.status == 400
+        assert man.text().contains("\"field\":\"name\"")
+        assert man.text().contains("\"field\":\"age\"")
+        assert man.text().contains("\"field\":\"tags\"")
+    }
+}
+
+test "validation runs on form binding and Option required treats Some as present" {
+    let e = vein.new()
+    e.post("/users", val_bind)
+    e.post("/motto", val_bind_motto)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let f = vein.request("POST", "/users",
+            headers: "Content-Type: application/x-www-form-urlencoded",
+            body: "name=Ada&age=30&tags=x")
+        assert f.status == 200
+        assert f.text() == r#"{"name":"Ada","age":30,"score":0,"bio":null,"tags":["x"]}"#
+
+        let bad = vein.request("POST", "/users",
+            headers: "Content-Type: application/x-www-form-urlencoded",
+            body: "name=A&tags=x")
+        assert bad.status == 400
+        assert bad.text() == r#"{"error":"validation failed","fields":[{"field":"name","message":"length is out of range"}]}"#
+
+        let m_missing = vein.request_json("POST", "/motto", r#"{}"#)
+        assert m_missing.status == 400
+        assert m_missing.text() == r#"{"error":"validation failed","fields":[{"field":"motto","message":"is required"}]}"#
+        let m_empty = vein.request_json("POST", "/motto", r#"{"motto":""}"#)
+        assert m_empty.status == 400
+        let m_ok = vein.request_json("POST", "/motto", r#"{"motto":"carpe diem"}"#)
+        assert m_ok.status == 200
+        assert m_ok.text() == r#"{"motto":"carpe diem"}"#
+    }
+}

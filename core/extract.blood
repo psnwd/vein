@@ -1,0 +1,508 @@
+/// Typed request extractors, rejections, and typed request/engine state.
+///
+/// Extractors are user-extensible: implement [`FromRequestParts`] (request metadata, headers,
+/// cookies, auth, path/query params — never the body) or [`FromRequest`] (uses the body) for
+/// your own guard type, then read it with `c.extract::<MyGuard>()` /
+/// `c.extract_body::<MyType>()`. On rejection the framework writes a typed JSON rejection (status,
+/// `error`, optional `fields`, extra headers), aborts the chain, and error catchers still run.
+///
+///     pub struct BearerToken { pub token: str }
+///     impl vein.FromRequestParts for BearerToken {
+///         fn from_request_parts(c: vein.Context) -> Result<BearerToken, vein.Rejection> {
+///             match c.header("Authorization") {
+///                 .Some(v) => {
+///                     if v.starts_with("Bearer ") {
+///                         .Ok(BearerToken { token: v[7..].trim().clone() })
+///                     } else {
+///                         .Err(vein.Rejection.unauthorized("invalid bearer token"))
+///                     }
+///                 },
+///                 .None => .Err(vein.Rejection.unauthorized("missing bearer token")),
+///             }
+///         }
+///     }
+///
+/// Built-in extractors: [`Json<T>`], [`Query<T>`], [`FormBody<T>`], [`Uri<T>`],
+/// [`Headers<T>`], [`MappedForm<F>`] (for `@derive(vein.Form)` structs, including multipart
+/// files), [`Validated<T>`] (JSON body + `@derive(vein.Validate)`).
+namespace vein
+
+/// A typed rejection produced by an extractor. `Context.reject` writes `status` with a JSON body
+/// (`{"error":"..."}`, plus `"fields":[...]` when non-empty), applies any headers, and aborts the
+/// remaining handler chain. Error catchers registered with `Engine.catcher` still run afterwards.
+@derive(std.Eq, std.Show)
+pub struct Rejection {
+    /// HTTP status to answer (4xx/5xx).
+    pub status: u16 = 400u16,
+    /// Human-readable error message.
+    pub error: str = "",
+    /// Optional field-level details (for example validation failures).
+    pub fields: Vec<FieldError> = [],
+    /// Extra response headers to set before writing (for example `WWW-Authenticate`).
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// JSON body written for a rejection with field details.
+@derive(std.Json, std.Eq, std.Show)
+priv struct RejectionBody {
+    priv error: str,
+    priv fields: Vec<FieldError>,
+}
+
+/// Rejection with an explicit `status` and `message`.
+pub fn Rejection.new(status: u16, message: str) -> Rejection {
+    Rejection { status, error: message.clone(), fields: [], headers: [] }
+}
+
+/// `400 Bad Request` rejection.
+pub fn Rejection.bad_request(message: str) -> Rejection {
+    Rejection.new(400u16, message)
+}
+
+/// `401 Unauthorized` rejection. Carries a default `WWW-Authenticate: Bearer` challenge; append
+/// `.with_header("WWW-Authenticate", ...)` to send a different challenge (the later header wins).
+pub fn Rejection.unauthorized(message: str) -> Rejection {
+    let rej: Rejection = Rejection.new(401u16, message)
+    rej.headers.push(("WWW-Authenticate", "Bearer"))
+    rej
+}
+
+/// `403 Forbidden` rejection.
+pub fn Rejection.forbidden(message: str) -> Rejection {
+    Rejection.new(403u16, message)
+}
+
+/// `404 Not Found` rejection.
+pub fn Rejection.not_found(message: str) -> Rejection {
+    Rejection.new(404u16, message)
+}
+
+/// `413 Payload Too Large` rejection.
+pub fn Rejection.too_large(message: str) -> Rejection {
+    Rejection.new(413u16, message)
+}
+
+/// `415 Unsupported Media Type` rejection.
+pub fn Rejection.unsupported_media(message: str) -> Rejection {
+    Rejection.new(415u16, message)
+}
+
+/// `422 Unprocessable Entity` rejection.
+pub fn Rejection.unprocessable(message: str) -> Rejection {
+    Rejection.new(422u16, message)
+}
+
+/// `500 Internal Server Error` rejection.
+pub fn Rejection.internal(message: str) -> Rejection {
+    Rejection.new(500u16, message)
+}
+
+/// Appends one field-level detail to the rejection.
+pub fn Rejection.with_field(rej: Rejection, field: str, message: str) -> Rejection {
+    let out: Rejection = rej.clone()
+    out.fields.push(FieldError { field: field.clone(), message: message.clone() })
+    out
+}
+
+/// Replaces the rejection's field details.
+pub fn Rejection.with_fields(rej: Rejection, fields: Vec<FieldError>) -> Rejection {
+    let out: Rejection = rej.clone()
+    out.fields = fields.clone()
+    out
+}
+
+/// Adds a response header written with the rejection.
+pub fn Rejection.with_header(rej: Rejection, name: str, value: str) -> Rejection {
+    let out: Rejection = rej.clone()
+    out.headers.push((name.clone(), value.clone()))
+    out
+}
+
+/// Extractor that reads request parts (path/query/header/cookie/metadata/auth guard) without
+/// consuming the body. Implement this trait for custom guards.
+pub trait FromRequestParts {
+    /// Builds the value from the request or returns a rejection.
+    fn from_request_parts(c: Context) -> Result<Self, Rejection>;
+}
+
+/// Extractor that reads the request body (JSON/form/multipart). Implement this trait for custom
+/// body guards.
+pub trait FromRequest {
+    /// Builds the value from the request or returns a rejection.
+    fn from_request(c: Context) -> Result<Self, Rejection>;
+}
+
+/// Typed JSON body extractor (`@derive(std.Json)`): `c.extract_body::<vein.Json<NewTodo>>()`.
+@derive(Copy)
+pub struct Json<T> {
+    pub value: T,
+}
+
+/// Typed query-string extractor (`@derive(http.Query)`): `c.extract::<vein.Query<PageQuery>>()`.
+@derive(Copy)
+pub struct Query<T> {
+    pub value: T,
+}
+
+/// Typed `application/x-www-form-urlencoded` body extractor (`@derive(http.Query)`).
+@derive(Copy)
+pub struct FormBody<T> {
+    pub value: T,
+}
+
+/// Typed route-parameter extractor (`@derive(http.Query)`), matching `c.bind_uri`.
+@derive(Copy)
+pub struct Uri<T> {
+    pub value: T,
+}
+
+/// Typed request-header extractor (`@derive(http.Query)`), matching `c.bind_header`
+/// (header names normalized to lowercase snake_case).
+@derive(Copy)
+pub struct Headers<T> {
+    pub value: T,
+}
+
+/// Extractor for `@derive(vein.Form)` structs decoded from a urlencoded or multipart body
+/// (including uploaded file parts).
+@derive(Copy)
+pub struct MappedForm<F> {
+    pub value: F,
+}
+
+/// JSON body extractor that runs `@derive(vein.Validate)` rules; failures reject `400` with
+/// `{"error":"validation failed","fields":[...]}`.
+@derive(Copy)
+pub struct Validated<T> {
+    pub value: T,
+}
+
+impl<T: std.Json> FromRequestParts for Json<T> {
+    fn from_request_parts(c: Context) -> Result<Json<T>, Rejection> {
+        match try std.json.decode<T>(c.body_str()) {
+            .Ok(v) => .Ok(Json<T> { value: v }),
+            .Err(_) => .Err(Rejection.bad_request("invalid JSON body")),
+        }
+    }
+}
+
+impl<T: std.Json> FromRequest for Json<T> {
+    fn from_request(c: Context) -> Result<Json<T>, Rejection> {
+        Json<T>.from_request_parts(c)
+    }
+}
+
+impl<T: http.Query> FromRequestParts for Query<T> {
+    fn from_request_parts(c: Context) -> Result<Query<T>, Rejection> {
+        let raw_query: str = std.bytes.to_str(c.req.query()) ?? ""
+        match try http.parse_query<T>(raw_query) {
+            .Ok(v) => .Ok(Query<T> { value: v }),
+            .Err(_) => .Err(Rejection.bad_request("invalid query")),
+        }
+    }
+}
+
+impl<T: http.Query> FromRequestParts for FormBody<T> {
+    fn from_request_parts(c: Context) -> Result<FormBody<T>, Rejection> {
+        match c.should_bind_form<T>() {
+            .Some(v) => .Ok(FormBody<T> { value: v }),
+            .None => .Err(Rejection.bad_request("invalid form")),
+        }
+    }
+}
+
+impl<T: http.Query> FromRequest for FormBody<T> {
+    fn from_request(c: Context) -> Result<FormBody<T>, Rejection> {
+        FormBody<T>.from_request_parts(c)
+    }
+}
+
+impl<T: http.Query> FromRequestParts for Uri<T> {
+    fn from_request_parts(c: Context) -> Result<Uri<T>, Rejection> {
+        match c.should_bind_uri<T>() {
+            .Some(v) => .Ok(Uri<T> { value: v }),
+            .None => .Err(Rejection.bad_request("invalid uri")),
+        }
+    }
+}
+
+impl<T: http.Query> FromRequestParts for Headers<T> {
+    fn from_request_parts(c: Context) -> Result<Headers<T>, Rejection> {
+        match c.should_bind_header<T>() {
+            .Some(v) => .Ok(Headers<T> { value: v }),
+            .None => .Err(Rejection.bad_request("invalid header")),
+        }
+    }
+}
+
+impl<F: Form> FromRequestParts for MappedForm<F> {
+    fn from_request_parts(c: Context) -> Result<MappedForm<F>, Rejection> {
+        match c.should_bind_form_mapped<F>() {
+            .Some(v) => .Ok(MappedForm<F> { value: v }),
+            .None => .Err(Rejection.bad_request("invalid form body")),
+        }
+    }
+}
+
+impl<F: Form> FromRequest for MappedForm<F> {
+    fn from_request(c: Context) -> Result<MappedForm<F>, Rejection> {
+        MappedForm<F>.from_request_parts(c)
+    }
+}
+
+impl<T: std.Json + Validate> FromRequestParts for Validated<T> {
+    fn from_request_parts(c: Context) -> Result<Validated<T>, Rejection> {
+        match try std.json.decode<T>(c.body_str()) {
+            .Ok(v) => {
+                let errs: Vec<FieldError> = v.validate()
+                if errs.len() > 0u64 {
+                    return .Err(Rejection.unprocessable("validation failed").with_fields(errs))
+                }
+                .Ok(Validated<T> { value: v })
+            },
+            .Err(_) => .Err(Rejection.bad_request("invalid JSON body")),
+        }
+    }
+}
+
+impl<T: std.Json + Validate> FromRequest for Validated<T> {
+    fn from_request(c: Context) -> Result<Validated<T>, Rejection> {
+        Validated<T>.from_request_parts(c)
+    }
+}
+
+/// `401 Unauthorized` with a `WWW-Authenticate: Bearer` challenge when `Authorization: Bearer
+/// <token>` is missing or malformed. Blank tokens are rejected.
+pub struct BearerToken {
+    pub token: str,
+}
+
+impl FromRequestParts for BearerToken {
+    fn from_request_parts(c: Context) -> Result<BearerToken, Rejection> {
+        let challenge: Rejection = Rejection.unauthorized("missing bearer token").with_header("WWW-Authenticate", "Bearer")
+        let raw: str = match c.header("Authorization") {
+            .Some(v) => v,
+            .None => return .Err(challenge),
+        }
+        if !raw.starts_with("Bearer ") && !raw.starts_with("bearer ") {
+            return .Err(Rejection.unauthorized("invalid bearer token").with_header("WWW-Authenticate", "Bearer"))
+        }
+        let token: str = raw[7u64..].trim().clone()
+        if token.len() == 0u64 {
+            return .Err(Rejection.unauthorized("empty bearer token").with_header("WWW-Authenticate", "Bearer"))
+        }
+        .Ok(BearerToken { token })
+    }
+}
+
+/// Typed extractor for `Authorization: Basic <base64(user:password)>`.
+pub struct BasicCredentials {
+    pub user: str,
+    pub password: str,
+}
+
+impl FromRequestParts for BasicCredentials {
+    fn from_request_parts(c: Context) -> Result<BasicCredentials, Rejection> {
+        let realm: str = "Basic realm=\"Restricted\""
+        let raw: str = match c.header("Authorization") {
+            .Some(v) => v,
+            .None => return .Err(Rejection.unauthorized("missing basic credentials").with_header("WWW-Authenticate", realm)),
+        }
+        match parse_basic_credentials(raw) {
+            .Some(pair) => .Ok(BasicCredentials { user: pair.0, password: pair.1 }),
+            .None => .Err(Rejection.unauthorized("invalid basic credentials").with_header("WWW-Authenticate", realm)),
+        }
+    }
+}
+
+/// Typed `Host` header extractor (`400` when absent).
+pub struct HostHeader {
+    pub value: str,
+}
+
+impl FromRequestParts for HostHeader {
+    fn from_request_parts(c: Context) -> Result<HostHeader, Rejection> {
+        match c.header("Host") {
+            .Some(v) => .Ok(HostHeader { value: v }),
+            .None => .Err(Rejection.bad_request("missing Host header")),
+        }
+    }
+}
+
+/// Typed `Accept` header extractor (`400` when absent).
+pub struct AcceptHeader {
+    pub value: str,
+}
+
+impl FromRequestParts for AcceptHeader {
+    fn from_request_parts(c: Context) -> Result<AcceptHeader, Rejection> {
+        match c.header("Accept") {
+            .Some(v) => .Ok(AcceptHeader { value: v }),
+            .None => .Err(Rejection.bad_request("missing Accept header")),
+        }
+    }
+}
+
+/// Typed `Content-Type` header extractor returning the base media type (`type/subtype`) without
+/// parameters, or `400` when absent/unparseable.
+pub struct ContentTypeHeader {
+    pub value: str,
+}
+
+impl FromRequestParts for ContentTypeHeader {
+    fn from_request_parts(c: Context) -> Result<ContentTypeHeader, Rejection> {
+        match c.header("Content-Type") {
+            .Some(v) => {
+                let base: str = media_base(v)
+                if base.len() == 0u64 {
+                    .Err(Rejection.bad_request("missing Content-Type header"))
+                } else {
+                    .Ok(ContentTypeHeader { value: base })
+                }
+            },
+            .None => .Err(Rejection.bad_request("missing Content-Type header")),
+        }
+    }
+}
+
+/// Runs a parts extractor without touching the response.
+pub fn Context.try_extract<E: FromRequestParts>(c: Context) -> Result<E, Rejection> {
+    E.from_request_parts(c)
+}
+
+/// Runs a parts extractor. On rejection writes the rejection response (`c.reject`), aborts the
+/// remaining handler chain, and returns `None`:
+///
+///     let .Some(user) = c.extract::<AuthUser>() else { return }
+pub fn Context.extract<E: FromRequestParts>(mut c: Context) -> Option<E> {
+    match E.from_request_parts(c) {
+        .Ok(v) => .Some(v),
+        .Err(rej) => {
+            c.reject(rej)
+            .None
+        },
+    }
+}
+
+/// Runs a body extractor without touching the response.
+pub fn Context.try_extract_body<E: FromRequest>(c: Context) -> Result<E, Rejection> {
+    E.from_request(c)
+}
+
+/// Runs a body extractor. On rejection writes the rejection response, aborts the chain, and
+/// returns `None`:
+///
+///     let .Some(input) = c.extract_body::<vein.Json<NewTodo>>() else { return }
+pub fn Context.extract_body<E: FromRequest>(mut c: Context) -> Option<E> {
+    match E.from_request(c) {
+        .Ok(v) => .Some(v),
+        .Err(rej) => {
+            c.reject(rej)
+            .None
+        },
+    }
+}
+
+/// Writes a rejection response: applies `rej.headers`, sets `rej.status`, writes JSON
+/// (`{"error":...}` with `"fields":[...]` when present), and aborts the remaining chain.
+/// Registered error catchers still run after the chain returns.
+pub fn Context.reject(mut c: Context, rej: Rejection) {
+    for pair in rej.headers {
+        c.header_set(pair.0.clone(), pair.1.clone())
+    }
+    let body: str = if rej.fields.len() > 0u64 {
+        std.json.encode(RejectionBody { error: rej.error.clone(), fields: rej.fields.clone() })
+    } else {
+        std.json.encode(BindError { error: rej.error.clone() })
+    }
+    set_body_text(mut c, rej.status, "application/json; charset=utf-8", body)
+    c.abort()
+}
+
+// ---------------------------------------------------------------------------
+// Typed request extensions and engine-managed state
+// ---------------------------------------------------------------------------
+
+/// Prefix keeping typed request extensions separate from plain string `Context.set` keys.
+priv const EXTENSION_PREFIX: str = "vein.ext.";
+
+priv fn extension_key(key: str) -> str {
+    let out: str = EXTENSION_PREFIX.clone()
+    out.push(key)
+    out
+}
+
+/// Stores a typed value (`@derive(std.Json)`) under `key` for later handlers/middleware of this
+/// request. Like `Context.set`, but the value is JSON-encoded and decoded back with its type:
+///
+///     c.set_extension("user", User { id: 7u64, name: "ada" })
+///     let user: Option<User> = c.extension::<User>("user")
+pub fn Context.set_extension<T: std.Json>(mut c: Context, key: str, value: T) {
+    let raw: str = std.json.encode(value)
+    c.keys.insert(extension_key(key), raw)
+}
+
+/// Reads a typed request extension stored with `Context.set_extension`, or `None` when missing
+/// or not decodable as `T`.
+pub fn Context.extension<T: std.Json>(c: Context, key: str) -> Option<T> {
+    let raw: Option<str> = c.get(extension_key(key))
+    match raw {
+        .Some(text) => match try std.json.decode<T>(text) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Whether a typed request extension is present.
+pub fn Context.has_extension(c: Context, key: str) -> bool {
+    c.get(extension_key(key)) is .Some(_)
+}
+
+/// Removes a typed request extension.
+pub fn Context.remove_extension(mut c: Context, key: str) {
+    let _ = c.keys.remove(extension_key(key))
+}
+
+/// Registers a typed engine-scoped state value (`@derive(std.Json)`) under `key`; readable by
+/// every request with `Context.managed<T>(key)` (same shared JSON store as `Context.store_set`,
+/// but with an engine-side entry point for app setup):
+///
+///     e.manage("settings", Settings { page_size: 20u64 })
+///     // handler:
+///     let s: Option<Settings> = c.managed::<Settings>("settings")
+pub fn Engine.manage<T: std.Json>(e: Engine, key: str, value: T) {
+    let raw: str = std.json.encode(value)
+    std.sync.Shared.with_mutex<Store, ()>(e.store, |mut s: Store| -> () {
+        s.slots.insert(key.clone(), raw.clone())
+        s.dirty = true
+    })
+}
+
+/// Reads a typed engine-managed state value registered with `Engine.manage`, or `None`.
+pub fn Engine.managed<T: std.Json>(e: Engine, key: str) -> Option<T> {
+    let found: Option<str> = std.sync.Shared.with_mutex<Store, Option<str>>(e.store, |mut s: Store| -> Option<str> {
+        match s.slots.get_view(key) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        }
+    })
+    let .Some(raw) = found else { return .None }
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Reads a typed engine-managed state value set with `Engine.manage` / `Context.set_managed`.
+pub fn Context.managed<T: std.Json>(c: Context, key: str) -> Option<T> {
+    c.store_get<T>(key)
+}
+
+/// Stores a typed engine-managed state value from a handler.
+pub fn Context.set_managed<T: std.Json>(mut c: Context, key: str, value: T) {
+    c.store_set<T>(key, value)
+}
+
+

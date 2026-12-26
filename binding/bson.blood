@@ -1,0 +1,390 @@
+/// BSON binding and rendering (`application/bson`, Gin's `bson.go`): decodes BSON documents
+/// into a JSON value tree for `T: std.Json` and encodes `T: std.Json` values as BSON documents.
+namespace vein
+
+// ---------------------------------------------------------------------------
+// BSON -> JSON tree
+// ---------------------------------------------------------------------------
+
+/// Reads a UTF-8 string from `data[start..start+len]`.
+priv fn bson_utf8(data: [u8], start: u64, len: u64) -> Option<str> {
+    if start > data.len || len > data.len - start { return .None }
+    let s: str = try {
+        std.bytes.to_str(data[start..start + len])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(s)
+}
+
+/// Reads a NUL-terminated UTF-8 cstring starting at `pos`, bounded by `limit`.
+priv fn bson_cstr(data: [u8], pos: u64, limit: u64) -> Option<(str, u64)> {
+    if pos >= limit { return .None }
+    let i: u64 = pos
+    while i < limit && data[i] != 0u8 { i += 1u64 }
+    if i >= limit { return .None }
+    let s_opt: Option<str> = bson_utf8(data, pos, i - pos)
+    let .Some(s) = s_opt else { return .None }
+    .Some((s, i + 1u64))
+}
+
+/// Reads an int32 length-prefixed string (length includes its trailing NUL).
+priv fn bson_string(data: [u8], pos: u64, end: u64) -> Option<(str, u64)> {
+    if end < pos || end - pos < 4u64 { return .None }
+    let len_i: i32 = std.bytes.load_i32_le(data, pos)
+    if len_i < 1i32 { return .None }
+    let n: u64 = len_i.to_i64().to_u64()
+    if n > end - (pos + 4u64) { return .None }
+    if data[pos + 4u64 + n - 1u64] != 0u8 { return .None }
+    let s_opt: Option<str> = bson_utf8(data, pos + 4u64, n - 1u64)
+    let .Some(s) = s_opt else { return .None }
+    .Some((s, pos + 4u64 + n))
+}
+
+/// Parses one BSON document at `start` (`as_array` maps it to a JSON array in element order).
+/// Returns the value and the offset just past the document.
+priv fn bson_read_doc(data: [u8], start: u64, as_array: bool, depth: u64) -> Option<(JVal, u64)> {
+    if depth > 64u64 { return .None }
+    if start > data.len || data.len - start < 5u64 { return .None }
+    let len_i: i32 = std.bytes.load_i32_le(data, start)
+    if len_i < 5i32 { return .None }
+    let doc_len: u64 = len_i.to_i64().to_u64()
+    if doc_len > data.len - start { return .None }
+    let end: u64 = start + doc_len
+    if data[end - 1u64] != 0u8 { return .None }
+    let fields: Vec<(str, JVal)> = []
+    let items: Vec<JVal> = []
+    let pos: u64 = start + 4u64
+    let body_end: u64 = end - 1u64
+    while pos < body_end {
+        let typ: u8 = data[pos]
+        pos += 1u64
+        let key_opt: Option<(str, u64)> = bson_cstr(data, pos, body_end)
+        let .Some(key_pair) = key_opt else { return .None }
+        let key: str = key_pair.0
+        pos = key_pair.1
+        let val_opt: Option<(JVal, u64)> = bson_read_value(data, pos, body_end, typ, depth)
+        let .Some(val_pair) = val_opt else { return .None }
+        pos = val_pair.1
+        if as_array {
+            items.push(move val_pair.0)
+        } else {
+            bson_put(mut fields, key, val_pair.0)
+        }
+    }
+    if pos != body_end { return .None }
+    if as_array {
+        .Some((JVal.Arr(move items), end))
+    } else {
+        .Some((JVal.Obj(move fields), end))
+    }
+}
+
+/// Reads one BSON element value of `typ` at `pos`, bounded by `end`.
+priv fn bson_read_value(data: [u8], pos: u64, end: u64, typ: u8, depth: u64) -> Option<(JVal, u64)> {
+    if end < pos { return .None }
+    let avail: u64 = end - pos
+    if typ == 0x01u8 {
+        if avail < 8u64 { return .None }
+        let v: f64 = std.f64.from_bits(std.bytes.load_u64_le(data, pos))
+        .Some((bson_float_val(v), pos + 8u64))
+    } else if typ == 0x02u8 {
+        let s_opt: Option<(str, u64)> = bson_string(data, pos, end)
+        let .Some(sp) = s_opt else { return .None }
+        .Some((JVal.Str(sp.0), sp.1))
+    } else if typ == 0x03u8 || typ == 0x04u8 {
+        bson_read_doc(data, pos, typ == 0x04u8, depth + 1u64)
+    } else if typ == 0x05u8 {
+        if avail < 5u64 { return .None }
+        let len_i: i32 = std.bytes.load_i32_le(data, pos)
+        if len_i < 0i32 { return .None }
+        let n: u64 = len_i.to_i64().to_u64()
+        if n > avail - 5u64 { return .None }
+        let payload: [u8] = data[pos + 5u64..pos + 5u64 + n]
+        .Some((bson_bytes_val(payload), pos + 5u64 + n))
+    } else if typ == 0x06u8 || typ == 0x0au8 {
+        .Some((JVal.Null, pos))
+    } else if typ == 0x07u8 {
+        if avail < 12u64 { return .None }
+        .Some((JVal.Str(bson_hex(data, pos, 12u64)), pos + 12u64))
+    } else if typ == 0x08u8 {
+        if avail < 1u64 { return .None }
+        .Some((JVal.Bool(data[pos] != 0u8), pos + 1u64))
+    } else if typ == 0x09u8 {
+        if avail < 8u64 { return .None }
+        let ms: i64 = std.bytes.load_i64_le(data, pos)
+        .Some((JVal.Num(bson_i64_text(ms)), pos + 8u64))
+    } else if typ == 0x0bu8 {
+        let pat_opt: Option<(str, u64)> = bson_cstr(data, pos, end)
+        let .Some(pat) = pat_opt else { return .None }
+        let opt_opt: Option<(str, u64)> = bson_cstr(data, pat.1, end)
+        let .Some(opt) = opt_opt else { return .None }
+        let out: str = if opt.0.len() > 0u64 { "/${pat.0}/${opt.0}" } else { pat.0 }
+        .Some((JVal.Str(out), opt.1))
+    } else if typ == 0x0du8 || typ == 0x0eu8 {
+        let s_opt: Option<(str, u64)> = bson_string(data, pos, end)
+        let .Some(sp) = s_opt else { return .None }
+        .Some((JVal.Str(sp.0), sp.1))
+    } else if typ == 0x10u8 {
+        if avail < 4u64 { return .None }
+        let v: i32 = std.bytes.load_i32_le(data, pos)
+        .Some((JVal.Num(bson_i64_text(v.to_i64())), pos + 4u64))
+    } else if typ == 0x11u8 {
+        if avail < 8u64 { return .None }
+        let v: u64 = std.bytes.load_u64_le(data, pos)
+        .Some((JVal.Num(bson_u64_text(v)), pos + 8u64))
+    } else if typ == 0x12u8 {
+        if avail < 8u64 { return .None }
+        let v: i64 = std.bytes.load_i64_le(data, pos)
+        .Some((JVal.Num(bson_i64_text(v)), pos + 8u64))
+    } else if typ == 0x13u8 {
+        if avail < 16u64 { return .None }
+        .Some((JVal.Str(bson_hex(data, pos, 16u64)), pos + 16u64))
+    } else if typ == 0x7fu8 {
+        .Some((JVal.Str("MaxKey"), pos))
+    } else if typ == 0xffu8 {
+        .Some((JVal.Str("MinKey"), pos))
+    } else {
+        .None
+    }
+}
+
+/// Hexadecimal text of `data[start..start+len]` (lowercase).
+priv fn bson_hex(data: [u8], start: u64, len: u64) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..len {
+        buf.push_hex(data[start + i].to_u64(), 2u64, .Lower)
+    }
+    buf.into_str() ?? ""
+}
+
+/// JSON array of byte numbers.
+priv fn bson_bytes_val(payload: [u8]) -> JVal {
+    let items: Vec<JVal> = []
+    for i in 0..payload.len { items.push(JVal.Num(bson_u64_text(payload[i].to_u64()))) }
+    JVal.Arr(move items)
+}
+
+/// Replaces or appends `key` in an object field list.
+priv fn bson_put(mut fields: Vec<(str, JVal)>, key: str, value: JVal) {
+    for i in 0..fields.len() {
+        if fields[i].0 == key {
+            fields[i].1 = value.clone()
+            return
+        }
+    }
+    fields.push((key.clone(), value.clone()))
+}
+
+priv fn bson_float_val(x: f64) -> JVal {
+    if !std.f64.is_finite(x) { return JVal.Null }
+    let out: str = ""
+    std.text.push_f64_shortest(mut out, x)
+    JVal.Num(out)
+}
+
+priv fn bson_u64_text(v: u64) -> str {
+    let s: str = ""
+    s.push_u64(v)
+    s
+}
+
+priv fn bson_i64_text(v: i64) -> str {
+    let s: str = ""
+    s.push_i64(v)
+    s
+}
+
+/// Decodes a BSON document to JSON text; `None` when malformed.
+pub fn bson_to_json(body: [u8]) -> Option<str> {
+    let parsed: Option<(JVal, u64)> = bson_read_doc(body, 0u64, false, 0u64)
+    let .Some(pair) = parsed else { return .None }
+    if pair.1 != body.len { return .None }
+    .Some(jv_to_json(pair.0))
+}
+
+// ---------------------------------------------------------------------------
+// JSON tree -> BSON
+// ---------------------------------------------------------------------------
+
+/// Builds one BSON document (`Obj`, or `Arr` as a numeric-key document) with its length prefix.
+priv fn bson_doc_bytes(val: JVal, depth: u64) -> Option<Vec<u8>> {
+    if depth > 64u64 { return .None }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    match val {
+        JVal.Obj(fields) => {
+            for i in 0..fields.len() {
+                bson_write_elem(mut body, fields[i].0, fields[i].1.clone(), depth)? 
+            }
+        },
+        JVal.Arr(items) => {
+            for i in 0..items.len() {
+                bson_write_elem(mut body, bson_u64_text(i), items[i].clone(), depth)?
+            }
+        },
+        _ => return .None,
+    }
+    let total: u64 = body.len() + 5u64
+    if total > 2_147_483_647u64 { return .None }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(total.to_u32())
+    out.push_bytes(body.view_of())
+    out.push_byte(0u8)
+    .Some(out.into_vec())
+}
+
+/// Appends one `type + cstring key + payload` element to `body`.
+priv fn bson_write_elem(mut body: std.bytes.Bytes, key: str, val: JVal, depth: u64) -> Option<()> {
+    let key_bytes: [u8] = key
+    for i in 0..key_bytes.len {
+        if key_bytes[i] == 0u8 { return .None }
+    }
+    match val {
+        JVal.Null => {
+            body.push_byte(0x0au8)
+            bson_write_key(mut body, key)
+            .Some(())
+        },
+        JVal.Bool(b) => {
+            body.push_byte(0x08u8)
+            bson_write_key(mut body, key)
+            body.push_byte(if b { 1u8 } else { 0u8 })
+            .Some(())
+        },
+        JVal.Str(s) => {
+            body.push_byte(0x02u8)
+            bson_write_key(mut body, key)
+            bson_write_string(mut body, s)
+            .Some(())
+        },
+        JVal.Num(text) => {
+            bson_write_number(mut body, key, text)
+            .Some(())
+        },
+        other => bson_write_container(mut body, key, other, depth),
+    }
+}
+
+/// Like `bson_write_elem` for an object/array value, choosing BSON type 0x03 / 0x04 correctly.
+priv fn bson_write_container(mut body: std.bytes.Bytes, key: str, val: JVal, depth: u64) -> Option<()> {
+    let typ: u8 = match val {
+        JVal.Arr(_) => 0x04u8,
+        _ => 0x03u8,
+    }
+    let sub: Option<Vec<u8>> = bson_doc_bytes(val, depth + 1u64)
+    let .Some(bytes) = sub else { return .None }
+    body.push_byte(typ)
+    bson_write_key(mut body, key)
+    body.push_bytes(bytes.view_of())
+    .Some(())
+}
+
+priv fn bson_write_key(mut body: std.bytes.Bytes, key: str) {
+    body.push_str(key)
+    body.push_byte(0u8)
+}
+
+priv fn bson_write_string(mut body: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    body.push_u32_le((bytes.len + 1u64).to_u32())
+    body.push_bytes(bytes)
+    body.push_byte(0u8)
+}
+
+/// Writes a JSON number as BSON int32 (0x10), int64 (0x12) or double (0x01).
+priv fn bson_write_number(mut body: std.bytes.Bytes, key: str, text: str) {
+    let is_int: bool = bson_is_int_text(text)
+    if is_int {
+        let i_opt: Option<i64> = try {
+            .Some(std.num.parse_i64(text)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow {} => .None,
+        }
+        let .Some(i) = i_opt else {
+            // Too large for i64: fall through to double.
+            bson_write_double(mut body, key, text)
+            return
+        }
+        if i >= -2_147_483_648i64 && i <= 2_147_483_647i64 {
+            body.push_byte(0x10u8)
+            bson_write_key(mut body, key)
+            body.push_u32_le(i.to_i32().to_u32())
+        } else {
+            body.push_byte(0x12u8)
+            bson_write_key(mut body, key)
+            body.push_u64_le(i.to_u64())
+        }
+        return
+    }
+    bson_write_double(mut body, key, text)
+}
+
+priv fn bson_write_double(mut body: std.bytes.Bytes, key: str, text: str) {
+    let f: f64 = try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => 0.0,
+    }
+    body.push_byte(0x01u8)
+    bson_write_key(mut body, key)
+    body.push_u64_le(std.f64.to_bits(f))
+}
+
+priv fn bson_is_int_text(text: str) -> bool {
+    let b: [u8] = text
+    if b.len == 0u64 { return false }
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c == '.' || c == 'e' || c == 'E' { return false }
+    }
+    true
+}
+
+/// Encodes a JSON value (a document) as BSON bytes.
+pub fn json_to_bson(raw_json: str) -> Option<Vec<u8>> {
+    let val: JVal = jval_from_json_text(raw_json)
+    bson_doc_bytes(val, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Binding and rendering on Context
+// ---------------------------------------------------------------------------
+
+/// Decodes a BSON body into `T` (`std.Json`) without touching the response.
+pub fn Context.should_bind_bson<T: std.Json>(c: Context) -> Option<T> {
+    let json: Option<str> = bson_to_json(c.raw_data().view_of())
+    let .Some(raw) = json else { return .None }
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes a BSON body into `T`. On failure answers `400` with `{"error":"invalid BSON body"}`
+/// and aborts the chain.
+pub fn Context.bind_bson<T: std.Json>(mut c: Context) -> Option<T> {
+    let bound: Option<T> = c.should_bind_bson<T>()
+    match bound {
+        .Some(v) => .Some(v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid BSON body" })
+            .None
+        },
+    }
+}
+
+/// Writes `value` as a BSON document with status `code` and `Content-Type: application/bson`.
+pub fn Context.bson<T: std.Json>(mut c: Context, code: u16, value: T) {
+    let raw: str = std.json.encode(value)
+    let bytes_opt: Option<Vec<u8>> = json_to_bson(raw)
+    match bytes_opt {
+        .Some(bytes) => {
+            c.status = code
+            let _ = c.headers.set("Content-Type", "application/bson")
+            c.body.clear()
+            c.body.push_bytes(bytes.view_of())
+        },
+        .None => c.string(500u16, "failed to encode BSON"),
+    }
+}

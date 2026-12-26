@@ -1,0 +1,423 @@
+namespace vein.tests
+
+// Plain text, TOML, MessagePack, protobuf, BSON, and rich @derive(vein.Form) mapping.
+
+// ---------------------------------------------------------------------------
+// Plain text
+// ---------------------------------------------------------------------------
+
+pub fn bc_h_plain(mut c: vein.Context) {
+    let .Some(text) = c.bind_plain() else { return }
+    c.string(200u16, "plain:$text")
+}
+
+pub fn bc_h_plain_gate(mut c: vein.Context) {
+    match c.should_bind_plain() {
+        .Some(v) => c.string(200u16, "yes:$v"),
+        .None => c.string(200u16, "no"),
+    }
+}
+
+test "binding: plain text binds text/plain bodies and rejects other content types" {
+    let e = vein.new()
+    e.post("/plain", bc_h_plain)
+    e.post("/gate", bc_h_plain_gate)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request("POST", "/plain", headers: "Content-Type: text/plain; charset=utf-8", body: "hello plain")
+        assert r.is(200u16)
+        assert r.text() == "plain:hello plain"
+        let g = vein.request("POST", "/gate", headers: "Content-Type: application/json", body: "{}")
+        assert g.is(200u16)
+        assert g.text() == "no"
+        let g2 = vein.request("POST", "/gate", headers: "Content-Type: text/plain", body: "raw")
+        assert g2.is(200u16)
+        assert g2.text() == "yes:raw"
+    }
+}
+
+test "binding: plain binding ignores content type when called explicitly and validates UTF-8" {
+    let e = vein.new()
+    e.post("/plain", bc_h_plain)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request("POST", "/plain", headers: "Content-Type: application/json", body: "just text")
+        assert r.is(200u16)
+        assert r.text() == "plain:just text"
+        // Invalid UTF-8 bytes fail the explicit binding with 400.
+        let req = http.TestReq.new(http.Method.Post, "/plain").header("Content-Type", "text/plain").body_bytes([0xffu8, 0xfeu8])
+        let res = http.call_req(req)
+        assert res.status == 400u16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TOML
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BcTomlDb {
+    pub host: str,
+    pub port: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BcTomlDoc {
+    pub name: str,
+    pub debug: bool,
+    pub nums: Vec<u64>,
+    pub db: BcTomlDb,
+}
+
+pub fn bc_h_toml(mut c: vein.Context) {
+    let .Some(doc) = c.bind_toml<BcTomlDoc>() else { return }
+    let out: str = "${doc.name}:${doc.debug}:${doc.nums.len()}:${doc.db.host}:${doc.db.port}"
+    c.string(200u16, out)
+}
+
+test "binding: TOML parses tables, arrays and scalars into structs" {
+    let e = vein.new()
+    e.post("/toml", bc_h_toml)
+    let body: str = "name = \"vein\"\ndebug = true\nnums = [1, 2, 3]\n\n[db]\nhost = \"localhost\"\nport = 5432\n"
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request("POST", "/toml", headers: "Content-Type: application/toml", body: body)
+        assert r.is(200u16)
+        assert r.text() == "vein:true:3:localhost:5432"
+        let bad = vein.request("POST", "/toml", headers: "Content-Type: application/toml", body: "not = [toml")
+        assert bad.is(400u16)
+    }
+    let arr: Option<str> = vein.toml_to_json("items = [{ name = \"a\" }, { name = \"b\" }]\ncount = 2\n")
+    let .Some(text) = arr else { assert false; return }
+    assert text.contains("\"items\"")
+    assert text.contains("\"name\":\"a\"")
+    assert text.contains("\"count\":2")
+}
+
+// ---------------------------------------------------------------------------
+// MessagePack
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BcMpItem {
+    pub name: str,
+    pub count: u64,
+    pub tags: Vec<str>,
+    pub ok: bool,
+}
+
+pub fn bc_h_msgpack(mut c: vein.Context) {
+    let .Some(m) = c.bind_msgpack<BcMpItem>() else { return }
+    let out: str = "${m.name}:${m.count}:${m.tags.len()}:${m.ok}"
+    c.string(200u16, out)
+}
+
+/// Hand-encoded MessagePack map `{name:"vein", count:42u8, tags:["a","b"], ok:true}`.
+priv fn bc_msgpack_sample() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0x84u8)
+    b.push_byte(0xa4u8); b.push_str("name"); b.push_byte(0xa4u8); b.push_str("vein")
+    b.push_byte(0xa5u8); b.push_str("count"); b.push_byte(0xccu8); b.push_byte(42u8)
+    b.push_byte(0xa4u8); b.push_str("tags"); b.push_byte(0x92u8)
+    b.push_byte(0xa1u8); b.push_str("a"); b.push_byte(0xa1u8); b.push_str("b")
+    b.push_byte(0xa2u8); b.push_str("ok"); b.push_byte(0xc3u8)
+    b.into_vec()
+}
+
+priv fn bc_post_bytes(target: str, content_type: str, bytes: [u8]) -> http.TestRes needs { http.App } {
+    let req: http.TestReq = http.TestReq.new(http.Method.Post, target)
+    let req: http.TestReq = req.header("Content-Type", content_type)
+    let req: http.TestReq = req.body_bytes(bytes)
+    http.call_req(req)
+}
+
+test "binding: MessagePack decodes maps, arrays and scalars into structs" {
+    let e = vein.new()
+    e.post("/mp", bc_h_msgpack)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let sample: Vec<u8> = bc_msgpack_sample()
+        let res = bc_post_bytes("/mp", "application/msgpack", sample.view_of())
+        assert res.status == 200u16
+        let text: str = std.bytes.to_str(res.body.view_of()) ?? ""
+        assert text == "vein:42:2:true"
+        let bad = bc_post_bytes("/mp", "application/msgpack", [0xc1u8])
+        assert bad.status == 400u16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf wire format
+// ---------------------------------------------------------------------------
+
+pub fn bc_h_proto(mut c: vein.Context) {
+    let .Some(m) = c.bind_protobuf() else { return }
+    let id: u64 = m.varint(1u64) ?? 0u64
+    let name: str = m.string(2u64) ?? ""
+    let flag: u64 = if m.has(3u64) { 1u64 } else { 0u64 }
+    let packed: Vec<u64> = m.packed_varints(4u64)
+    let out: str = "${id}:${name}:${flag}:${packed.len()}"
+    c.string(200u16, out)
+}
+
+test "binding: protobuf wire decoder exposes fields, packed varints and a JSON projection" {
+    let e = vein.new()
+    e.post("/pb", bc_h_proto)
+    // field 1 varint 150, field 2 "ada", field 3 varint 1, field 4 packed [1, 2, 300].
+    let bytes: [u8] = [
+        0x08u8, 0x96u8, 0x01u8,
+        0x12u8, 0x03u8, 'a', 'd', 'a',
+        0x18u8, 0x01u8,
+        0x22u8, 0x04u8, 0x01u8, 0x02u8, 0xacu8, 0x02u8,
+    ]
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let res = bc_post_bytes("/pb", "application/x-protobuf", bytes)
+        assert res.status == 200u16
+        let text: str = std.bytes.to_str(res.body.view_of()) ?? ""
+        assert text == "150:ada:1:3"
+        let bad = bc_post_bytes("/pb", "application/x-protobuf", [0x08u8, 0x80u8])
+        assert bad.status == 400u16
+    }
+    let decoded: Option<vein.ProtoMessage> = vein.decode_protobuf(bytes)
+    let .Some(m) = decoded else { assert false; return }
+    assert m.field_count() == 4u64
+    assert m.varints(4u64).len() == 0u64
+    let pv: Vec<u64> = m.packed_varints(4u64)
+    assert pv.len() == 3u64
+    assert pv[2u64] == 300u64
+    let json: str = m.to_json_text()
+    assert json.contains("\"1\":150")
+    assert json.contains("\"2\":\"ada\"")
+    match vein.decode_protobuf([0x03u8, 0x01u8]) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BSON
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BcBsonItem {
+    pub name: str,
+    pub count: i64,
+    pub active: bool,
+    pub tags: Vec<str>,
+    pub ratio: f64,
+}
+
+pub fn bc_h_bson(mut c: vein.Context) {
+    let .Some(b) = c.bind_bson<BcBsonItem>() else { return }
+    let out: str = "${b.name}:${b.count}:${b.active}:${b.tags.len()}"
+    c.string(200u16, out)
+}
+
+test "binding: BSON decodes documents and renders typed values" {
+    let src: str = "{\"name\":\"vein\",\"count\":42,\"active\":true,\"tags\":[\"a\",\"b\"],\"ratio\":1.5}"
+    let encoded: Option<Vec<u8>> = vein.json_to_bson(src)
+    let .Some(bytes) = encoded else { assert false; return }
+    let back: Option<str> = vein.bson_to_json(bytes.view_of())
+    let .Some(text) = back else { assert false; return }
+    assert text.contains("\"name\":\"vein\"")
+    assert text.contains("\"count\":42")
+    assert text.contains("\"tags\":[\"a\",\"b\"]")
+    assert text.contains("\"ratio\":1.5")
+    match vein.bson_to_json([0x05u8, 0x00u8, 0x00u8]) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+
+    let e = vein.new()
+    e.post("/bson", bc_h_bson)
+    e.get("/bson-out", bc_h_bson_out)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let res = bc_post_bytes("/bson", "application/bson", bytes.view_of())
+        assert res.status == 200u16
+        let body: str = std.bytes.to_str(res.body.view_of()) ?? ""
+        assert body == "vein:42:true:2"
+        let bad = bc_post_bytes("/bson", "application/bson", [0x05u8, 0x00u8, 0x00u8])
+        assert bad.status == 400u16
+        let out = vein.get("/bson-out")
+        assert out.is(200u16)
+        let json: Option<str> = vein.bson_to_json(out.body.view_of())
+        let .Some(rendered) = json else { assert false; return }
+        assert rendered.contains("\"name\":\"vein\"")
+        assert rendered.contains("\"active\":true")
+    }
+}
+
+pub fn bc_h_bson_out(mut c: vein.Context) {
+    c.bson(200u16, BcBsonItem { name: "vein", count: 7i64, active: true, tags: ["a", "b"], ratio: 2.5 })
+}
+
+// ---------------------------------------------------------------------------
+// Rich form mapping (`@derive(vein.Form)`)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct BcColor {
+    pub hex: str,
+}
+
+impl vein.FormValue for BcColor {
+    fn parse_form_value(raw: str) -> Option<BcColor> {
+        if raw == "red" { .Some(BcColor { hex: "#f00" }) } else { .None }
+    }
+}
+
+@derive(vein.Form, std.Eq, std.Show)
+pub struct BcAddr {
+    pub city: str = "",
+    pub zip: u32 = 0u32,
+}
+
+@derive(vein.Form)
+pub struct BcSignup {
+    pub name: str,
+    pub age: u64 = 18u64,
+    pub tags: Vec<str> = [],
+    pub score: Option<f64> = .None,
+    pub ttl: Option<std.time.Duration> = .None,
+    pub when: Option<std.time.Timestamp> = .None,
+    pub day: Option<std.time.Date> = .None,
+    pub color: BcColor = BcColor { hex: "" },
+    @vein.Form(nested) pub addr: BcAddr = BcAddr { city: "", zip: 0u32 },
+    @vein.Form(name: "avatar") pub avatar: Option<vein.FormPart> = .None,
+}
+
+pub fn bc_h_form(mut c: vein.Context) {
+    let .Some(s) = c.bind_form_mapped<BcSignup>() else { return }
+    assert s.name == "Ada"
+    assert s.age == 30u64
+    assert s.tags.len() == 2u64
+    let score: f64 = s.score ?? 0.0
+    assert score > 3.4 && score < 3.6
+    let .Some(ttl) = s.ttl else { assert false; return }
+    assert ttl == std.time.seconds(5400i64)
+    let .Some(when) = s.when else { assert false; return }
+    let want_ts_opt: Option<std.time.Timestamp> = try { .Some(std.time.parse_rfc3339("2026-12-26T10:00:00Z")?) } catch { std.Malformed { .. } => .None }
+    let .Some(want_ts) = want_ts_opt else { assert false; return }
+    assert when == want_ts
+    let .Some(day) = s.day else { assert false; return }
+    let want_day_opt: Option<std.time.Date> = try { .Some(std.time.parse_date("2026-12-26")?) } catch { std.Malformed { .. } => .None }
+    let .Some(want_day) = want_day_opt else { assert false; return }
+    assert day == want_day
+    assert s.color.hex == "#f00"
+    assert s.addr.city == "London"
+    assert s.addr.zip == 12345u32
+    let .Some(file) = s.avatar else { assert false; return }
+    assert file.filename == "pic.png"
+    assert file.content_type == "image/png"
+    assert file.data.len() == 7u64
+    c.string(200u16, "ok")
+}
+
+pub fn bc_h_form_addr_only(mut c: vein.Context) {
+    let .Some(s) = c.bind_form_mapped<BcSignup>() else { return }
+    assert s.name == "Ada"
+    assert s.addr.city == "Paris"
+    assert s.addr.zip == 75001u32
+    c.string(200u16, "ok")
+}
+
+@derive(vein.Form, std.Eq, std.Show)
+pub struct BcFlatInner {
+    pub city: str = "",
+    pub country: str = "",
+}
+
+@derive(vein.Form, std.Eq, std.Show)
+pub struct BcFlatForm {
+    pub name: str,
+    @vein.Form(flat) pub place: BcFlatInner = BcFlatInner { city: "x", country: "y" },
+}
+
+pub fn bc_h_flat(mut c: vein.Context) {
+    let .Some(f) = c.bind_form_mapped<BcFlatForm>() else { return }
+    assert f.name == "Ada"
+    assert f.place.city == "Paris"
+    assert f.place.country == "FR"
+    c.string(200u16, "ok")
+}
+
+pub fn bc_h_query_form(mut c: vein.Context) {
+    let .Some(s) = c.bind_query_mapped<BcSignup>() else { return }
+    assert s.name == "Ada"
+    assert s.age == 25u64
+    assert s.tags.len() == 1u64
+    c.string(200u16, "ok")
+}
+
+@derive(vein.Form, std.Eq, std.Show)
+pub struct BcUriForm {
+    pub id: u64,
+    pub slug: str,
+}
+
+pub fn bc_h_uri_form(mut c: vein.Context) {
+    let .Some(u) = c.bind_uri_mapped<BcUriForm>() else { return }
+    assert u.id == 42u64
+    assert u.slug == "hello-world"
+    c.string(200u16, "ok")
+}
+
+@derive(vein.Form, std.Eq, std.Show)
+pub struct BcHeaderForm {
+    pub x_token: str,
+    pub user_agent: Option<str> = .None,
+}
+
+pub fn bc_h_header_form(mut c: vein.Context) {
+    let .Some(h) = c.bind_header_mapped<BcHeaderForm>() else { return }
+    assert h.x_token == "abc"
+    let .Some(ua) = h.user_agent else { assert false; return }
+    assert ua == "vein-test"
+    c.string(200u16, "ok")
+}
+
+test "binding: Form mapped decoding handles urlencoded, nested, duration/time, custom converters" {
+    let e = vein.new()
+    e.post("/form", bc_h_form)
+    e.post("/form-addr", bc_h_form_addr_only)
+    e.post("/flat", bc_h_flat)
+    e.get("/qm", bc_h_query_form)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        // The multipart body carries every field plus the uploaded avatar file.
+        let mp_body: str = "--B\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nAda\r\n--B\r\nContent-Disposition: form-data; name=\"age\"\r\n\r\n30\r\n--B\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\na\r\n--B\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nb\r\n--B\r\nContent-Disposition: form-data; name=\"score\"\r\n\r\n3.5\r\n--B\r\nContent-Disposition: form-data; name=\"ttl\"\r\n\r\n1h30m\r\n--B\r\nContent-Disposition: form-data; name=\"when\"\r\n\r\n2026-12-26T10:00:00Z\r\n--B\r\nContent-Disposition: form-data; name=\"day\"\r\n\r\n2026-12-26\r\n--B\r\nContent-Disposition: form-data; name=\"color\"\r\n\r\nred\r\n--B\r\nContent-Disposition: form-data; name=\"addr.city\"\r\n\r\nLondon\r\n--B\r\nContent-Disposition: form-data; name=\"addr.zip\"\r\n\r\n12345\r\n--B\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"pic.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n--B--\r\n"
+        let mp_headers: str = "Content-Type: multipart/form-data; boundary=B"
+        let r = vein.request("POST", "/form", headers: mp_headers, body: mp_body)
+        assert r.is(200u16)
+        assert r.text() == "ok"
+        // urlencoded path for nested/defaults/duplicate/missing/invalid errors
+        let u = vein.request("POST", "/form-addr", headers: "Content-Type: application/x-www-form-urlencoded", body: "name=Ada&addr.city=Paris&addr.zip=75001")
+        assert u.is(200u16)
+        let missing = vein.request("POST", "/form-addr", headers: "Content-Type: application/x-www-form-urlencoded", body: "addr.city=Paris")
+        assert missing.is(400u16)
+        assert missing.text().contains("missing required field `name`")
+        let dup = vein.request("POST", "/form", headers: "Content-Type: application/x-www-form-urlencoded", body: "name=Ada&age=1&age=2")
+        assert dup.is(400u16)
+        assert dup.text().contains("duplicate value for field `age`")
+        let bad = vein.request("POST", "/form", headers: "Content-Type: application/x-www-form-urlencoded", body: "name=Ada&age=x")
+        assert bad.is(400u16)
+        assert bad.text().contains("invalid value 'x' for field `age`")
+        let bad_color = vein.request("POST", "/form", headers: "Content-Type: application/x-www-form-urlencoded", body: "name=Ada&color=blue")
+        assert bad_color.is(400u16)
+        let flat = vein.request("POST", "/flat", headers: "Content-Type: application/x-www-form-urlencoded", body: "name=Ada&city=Paris&country=FR")
+        assert flat.is(200u16)
+        assert flat.text() == "ok"
+        let q = vein.get("/qm?name=Ada&age=25&tags=x")
+        assert q.is(200u16)
+        assert q.text() == "ok"
+    }
+}
+
+test "binding: Form mapped uri and header sources" {
+    let e = vein.new()
+    e.get("/u/:id/:slug", bc_h_uri_form)
+    e.get("/h", bc_h_header_form)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let u = vein.get("/u/42/hello-world")
+        assert u.is(200u16)
+        assert u.text() == "ok"
+        let h = vein.request("GET", "/h", headers: "X-Token: abc\r\nUser-Agent: vein-test")
+        assert h.is(200u16)
+        assert h.text() == "ok"
+    }
+}

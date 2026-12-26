@@ -1,0 +1,33 @@
+/// `vein`: a Gin-style web framework for Blood, built on Blood's `pkg/http`.
+///
+/// An `Engine` collects routes (`get`, `post`, `put`, `patch`, `delete`, `options`, `head`,
+/// `any`) and middleware (`use`). Handlers receive a `Context` that exposes request data
+/// (params, query, headers, cookies, body binding) and response helpers (`json`, `string`,
+/// `data`, `redirect`, `status`, `header_set`, `set_cookie`).
+///
+/// `Engine` can be served live with `run`, or driven in memory in tests with the
+/// `provide { vein.VeinApp(engine) } { vein.request(...) }` pattern (see the README).
+///
+/// Layout: `core/` (`Engine`, `Context`, routing patterns), `middleware/`, `binding/`
+/// (multipart), `render/` (formats and templates), `server/` (`VeinApp` / `VeinExchange`
+/// layers and test clients), `websocket/` (handler API and non-blocking driver), `tests/`,
+/// and `examples/` (a separate workspace package).
+Package {
+    name: "vein"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "jwt", source: .Blood }
+        Dep { name: "ratelimit", source: .Blood }
+        Dep { name: "metrics", source: .Blood }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "msgpack", source: .Blood }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+    ]
+}
+

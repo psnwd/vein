@@ -1,0 +1,270 @@
+namespace vein.tests
+
+// Multipart uploads, queued file responses, URI/header binding, fixed-path redirects, extra
+// renderers and HTML templates.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UploadInfo {
+    pub title: str,
+    pub filename: str,
+    pub content_type: str,
+    pub size: u64,
+}
+
+pub fn h_upload(mut c: vein.Context) {
+    let title: str = c.post_form_or("title", "")
+    let .Some(file) = c.form_file("file") else {
+        c.string(400u16, "no file")
+        return
+    }
+    let info: UploadInfo = UploadInfo {
+        title,
+        filename: file.filename.clone(),
+        content_type: file.content_type.clone(),
+        size: file.data.len(),
+    }
+    c.save_uploaded_file(move file, "/uploads/photo.txt")
+    c.json(200u16, info)
+}
+
+pub fn h_upload_many(mut c: vein.Context) {
+    let docs: Vec<vein.FormPart> = c.form_files("doc")
+    let count: u64 = docs.len()
+    let total: u64 = 0u64
+    for doc in docs {
+        total += doc.data.len()
+    }
+    let note: str = c.multipart_value("note") ?? ""
+    let out: str = "count=$count|total=$total|note=$note"
+    c.string(200u16, out)
+}
+
+pub fn h_upload_bad_dest(mut c: vein.Context) {
+    let .Some(file) = c.form_file("file") else {
+        c.string(400u16, "no file")
+        return
+    }
+    c.save_uploaded_file(move file, "/no/such/dir/file.bin")
+    c.string(200u16, "unreachable")
+}
+
+pub fn h_file(mut c: vein.Context) {
+    c.file("/files/report.txt")
+}
+
+pub fn h_file_attach(mut c: vein.Context) {
+    c.file_attachment("/files/report.txt", "quarterly-report.txt")
+}
+
+pub fn h_file_missing(mut c: vein.Context) {
+    c.file("/files/nope.txt")
+}
+
+@derive(std.Json, std.Eq, std.Show, http.Query)
+pub struct ItemUri {
+    pub id: u64,
+    pub slug: str,
+}
+
+@derive(std.Json, std.Eq, std.Show, http.Query)
+pub struct AuthHeader {
+    pub x_api_key: str,
+    pub x_trace_id: Option<u64> = .None,
+}
+
+pub fn h_bind_uri(mut c: vein.Context) {
+    let .Some(v) = c.bind_uri<ItemUri>() else { return }
+    c.json(200u16, v)
+}
+
+pub fn h_bind_header(mut c: vein.Context) {
+    let .Some(v) = c.bind_header<AuthHeader>() else { return }
+    c.json(200u16, v)
+}
+
+pub fn h_ascii(mut c: vein.Context) {
+    c.json_ascii(200u16, TextOut { text: "café 😀" })
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TextOut {
+    pub text: str,
+}
+
+pub fn h_secure(mut c: vein.Context) {
+    c.json_secure(200u16, Message { message: "pong" })
+}
+
+pub fn h_jsonp(mut c: vein.Context) {
+    let cb: str = c.query_or("callback", "")
+    c.jsonp(200u16, cb, Message { message: "pong" })
+}
+
+pub fn h_xml(mut c: vein.Context) {
+    c.xml(200u16, "<pong>ok</pong>")
+}
+
+pub fn h_yaml(mut c: vein.Context) {
+    c.yaml(200u16, "message: pong\n")
+}
+
+pub fn h_render(mut c: vein.Context) {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("name", "<Ada & Bob>")
+    c.render_html(200u16, "hello", vars)
+}
+
+pub fn h_render_missing(mut c: vein.Context) {
+    c.render_html(200u16, "nope", Map.new())
+}
+
+test "multipart fields and file uploads are parsed and saved" {
+    let e = vein.new()
+    e.post("/upload", h_upload)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        std.sys.Fs.make_dir_all("/uploads")?
+        let body = "--XB\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nMy Photo\r\n--XB\r\nContent-Disposition: form-data; name=\"file\"; filename=\"photo.txt\"\r\nContent-Type: text/plain\r\n\r\nhello file\r\n--XB--\r\n"
+        let r = vein.request("POST", "/upload", headers: "Content-Type: multipart/form-data; boundary=XB", body: body)
+        assert r.status == 200
+        assert r.text() == r#"{"title":"My Photo","filename":"photo.txt","content_type":"text/plain","size":10}"#
+        assert (std.sys.Fs.read_text("/uploads/photo.txt") ?? "") == "hello file"
+    }
+}
+
+test "multipart: multiple files, text field, and upload write failure" {
+    let e = vein.new()
+    e.post("/many", h_upload_many)
+    e.post("/bad", h_upload_bad_dest)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let body = "--B\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n--B\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"\r\n\r\nabc\r\n--B\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"b.txt\"\r\n\r\n12345\r\n--B--\r\n"
+        let r = vein.request("POST", "/many", headers: "Content-Type: multipart/form-data; boundary=\"B\"", body: body)
+        assert r.status == 200
+        assert r.text() == "count=2|total=8|note=hello"
+        let bad_body = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.bin\"\r\n\r\nzz\r\n--B--\r\n"
+        let bad = vein.request("POST", "/bad", headers: "Content-Type: multipart/form-data; boundary=B", body: bad_body)
+        assert bad.status == 500
+        assert bad.text() == "failed to save uploaded file"
+    }
+}
+
+test "context.file and file_attachment serve files from disk" {
+    let e = vein.new()
+    e.get("/download", h_file)
+    e.get("/attach", h_file_attach)
+    e.get("/missing-file", h_file_missing)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        std.sys.Fs.make_dir_all("/files")?
+        std.sys.write_text("/files/report.txt", "report body")?
+        let r = vein.get("/download")
+        assert r.status == 200
+        assert r.text() == "report body"
+        assert r.header("Content-Type") == .Some("text/plain; charset=utf-8")
+        let a = vein.get("/attach")
+        assert a.status == 200
+        assert a.text() == "report body"
+        assert a.header("Content-Disposition") == .Some("attachment; filename=\"quarterly-report.txt\"")
+        let m = vein.get("/missing-file")
+        assert m.status == 404
+    }
+}
+
+test "bind_uri and bind_header decode route params and headers" {
+    let e = vein.new()
+    e.get("/items/:id/:slug", h_bind_uri)
+    e.get("/auth", h_bind_header)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/items/42/widget")
+        assert r.status == 200
+        assert r.text() == r#"{"id":42,"slug":"widget"}"#
+        let bad = vein.get("/items/abc/widget")
+        assert bad.status == 400
+        assert bad.text() == r#"{"error":"invalid uri"}"#
+        let h = vein.request("GET", "/auth", headers: "X-Api-Key: k123\r\nX-Trace-Id: 77")
+        assert h.status == 200
+        assert h.text() == r#"{"x_api_key":"k123","x_trace_id":77}"#
+        let missing = vein.get("/auth")
+        assert missing.status == 400
+        assert missing.text() == r#"{"error":"invalid header"}"#
+    }
+}
+
+test "redirect_fixed_path cleans slashes and dot segments" {
+    let e = vein.new()
+    e.set_redirect_fixed_path(true)
+    e.get("/users/:id", h_users)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("//users//42")
+        assert r.status == 301
+        assert r.header("Location") == .Some("/users/42")
+        let r2 = vein.get("/a/../users/42?x=1")
+        assert r2.status == 301
+        assert r2.header("Location") == .Some("/users/42?x=1")
+        let r3 = vein.get("/users/42/")
+        assert r3.status == 301
+        assert r3.header("Location") == .Some("/users/42")
+        assert vein.get("/users/42").status == 200
+        let miss = vein.get("//nowhere//x")
+        assert miss.status == 404
+    }
+}
+
+test "fixed path redirect is off by default" {
+    let e = vein.new()
+    e.get("/users/:id", h_users)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("//users//42").status == 404
+    }
+}
+
+test "json_ascii, json_secure and jsonp render correctly" {
+    let e = vein.new()
+    e.get("/ascii", h_ascii)
+    e.get("/secure", h_secure)
+    e.get("/jsonp", h_jsonp)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let a = vein.get("/ascii")
+        assert a.status == 200
+        assert a.text() == r#"{"text":"caf\u00e9 \ud83d\ude00"}"#
+        let s = vein.get("/secure")
+        assert s.status == 200
+        assert s.header("Content-Type") == .Some("application/json; charset=utf-8")
+        assert s.text() == r#"while(1);{"message":"pong"}"#
+        let j = vein.get("/jsonp?callback=handlePong")
+        assert j.status == 200
+        assert j.header("Content-Type") == .Some("application/javascript; charset=utf-8")
+        assert j.text() == r#"handlePong({"message":"pong"});"#
+        let bad = vein.get("/jsonp?callback=alert(1)")
+        assert bad.status == 400
+        assert bad.text() == r#"{"error":"invalid callback"}"#
+    }
+}
+
+test "xml and yaml helpers set content types" {
+    let e = vein.new()
+    e.get("/xml", h_xml)
+    e.get("/yaml", h_yaml)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let x = vein.get("/xml")
+        assert x.header("Content-Type") == .Some("application/xml; charset=utf-8")
+        assert x.text() == "<pong>ok</pong>"
+        let y = vein.get("/yaml")
+        assert y.header("Content-Type") == .Some("application/x-yaml; charset=utf-8")
+        assert y.text() == "message: pong\n"
+    }
+}
+
+test "html templates substitute escaped variables" {
+    let e = vein.new()
+    e.template("hello", "<h1>Hello {{ name }}</h1><p>{{missing}}</p>")
+    e.get("/page", h_render)
+    e.get("/missing-template", h_render_missing)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/page")
+        assert r.status == 200
+        assert r.header("Content-Type") == .Some("text/html; charset=utf-8")
+        assert r.text() == "<h1>Hello &lt;Ada &amp; Bob&gt;</h1><p></p>"
+        let m = vein.get("/missing-template")
+        assert m.status == 500
+        assert m.text() == "template not found: nope"
+    }
+}

@@ -1,0 +1,61 @@
+/// Structured JSON access-log middleware.
+namespace vein
+
+/// One JSON access-log line emitted by `structured_logger`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct AccessLogRecord {
+    /// Wall-clock time when the request started (Unix epoch milliseconds).
+    pub ts_unix_ms: u64,
+    pub method: str,
+    pub path: str,
+    pub route: str,
+    pub status: u64,
+    pub duration_us: u64,
+    pub duration_ms: u64,
+    pub client_ip: str,
+    pub request_id: str,
+    pub user: str,
+    pub user_agent: str,
+    pub bytes: u64,
+}
+
+/// Adds the structured JSON access logger to the current middleware stack. After the handler
+/// chain finishes it records one `AccessLogRecord` as a single JSON line through `Context.log`
+/// (written to stderr by the serving layer). Fields: `ts_unix_ms`, `method`, `path`, `route`,
+/// `status`, `duration_us`, `duration_ms`, `client_ip`, `request_id`, `user`, `user_agent`, and
+/// response `bytes`. Pair it with `e.request_id()` and auth middleware to populate
+/// `request_id`/`user`.
+///
+///     e.structured_logger()
+pub fn Engine.structured_logger(mut e: Engine) {
+    e.use(structured_logger)
+}
+
+/// Structured JSON access-log middleware; see `Engine.structured_logger`.
+pub fn structured_logger(mut c: Context) {
+    let start: u64 = std.perf.now_ns()
+    c.next()
+    let end: u64 = std.perf.now_ns()
+    let elapsed: u64 = if end >= start { end - start } else { 0u64 }
+    let record: AccessLogRecord = access_log_record(c, elapsed)
+    c.log(std.json.encode(record))
+}
+
+/// Builds the `AccessLogRecord` for the current request state (`elapsed_ns` is the handler-chain
+/// duration measured by `structured_logger`).
+pub fn access_log_record(c: Context, elapsed_ns: u64) -> AccessLogRecord {
+    AccessLogRecord {
+        ts_unix_ms: c.now_unix_ms(),
+        method: c.method_name(),
+        path: c.full_path(),
+        route: c.route_pattern(),
+        status: c.status.to_u64(),
+        duration_us: elapsed_ns / 1_000u64,
+        duration_ms: elapsed_ns / 1_000_000u64,
+        client_ip: c.real_client_ip(),
+        request_id: c.must_get("request_id"),
+        user: c.must_get("user"),
+        user_agent: c.get_header("User-Agent"),
+        bytes: c.body.len(),
+    }
+}

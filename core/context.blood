@@ -1,0 +1,840 @@
+/// Per-request `Context`: request accessors, response helpers, middleware flow control
+/// (`next`/`abort`), per-request keys, JSON-backed shared state slots, and JSON binding.
+namespace vein
+
+priv const ABORT_INDEX: u64 = 1u64 << 62
+
+/// JSON error body written by `Context.bind_json` when the request body cannot be decoded.
+@derive(std.Json, std.Eq, std.Show)
+pub struct BindError {
+    pub error: str,
+}
+
+/// One request/response cycle. Handlers receive it by `mut` borrow:
+///
+///     fn ping(mut c: vein.Context) {
+///         let name = c.query_or("name", "world")
+///         c.json(200, Ping { message: "pong $name" })
+///     }
+pub struct Context {
+    priv req: http.Request,
+    priv store: view std.sync.Shared<std.sync.Mutex<Store>>,
+    priv shutdown: view std.sync.Shared<std.sync.Mutex<ShutdownFlag>>,
+    /// Engine-wide telemetry shared by the metrics/tracing middleware.
+    priv telemetry: view std.sync.Shared<std.sync.Mutex<TelemetryState>>,
+    /// Wall-clock time sampled by the layer when this request started (Unix epoch nanoseconds).
+    priv now_unix_ns: u64,
+    priv config: Map<str, str>,
+    priv method: http.Method,
+    priv req_path: str,
+    priv pattern: str,
+    priv params: Vec<(str, str)>,
+    priv query_pairs: Vec<(str, str)>,
+    priv handlers: Vec<fn(mut Context) -> ()>,
+    priv index: u64,
+    priv status: u16,
+    priv headers: http.HeaderBuf,
+    priv body: Vec<u8>,
+    priv keys: Map<str, str>,
+    priv logs: Vec<str>,
+    priv errs: Vec<str>,
+    /// `(destination path, bytes)` writes queued by `Context.save_uploaded_file`; flushed by the
+    /// `VeinApp` layer after the handler chain.
+    priv pending_writes: Vec<(str, Vec<u8>)>,
+    /// File path queued by `Context.file` / `Context.file_attachment`; the layer serves it.
+    priv send_file_path: str,
+    /// Set by `Context.stream_begin`: the `VeinExchange` layer answers with `Outcome.Pull`.
+    priv stream_mode: bool,
+    /// Chunks queued by `Context.stream_write` / `Context.stream_write_bytes`.
+    priv stream_chunks: Vec<Vec<u8>>,
+    /// Topic selected by `Context.sse_topic` for an `Engine.sse` route.
+    priv sse_topic_name: str,
+    /// Keep-alive comment interval requested with `Context.sse_heartbeat` (`0` = none).
+    priv sse_heartbeat_ms: u64,
+    /// Per-connection SSE queue cap requested with `Context.sse_queue_limit` (`0` = default).
+    priv sse_max_queue: u64,
+    /// Upstream request queued by `Context.proxy` / `Context.proxy_with`, consumed by the
+    /// `VeinExchange` layer as `Outcome.Pipe`.
+    priv proxy_request: Option<ProxyRequest> = .None,
+    /// Upload plan queued by `Context.save_uploads`, executed by the layer after the handler chain.
+    priv upload_plan: Option<UploadConfig> = .None,
+    /// HTTP status the layer uses for the upload batch response.
+    priv upload_status: u16 = 200u16,
+    /// Whether an error catcher has already run for this request (prevents recursion).
+    priv catcher_applied: bool = false,
+    /// Status that triggered the error catcher (`0` before any catcher runs).
+    priv catcher_status: u16 = 0u16,
+    /// SSE events queued with `Context.publish_event`; the Exchange layer publishes and drains them.
+    priv published: Vec<PublishedEvent> = [],
+}
+
+/// Builds a context in `priv` code (the `VeinApp` layer).
+pub fn Context.from_parts(
+    move req: http.Request,
+    store: view std.sync.Shared<std.sync.Mutex<Store>>,
+    shutdown: view std.sync.Shared<std.sync.Mutex<ShutdownFlag>>,
+    telemetry: view std.sync.Shared<std.sync.Mutex<TelemetryState>>,
+    now_unix_ns: u64,
+    move config: Map<str, str>,
+    method: http.Method,
+    move req_path: str,
+    move pattern: str,
+    move params: Vec<(str, str)>,
+    move query_pairs: Vec<(str, str)>,
+    move handlers: Vec<fn(mut Context) -> ()>,
+) -> Context {
+    Context {
+        req: move req,
+        store,
+        shutdown,
+        telemetry,
+        now_unix_ns,
+        config: move config,
+        method,
+        req_path: move req_path,
+        pattern: move pattern,
+        params: move params,
+        query_pairs: move query_pairs,
+        handlers: move handlers,
+        index: 0u64,
+        status: 200u16,
+        headers: http.HeaderBuf.new(),
+        body: [],
+        keys: Map.new(),
+        logs: [],
+        errs: [],
+        pending_writes: [],
+        send_file_path: "",
+        stream_mode: false,
+        stream_chunks: [],
+        sse_topic_name: "",
+        sse_heartbeat_ms: 0u64,
+        sse_max_queue: 0u64,
+    }
+}
+
+priv fn cfg_get(c: Context, key: str) -> Option<str> {
+    match c.config.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn set_body_text(mut c: Context, code: u16, content_type: str, text: str) {
+    c.status = code
+    let _ = c.headers.set("Content-Type", content_type)
+    c.body.clear()
+    c.body.push_bytes(std.bytes.of_str(text))
+}
+
+// ---------------------------------------------------------------------------
+// Middleware flow
+// ---------------------------------------------------------------------------
+
+/// Runs the remaining handlers in the chain. Middleware calls this to pass control to the next
+/// handler; code after `c.next()` runs on the way back out.
+pub fn Context.next(mut c: Context) {
+    loop {
+        if c.index >= c.handlers.len() { break }
+        let i: u64 = c.index
+        c.index = i + 1u64
+        let h: fn(mut Context) -> () = c.handlers[i]
+        h(mut c)
+    }
+}
+
+/// Stops the remaining handlers in the chain from running.
+pub fn Context.abort(mut c: Context) {
+    c.index = ABORT_INDEX
+}
+
+/// Whether `abort` was called for this request.
+pub fn Context.is_aborted(c: Context) -> bool {
+    c.index >= ABORT_INDEX
+}
+
+// ---------------------------------------------------------------------------
+// Request accessors
+// ---------------------------------------------------------------------------
+
+/// Request method name, uppercase (`"GET"`, `"POST"`, ...).
+pub fn Context.method_name(c: Context) -> str {
+    http.method_name(c.method)
+}
+
+/// Request path without the query string.
+pub fn Context.full_path(c: Context) -> str {
+    c.req_path.clone()
+}
+
+/// The matched route pattern (`"/users/:id"`), or `""` when no route matched.
+pub fn Context.route_pattern(c: Context) -> str {
+    c.pattern.clone()
+}
+
+/// Value of the named route parameter (`:id` or `*filepath`), percent-decoded; `""` if absent.
+pub fn Context.param(c: Context, name: str) -> str {
+    c.param_opt(name) ?? ""
+}
+
+/// Named route parameter, or `None` when this route has no such parameter.
+pub fn Context.param_opt(c: Context, name: str) -> Option<str> {
+    for pair in c.params {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+/// Value of the engine config entry `key` captured when this route was registered (see
+/// `Engine.set_config`), or `None`.
+pub fn Context.config(c: Context, key: str) -> Option<str> {
+    cfg_get(c, key)
+}
+
+/// First value of query parameter `key`, or `None`.
+pub fn Context.query(c: Context, key: str) -> Option<str> {
+    http.Form.get_cloned(c.query_pairs, key)
+}
+
+/// Value of query parameter `key`, or `fallback` when absent.
+pub fn Context.query_or(c: Context, key: str, fallback: str) -> str {
+    match c.query(key) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+/// Every value of query parameter `key`, in order.
+pub fn Context.query_array(c: Context, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in c.query_pairs {
+        if pair.0 == key { out.push(pair.1.clone()) }
+    }
+    out
+}
+
+/// Whether query parameter `key` is present.
+pub fn Context.has_query(c: Context, key: str) -> bool {
+    c.query(key) is .Some(_)
+}
+
+/// Value of request header `name` (ASCII case-insensitive), or `None`.
+pub fn Context.header(c: Context, name: str) -> Option<str> {
+    c.req.header(name)
+}
+
+/// Value of request header `name`, or `""` when absent (Gin's `Context.GetHeader`).
+pub fn Context.get_header(c: Context, name: str) -> str {
+    c.req.header(name) ?? ""
+}
+
+/// The request `Content-Type` header, or `""`.
+pub fn Context.content_type(c: Context) -> str {
+    c.get_header("Content-Type")
+}
+
+/// The client address: the first `X-Forwarded-For` entry, then `X-Real-IP`, then `""`.
+/// (`pkg/http`'s app request carries no peer address, so this is header-derived only.)
+pub fn Context.client_ip(c: Context) -> str {
+    match c.header("X-Forwarded-For") {
+        .Some(v) => {
+            let comma: u64 = std.num.min<u64>(v.find(",") ?? v.len(), v.len())
+            v[..comma].trim().clone()
+        },
+        .None => c.get_header("X-Real-IP").trim().clone(),
+    }
+}
+
+/// A copy of the raw request body bytes.
+pub fn Context.raw_data(c: Context) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(c.req.body_bytes())
+    out
+}
+
+/// The raw request body decoded as UTF-8, or `""` when it is not valid UTF-8.
+pub fn Context.body_str(c: Context) -> str {
+    std.bytes.to_str(c.req.body_bytes()) ?? ""
+}
+
+/// Value of cookie `name`, or `None`.
+pub fn Context.cookie(c: Context, name: str) -> Option<str> {
+    match c.req.header("Cookie") {
+        .Some(raw) => http.Cookie.get(raw, name),
+        .None => .None,
+    }
+}
+
+/// Value of form field `key` from an `application/x-www-form-urlencoded` body or from the
+/// plain (non-file) fields of a `multipart/form-data` body, or `None`.
+pub fn Context.post_form(c: Context, key: str) -> Option<str> {
+    http.Form.get_cloned(form_fields(c), key)
+}
+
+/// Value of form field `key`, or `fallback`.
+pub fn Context.post_form_or(c: Context, key: str, fallback: str) -> str {
+    match c.post_form(key) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+/// Every value of form field `key` in the request body (urlencoded or multipart).
+pub fn Context.post_form_array(c: Context, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in form_fields(c) {
+        if pair.0 == key { out.push(pair.1.clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Response helpers
+// ---------------------------------------------------------------------------
+
+/// Sets the response status code.
+pub fn Context.status(mut c: Context, code: u16) {
+    c.status = code
+}
+
+/// Sets (replacing any previous value) response header `name`.
+pub fn Context.header_set(mut c: Context, name: str, value: str) {
+    let _ = c.headers.set(name, value)
+}
+
+/// Appends response header `name: value` without replacing earlier values (for example a second
+/// `Set-Cookie`).
+pub fn Context.header_add(mut c: Context, name: str, value: str) {
+    let _ = c.headers.push(name, value)
+}
+
+/// Writes `value` as JSON with status `code` and `Content-Type: application/json; charset=utf-8`.
+pub fn Context.json<T: std.Json>(mut c: Context, code: u16, value: T) {
+    let body: str = std.json.encode(value)
+    set_body_text(mut c, code, "application/json; charset=utf-8", body)
+}
+
+/// Writes `value` as JSON with status `200`.
+pub fn Context.json_ok<T: std.Json>(mut c: Context, value: T) {
+    c.json(200u16, value)
+}
+
+/// Writes `value` as pretty-printed (2-space indented) JSON with status `code` (Gin's
+/// `IndentedJSON`). Falls back to compact JSON if formatting fails.
+pub fn Context.json_pretty<T: std.Json>(mut c: Context, code: u16, value: T) {
+    let raw: str = std.json.encode(value)
+    let pretty: str = ""
+    match try std.json.format_pretty(raw) {
+        .Ok(v) => { pretty = v },
+        .Err(_) => { pretty = raw.clone() },
+    }
+    set_body_text(mut c, code, "application/json; charset=utf-8", pretty)
+}
+
+/// Writes `text` with status `code` and `Content-Type: text/plain; charset=utf-8`.
+pub fn Context.string(mut c: Context, code: u16, text: str) {
+    set_body_text(mut c, code, "text/plain; charset=utf-8", text)
+}
+
+/// Writes `html` with status `code` and `Content-Type: text/html; charset=utf-8`.
+pub fn Context.html(mut c: Context, code: u16, html_text: str) {
+    set_body_text(mut c, code, "text/html; charset=utf-8", html_text)
+}
+
+/// Writes raw bytes with status `code` and the given `content_type` (empty leaves the header
+/// unset; the server then defaults to `text/plain; charset=utf-8`).
+pub fn Context.data(mut c: Context, code: u16, content_type: str, bytes: [u8]) {
+    c.status = code
+    if content_type.len() > 0 {
+        let _ = c.headers.set("Content-Type", content_type)
+    }
+    c.body.clear()
+    c.body.push_bytes(bytes)
+}
+
+/// Answers with a `Location` header and status `code` (typically `302` or `301`).
+pub fn Context.redirect(mut c: Context, code: u16, location: str) {
+    c.status = code
+    let _ = c.headers.set("Location", location)
+    c.body.clear()
+}
+
+/// Queues the file at `path` to be sent as the response (Gin's `c.File`). The `VeinApp` layer
+/// serves it through `http.serve_file` after the handler chain returns (so `HEAD`, `Range`, and
+/// conditional requests work) and remaining handlers are skipped; headers the handler set are
+/// kept. The response is `404` when the file is missing and `405` for methods other than
+/// `GET`/`HEAD`.
+pub fn Context.file(mut c: Context, path: str) {
+    c.send_file_path = path.clone()
+    c.abort()
+}
+
+/// Like `Context.file`, with `Content-Disposition: attachment; filename="<filename>"` (Gin's
+/// `c.FileAttachment`). Double quotes, backslashes and newlines in `filename` become `_`.
+pub fn Context.file_attachment(mut c: Context, path: str, filename: str) {
+    let safe: str = sanitize_filename(filename)
+    let disp: str = "attachment; filename=\"$safe\""
+    c.header_set("Content-Disposition", disp)
+    c.send_file_path = path.clone()
+    c.abort()
+}
+
+// ---------------------------------------------------------------------------
+// Streaming and Server-Sent Events (served by the Exchange layer)
+// ---------------------------------------------------------------------------
+
+/// Starts a chunked streaming response: sets status `code` and `content_type`, discards any
+/// buffered body, and makes the `VeinExchange` layer answer with `Outcome.Pull`, sending each
+/// `stream_write` chunk as its own HTTP chunk. On the buffered `VeinApp` layer the body stays
+/// empty.
+///
+///     fn feed(mut c: vein.Context) {
+///         c.stream_begin(200u16, "text/plain; charset=utf-8")
+///         c.stream_write("first ")
+///         c.stream_write("second")
+///     }
+pub fn Context.stream_begin(mut c: Context, code: u16, content_type: str) {
+    c.stream_mode = true
+    c.status = code
+    c.body.clear()
+    if content_type.len() > 0u64 {
+        let _ = c.headers.set("Content-Type", content_type)
+    }
+}
+
+/// Queues one text chunk for the stream started with `stream_begin`.
+pub fn Context.stream_write(mut c: Context, text: str) {
+    let buf: Vec<u8> = std.bytes.of_str(text)
+    c.stream_write_bytes(buf.view_of())
+}
+
+/// Queues one binary chunk for the stream started with `stream_begin`.
+pub fn Context.stream_write_bytes(mut c: Context, bytes: [u8]) {
+    let chunk: Vec<u8> = []
+    chunk.push_bytes(bytes)
+    c.stream_chunks.push(move chunk)
+}
+
+/// Chooses the SSE topic for the current connection on an `Engine.sse` route. Connections on
+/// the same topic receive the events published with `vein.publish(topic, event, data)`.
+pub fn Context.sse_topic(mut c: Context, topic: str) {
+    c.sse_topic_name = topic.clone()
+}
+
+/// Enables SSE keep-alive comment heartbeats every `millis` milliseconds for this connection
+/// (`0` disables them; the default).
+pub fn Context.sse_heartbeat(mut c: Context, millis: u64) {
+    c.sse_heartbeat_ms = millis
+}
+
+/// Sets the maximum unsent bytes buffered for this SSE connection before it is disconnected
+/// (`0` keeps the default of 256 KiB).
+pub fn Context.sse_queue_limit(mut c: Context, bytes: u64) {
+    c.sse_max_queue = bytes
+}
+
+/// Builds the `SseConfig` for an accepted SSE connection from the context settings.
+priv fn sse_config_from_context(c: Context) -> http.SseConfig {
+    let max_queue: u64 = if c.sse_max_queue > 0u64 { c.sse_max_queue } else { 262_144u64 }
+    http.SseConfig {
+        max_queue_bytes: max_queue,
+        heartbeat_ms: c.sse_heartbeat_ms,
+        write_timeout_ms: 0u64,
+    }
+}
+
+/// Moves the queued stream chunks out of `c` (used by the Exchange layer's `pull`).
+priv fn take_stream_chunks(mut c: Context) -> Vec<Vec<u8>> {
+    let empty: Vec<Vec<u8>> = []
+    std.mem.replace(mut c.stream_chunks, empty)
+}
+
+priv fn sanitize_filename(name: str) -> str {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if b == '"' || b == '\\' || b == 13u8 || b == 10u8 {
+            bytes.push_byte('_')
+        } else {
+            bytes.push_byte(b)
+        }
+    }
+    std.bytes.to_str(bytes.view_of()) ?? ""
+}
+
+/// Answers `204 No Content` with an empty body.
+pub fn Context.no_content(mut c: Context) {
+    c.status = 204u16
+    c.body.clear()
+    let _ = c.headers.remove("Content-Type")
+}
+
+/// Adds a `Set-Cookie` header. `max_age_secs == 0` writes a session cookie. Cookies are
+/// `HttpOnly; SameSite=Lax; Path=/` and not `Secure` (use `set_cookie_secure` over HTTPS).
+pub fn Context.set_cookie(mut c: Context, name: str, value: str, max_age_secs: u64) {
+    c.set_cookie_secure(name, value, max_age_secs, false)
+}
+
+/// Like `set_cookie` but with the `Secure` attribute set when `secure` is true.
+pub fn Context.set_cookie_secure(mut c: Context, name: str, value: str, max_age_secs: u64, secure: bool) {
+    let opts: http.CookieOptions = http.CookieOptions {
+        http_only: true,
+        secure,
+        same_site: http.SameSite.Lax,
+        path: "/",
+        max_age: if max_age_secs > 0u64 { Option.Some(max_age_secs) } else { Option.None },
+    }
+    match http.Cookie.format(name, value, opts) {
+        .Some(line) => {
+            let _ = c.headers.push("Set-Cookie", line)
+        },
+        .None => (),
+    }
+}
+
+/// Sets status `code`, clears any response body/content type (so a middleware abort always
+/// produces an empty-bodied status reply), and stops the remaining handlers.
+pub fn Context.abort_with_status(mut c: Context, code: u16) {
+    c.status = code
+    c.body.clear()
+    let _ = c.headers.remove("Content-Type")
+    c.abort()
+}
+
+/// Sets status `code`, writes `value` as JSON, and stops the remaining handlers.
+pub fn Context.abort_with_json<T: std.Json>(mut c: Context, code: u16, value: T) {
+    c.json(code, value)
+    c.abort()
+}
+
+/// Sets status `code`, records error `msg`, and stops the remaining handlers.
+pub fn Context.abort_with_error(mut c: Context, code: u16, msg: str) {
+    c.status = code
+    c.errs.push(msg.clone())
+    c.abort()
+}
+
+// ---------------------------------------------------------------------------
+// Per-request keys (middleware -> handler)
+// ---------------------------------------------------------------------------
+
+/// Stores `value` under `key` for later handlers in this request.
+pub fn Context.set(mut c: Context, key: str, value: str) {
+    c.keys.insert(key.clone(), value.clone())
+}
+
+/// Value stored under `key` in this request, or `None`.
+pub fn Context.get(c: Context, key: str) -> Option<str> {
+    match c.keys.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Value stored under `key`, or `""`.
+pub fn Context.must_get(c: Context, key: str) -> str {
+    c.get(key) ?? ""
+}
+
+/// Stores a `u64` under `key` as decimal text.
+pub fn Context.set_u64(mut c: Context, key: str, value: u64) {
+    let text: str = ""
+    text.push_u64(value)
+    c.set(key, text)
+}
+
+/// Reads a `u64` stored under `key`, or `None`.
+pub fn Context.get_u64(c: Context, key: str) -> Option<u64> {
+    let text: str = c.get(key) ?? ""
+    try {
+        .Some(std.num.parse_u64(text.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Application state (JSON-backed slots shared across requests)
+// ---------------------------------------------------------------------------
+
+/// Stores `value` as JSON under `key` in the engine-wide store.
+pub fn Context.store_set<T: std.Json>(mut c: Context, key: str, value: T) {
+    let text: str = std.json.encode(value)
+    std.sync.Shared.with_mutex<Store, ()>(c.store, |mut s: Store| -> () {
+        s.slots.insert(key.clone(), text.clone())
+        s.dirty = true
+    })
+}
+
+/// Reads and decodes the JSON value stored under `key`, or `None` when missing or invalid.
+pub fn Context.store_get<T: std.Json>(c: Context, key: str) -> Option<T> {
+    let found: Option<str> = std.sync.Shared.with_mutex<Store, Option<str>>(c.store, |mut s: Store| -> Option<str> {
+        match s.slots.get_view(key) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        }
+    })
+    let .Some(raw) = found else { return .None }
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Reads `key` from the store, or returns `fallback` when missing or invalid. Pass the fallback
+/// as `move` when it owns data: `c.store_get_or("todos", move TodoList { items: [] })`.
+pub fn Context.store_get_or<T: std.Json>(c: Context, key: str, move fallback: T) -> T {
+    let found: Option<T> = c.store_get<T>(key)
+    let .Some(v) = found else { return fallback }
+    v
+}
+
+/// Removes `key` from the engine-wide store.
+pub fn Context.store_delete(mut c: Context, key: str) {
+    std.sync.Shared.with_mutex<Store, ()>(c.store, |mut s: Store| -> () {
+        let _ = s.slots.remove(key)
+        s.dirty = true
+    })
+}
+
+/// Whether `key` exists in the engine-wide store.
+pub fn Context.store_has(c: Context, key: str) -> bool {
+    std.sync.Shared.with_mutex<Store, bool>(c.store, |mut s: Store| -> bool {
+        s.slots.contains(key)
+    })
+}
+
+/// Asks the server that owns this engine to begin a graceful shutdown (see
+/// `Engine.shutdown_handle`): it stops accepting, lets in-flight replies finish within
+/// `ServerConfig.drain_ms`, closes WebSocket sessions with `1001 going away`, then returns from
+/// the `run*` call. The current response is still sent.
+pub fn Context.request_shutdown(mut c: Context) {
+    std.sync.Shared.with_mutex<ShutdownFlag, ()>(c.shutdown, |mut f: ShutdownFlag| -> () {
+        f.requested = true
+    })
+}
+
+/// Whether a graceful shutdown has been requested for this engine.
+pub fn Context.is_shutdown_requested(c: Context) -> bool {
+    std.sync.Shared.with_mutex<ShutdownFlag, bool>(c.shutdown, |mut f: ShutdownFlag| -> bool {
+        f.requested
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Binding
+// ---------------------------------------------------------------------------
+
+/// Decodes the request body as JSON `T` without touching the response; `None` on failure.
+pub fn Context.should_bind_json<T: std.Json>(c: Context) -> Option<T> {
+    let raw: str = std.bytes.to_str(c.req.body_bytes()) ?? ""
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes the request body as JSON `T`. On failure, answers `400` with a JSON
+/// `{"error": "invalid JSON body"}` body, aborts the handler chain, and returns `None`:
+///
+///     let .Some(todo) = c.bind_json<Todo>() else { return }
+pub fn Context.bind_json<T: std.Json>(mut c: Context) -> Option<T> {
+    let bound: Option<T> = c.should_bind_json<T>()
+    match bound {
+        .Some(v) => .Some(v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid JSON body" })
+            .None
+        },
+    }
+}
+
+/// Decodes the query string into `Q`, a struct with `@derive(http.Query)`, without touching the
+/// response; `None` on failure (missing required field, duplicate, malformed escape).
+pub fn Context.should_bind_query<Q: http.Query>(c: Context) -> Option<Q> {
+    let raw: str = std.bytes.to_str(c.req.query()) ?? ""
+    match try http.parse_query<Q>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes the query string into `Q` (`@derive(http.Query)`). On failure, answers `400` with
+/// `{"error":"invalid query"}`, aborts the chain, and returns `None`:
+///
+///     let .Some(page) = c.bind_query<PageQuery>() else { return }
+pub fn Context.bind_query<Q: http.Query>(mut c: Context) -> Option<Q> {
+    let bound: Option<Q> = c.should_bind_query<Q>()
+    match bound {
+        .Some(v) => .Some(v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid query" })
+            .None
+        },
+    }
+}
+
+/// Decodes an `application/x-www-form-urlencoded` body into `Q` (`@derive(http.Query)`) without
+/// touching the response; `None` for other content types or on decode failure.
+pub fn Context.should_bind_form<Q: http.Query>(c: Context) -> Option<Q> {
+    let ct: str = std.text.ascii_lower_str(c.content_type())
+    if !ct.starts_with("application/x-www-form-urlencoded") {
+        return .None
+    }
+    let raw: str = c.body_str()
+    match try http.parse_query<Q>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes an `application/x-www-form-urlencoded` body into `Q` (`@derive(http.Query)`). On
+/// failure, answers `400` with `{"error":"invalid form"}`, aborts the chain, and returns `None`.
+pub fn Context.bind_form<Q: http.Query>(mut c: Context) -> Option<Q> {
+    let bound: Option<Q> = c.should_bind_form<Q>()
+    match bound {
+        .Some(v) => .Some(v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid form" })
+            .None
+        },
+    }
+}
+
+/// Decodes the route parameters into `Q` (`@derive(http.Query)`) without touching the response
+/// (Gin's `ShouldBindUri`): parameter names are matched to `Q`'s fields like query keys.
+pub fn Context.should_bind_uri<Q: http.Query>(c: Context) -> Option<Q> {
+    let pairs: Vec<(str, str)> = []
+    for pair in c.params {
+        pairs.push((pair.0.clone(), pair.1.clone()))
+    }
+    match try Q.from_query_pairs(pairs) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes the route parameters into `Q`. On failure, answers `400` with
+/// `{"error":"invalid uri"}` and aborts the chain.
+pub fn Context.bind_uri<Q: http.Query>(mut c: Context) -> Option<Q> {
+    let bound: Option<Q> = c.should_bind_uri<Q>()
+    match bound {
+        .Some(v) => .Some(v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid uri" })
+            .None
+        },
+    }
+}
+
+/// Decodes request headers into `Q` (`@derive(http.Query)`) without touching the response (Gin's
+/// `ShouldBindHeader`). Header names are normalized to lowercase snake_case (`X-Request-Id` ->
+/// `x_request_id`); the first occurrence of each header is used.
+pub fn Context.should_bind_header<Q: http.Query>(c: Context) -> Option<Q> {
+    let raw: [u8] = c.req.rx.view_span(c.req.head.headers)
+    let text: str = std.bytes.to_str(raw) ?? ""
+    let pairs: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    for line in text.split("\r\n") {
+        let l: str = line.trim()
+        if l.len() == 0u64 { continue }
+        let colon: u64 = try {
+            l.find(":")?
+        } catch {
+            NotFound { .. } => continue,
+        }
+        let lower: str = std.text.ascii_lower_str(l[..colon].trim())
+        let norm: str = ""
+        for i in 0..lower.len() {
+            let b: u8 = lower.byte(i)
+            if b == '-' {
+                norm.push_byte('_')
+            } else if b < 128u8 {
+                norm.push_byte(b)
+            }
+        }
+        if norm.len() == 0u64 || seen.contains(norm) { continue }
+        seen.insert(norm.clone())
+        pairs.push((norm, l[colon + 1u64..].trim().clone()))
+    }
+    match try Q.from_query_pairs(pairs) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes request headers into `Q`. On failure, answers `400` with
+/// `{"error":"invalid header"}` and aborts the chain.
+pub fn Context.bind_header<Q: http.Query>(mut c: Context) -> Option<Q> {
+    let bound: Option<Q> = c.should_bind_header<Q>()
+    match bound {
+        .Some(v) => .Some(v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid header" })
+            .None
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Logs and errors
+// ---------------------------------------------------------------------------
+
+/// Records a line for the server to write to stderr after the handler chain finishes.
+pub fn Context.log(mut c: Context, line: str) {
+    c.logs.push(line.clone())
+}
+
+/// Records an error message for this request (Gin's `Context.Error`).
+pub fn Context.error(mut c: Context, msg: str) {
+    c.errs.push(msg.clone())
+}
+
+/// Error messages recorded for this request.
+pub fn Context.errors(c: Context) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in c.errs { out.push(e.clone()) }
+    out
+}
+
+/// Number of errors recorded for this request.
+pub fn Context.error_count(c: Context) -> u64 {
+    c.errs.len()
+}
+
+// ---------------------------------------------------------------------------
+// Finishing: Context -> http.Response
+// ---------------------------------------------------------------------------
+
+/// Flushes log lines to stderr and builds the `http.Response` for the layer, also returning the
+/// request so the layer can restore its `mut` parameter.
+priv fn into_response(move c: Context) -> (http.Request, http.Response) needs { std.sys.Stdio } {
+    for line in c.logs {
+        std.sys.Stdio.eprintln(line)
+    }
+    let req: http.Request = move c.req
+    let status: u16 = c.status
+    let body: Vec<u8> = move c.body
+    let headers: http.HeaderBuf = move c.headers
+    let out: http.Response = http.Response.empty(status).with_headers(move headers)
+    if body.len() > 0u64 && out.content_type.len() == 0u64 {
+        out.content_type = "text/plain; charset=utf-8"
+    }
+    if body.len() > 0u64 {
+        out.body = http.Body.Bytes(move body)
+    }
+    (req, out)
+}
+
+/// Finishes a request whose response was produced outside the chain (static files): flushes log
+/// lines, restores the request, and layers middleware-set headers (and any content type they
+/// set) over `base`.
+priv fn finish_with(move c: Context, move base: http.Response) -> (http.Request, http.Response) needs { std.sys.Stdio } {
+    for line in c.logs {
+        std.sys.Stdio.eprintln(line)
+    }
+    let req: http.Request = move c.req
+    let out: http.Response = base.with_headers(move c.headers)
+    (req, out)
+}

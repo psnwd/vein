@@ -1,0 +1,530 @@
+namespace vein.tests
+
+// Transport tests: cleartext HTTP/2 prior knowledge server (`Engine.run_h2`).
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TrPong {
+    pub message: str,
+}
+
+pub fn tr_ping(mut c: vein.Context) {
+    c.json(200u16, TrPong { message: "pong-h2" })
+}
+
+pub fn tr_echo(mut c: vein.Context) {
+    let body: str = c.body_str()
+    c.string(200u16, "echo:$body")
+}
+
+pub fn tr_user(mut c: vein.Context) {
+    let id: str = c.param("id")
+    c.string(200u16, "user:$id")
+}
+
+pub fn tr_mw(mut c: vein.Context) {
+    c.header_set("X-MW", "yes")
+    c.next()
+}
+
+pub fn tr_catch404(mut c: vein.Context) {
+    c.json(404u16, TrPong { message: "custom404" })
+}
+
+priv fn tr_build() -> vein.Engine {
+    let e = vein.new()
+    e.get("/ping", tr_ping)
+    e.post("/echo", tr_echo)
+    e.get("/users/:id", tr_user)
+    e
+}
+
+priv fn tr_status(msg: http.H2Message) -> str {
+    let out: str = ""
+    for f in msg.headers {
+        if f.named(":status") {
+            out = std.bytes.to_str(f.value.view_of()) ?? ""
+        }
+    }
+    out
+}
+
+priv fn tr_wait(mut sock: http.H2Socket, id: u32, deadline: u64) -> Option<http.H2Message> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let found: Option<http.H2Message> = .None
+    let done: bool = false
+    while !done {
+        let ev: Option<http.H2Event> = try {
+            sock.next(deadline)?
+        } catch {
+            http.H2Error { .. } => .None,
+            http.FetchError.BadUrl { .. }
+            | http.FetchError.Insecure { .. }
+            | http.FetchError.Downgrade { .. }
+            | http.FetchError.BadRedirect { .. }
+            | http.FetchError.TooManyRedirects { .. }
+            | http.FetchError.NoAddress { .. }
+            | http.FetchError.BadAddress { .. }
+            | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. }
+            | http.FetchError.Timeout { .. }
+            | http.FetchError.Cancelled { .. }
+            | http.FetchError.Network { .. }
+            | http.FetchError.Tls { .. }
+            | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. }
+            | http.FetchError.Short { .. } => .None
+        }
+        match ev {
+            .Some(http.H2Event.Message { stream, message }) => {
+                if stream == id {
+                    found = .Some(message)
+                    done = true
+                }
+            },
+            .Some(http.H2Event.Informational { .. }) => {},
+            .Some(http.H2Event.Reset { .. }) => { done = true },
+            .Some(http.H2Event.GoAway { .. }) => { done = true },
+            .None => { done = true },
+        }
+    }
+    found
+}
+
+priv fn tr_client_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let base: str = "http://127.0.0.1:$port"
+    let ping_url: http.Url = match try http.parse_url("$base/ping") {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let policy: http.H2Policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5000u64)
+    let sock_res: Result<http.H2Socket, http.FetchError> = try http.H2Socket.connect(ping_url, policy, roots, http.H2Config {}, deadline)
+    let .Ok(sock_val) = sock_res else { return false }
+    let sock: http.H2Socket = sock_val
+    defer http.H2Socket.close(move sock)
+    // GET /ping
+    let req: http.H2Message = match try http.H2Message.request(http.Method.Get, ping_url) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let id: u32 = match try sock.request(req) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let flushed: bool = try { sock.flush(deadline)?; true } catch { http.FetchError.BadUrl { .. }
+            | http.FetchError.Insecure { .. }
+            | http.FetchError.Downgrade { .. }
+            | http.FetchError.BadRedirect { .. }
+            | http.FetchError.TooManyRedirects { .. }
+            | http.FetchError.NoAddress { .. }
+            | http.FetchError.BadAddress { .. }
+            | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. }
+            | http.FetchError.Timeout { .. }
+            | http.FetchError.Cancelled { .. }
+            | http.FetchError.Network { .. }
+            | http.FetchError.Tls { .. }
+            | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. }
+            | http.FetchError.Short { .. } => false }
+    if !flushed { return false }
+    let reply_opt: Option<http.H2Message> = tr_wait(mut sock, id, deadline)
+    let .Some(reply) = reply_opt else { return false }
+    let st: str = tr_status(reply)
+    if st != "200" { return false }
+    let ping_body: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+    if ping_body != "{\"message\":\"pong-h2\"}" { return false }
+
+    // GET /users/:id exercises routing + params over HTTP/2
+    let user_url: http.Url = match try http.parse_url("$base/users/42") {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let req2: http.H2Message = match try http.H2Message.request(http.Method.Get, user_url) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let id2: u32 = match try sock.request(req2) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let flushed2: bool = try { sock.flush(deadline)?; true } catch { http.FetchError.BadUrl { .. }
+            | http.FetchError.Insecure { .. }
+            | http.FetchError.Downgrade { .. }
+            | http.FetchError.BadRedirect { .. }
+            | http.FetchError.TooManyRedirects { .. }
+            | http.FetchError.NoAddress { .. }
+            | http.FetchError.BadAddress { .. }
+            | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. }
+            | http.FetchError.Timeout { .. }
+            | http.FetchError.Cancelled { .. }
+            | http.FetchError.Network { .. }
+            | http.FetchError.Tls { .. }
+            | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. }
+            | http.FetchError.Short { .. } => false }
+    if !flushed2 { return false }
+    let reply2_opt: Option<http.H2Message> = tr_wait(mut sock, id2, deadline)
+    let .Some(reply2) = reply2_opt else { return false }
+    if tr_status(reply2) != "200" { return false }
+    let user_body: str = std.bytes.to_str(reply2.body.view_of()) ?? ""
+    if user_body != "user:42" { return false }
+
+    // POST /echo with a body exercises request body forwarding over HTTP/2.
+    let echo_url: http.Url = match try http.parse_url("$base/echo") {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let req3: http.H2Message = match try http.H2Message.request(http.Method.Post, echo_url) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let hn: Vec<u8> = std.bytes.of_str("content-type")
+    let hv: Vec<u8> = std.bytes.of_str("text/plain")
+    req3.headers.push(http.H2Field.new(hn.view_of(), hv.view_of()))
+    req3.body = std.bytes.of_str("hello-h2")
+    let id3: u32 = match try sock.request(req3) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let flushed3: bool = try { sock.flush(deadline)?; true } catch { http.FetchError.BadUrl { .. }
+            | http.FetchError.Insecure { .. }
+            | http.FetchError.Downgrade { .. }
+            | http.FetchError.BadRedirect { .. }
+            | http.FetchError.TooManyRedirects { .. }
+            | http.FetchError.NoAddress { .. }
+            | http.FetchError.BadAddress { .. }
+            | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. }
+            | http.FetchError.Timeout { .. }
+            | http.FetchError.Cancelled { .. }
+            | http.FetchError.Network { .. }
+            | http.FetchError.Tls { .. }
+            | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. }
+            | http.FetchError.Short { .. } => false }
+    if !flushed3 { return false }
+    let reply3_opt: Option<http.H2Message> = tr_wait(mut sock, id3, deadline)
+    let .Some(reply3) = reply3_opt else { return false }
+    if tr_status(reply3) != "200" { return false }
+    let echo_body: str = std.bytes.to_str(reply3.body.view_of()) ?? ""
+    echo_body == "echo:hello-h2"
+}
+
+test "HTTP/2 h2c server serves routed GET requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, http.DnsLookup } {
+        let ok_opt: Option<bool> = vein.live_serve_h2(tr_build, |srv: vein.LiveServer| -> bool {
+            tr_client_check(srv.port)
+        })
+        match ok_opt {
+            .Some(ok) => assert ok,
+            .None => assert false,
+        }
+    }
+}
+
+priv fn tr_flush(mut sock: http.H2Socket, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        sock.flush(deadline)?
+        true
+    } catch {
+        http.FetchError.BadUrl { .. }
+            | http.FetchError.Insecure { .. }
+            | http.FetchError.Downgrade { .. }
+            | http.FetchError.BadRedirect { .. }
+            | http.FetchError.TooManyRedirects { .. }
+            | http.FetchError.NoAddress { .. }
+            | http.FetchError.BadAddress { .. }
+            | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. }
+            | http.FetchError.Timeout { .. }
+            | http.FetchError.Cancelled { .. }
+            | http.FetchError.Network { .. }
+            | http.FetchError.Tls { .. }
+            | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. }
+            | http.FetchError.Short { .. } => false,
+    }
+}
+
+priv fn tr_two_conn_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let policy: http.H2Policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5000u64)
+    let url1: http.Url = match try http.parse_url("http://127.0.0.1:$port/users/1") {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let sock1_res: Result<http.H2Socket, http.FetchError> = try http.H2Socket.connect(
+        url1, policy, tls.TrustStore.new(), http.H2Config {}, deadline,
+    )
+    let .Ok(sock1_val) = sock1_res else { return false }
+    let sock1: http.H2Socket = sock1_val
+    defer http.H2Socket.close(move sock1)
+    let url2: http.Url = match try http.parse_url("http://127.0.0.1:$port/users/2") {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let sock2_res: Result<http.H2Socket, http.FetchError> = try http.H2Socket.connect(
+        url2, policy, tls.TrustStore.new(), http.H2Config {}, deadline,
+    )
+    let .Ok(sock2_val) = sock2_res else { return false }
+    let sock2: http.H2Socket = sock2_val
+    defer http.H2Socket.close(move sock2)
+    let msg1: http.H2Message = match try http.H2Message.request(http.Method.Get, url1) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let msg2: http.H2Message = match try http.H2Message.request(http.Method.Get, url2) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let id1: u32 = match try sock1.request(msg1) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let id2: u32 = match try sock2.request(msg2) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if !tr_flush(mut sock1, deadline) { return false }
+    if !tr_flush(mut sock2, deadline) { return false }
+    let r1: Option<http.H2Message> = tr_wait(mut sock1, id1, deadline)
+    let r2: Option<http.H2Message> = tr_wait(mut sock2, id2, deadline)
+    let .Some(reply1) = r1 else { return false }
+    let .Some(reply2) = r2 else { return false }
+    let b1: str = std.bytes.to_str(reply1.body.view_of()) ?? ""
+    let b2: str = std.bytes.to_str(reply2.body.view_of()) ?? ""
+    if b1 != "user:1" { return false }
+    if b2 != "user:2" { return false }
+    true
+}
+
+test "HTTP/2 h2c server handles two concurrent connections" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, http.DnsLookup } {
+        let ok_opt: Option<bool> = vein.live_serve_h2(tr_build, |srv: vein.LiveServer| -> bool {
+            tr_two_conn_check(srv.port)
+        })
+        match ok_opt {
+            .Some(ok) => assert ok,
+            .None => assert false,
+        }
+    }
+}
+
+priv fn tr_build_full() -> vein.Engine {
+    let e = vein.new()
+    e.use(tr_mw)
+    e.catcher(404u16, tr_catch404)
+    e.get("/ping", tr_ping)
+    e.get("/users/:id", tr_user)
+    e
+}
+
+priv fn tr_msg_header(msg: http.H2Message, want: str) -> Option<str> {
+    for f in msg.headers {
+        if f.named(want) {
+            return .Some(std.bytes.to_str(f.value.view_of()) ?? "")
+        }
+    }
+    .None
+}
+
+priv fn tr_mw_catcher_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let url: http.Url = match try http.parse_url("http://127.0.0.1:$port/missing") {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let policy: http.H2Policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5000u64)
+    let sock_res: Result<http.H2Socket, http.FetchError> = try http.H2Socket.connect(
+        url, policy, tls.TrustStore.new(), http.H2Config {}, deadline,
+    )
+    let .Ok(sock_val) = sock_res else { return false }
+    let sock: http.H2Socket = sock_val
+    defer http.H2Socket.close(move sock)
+    let req: http.H2Message = match try http.H2Message.request(http.Method.Get, url) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let id: u32 = match try sock.request(req) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if !tr_flush(mut sock, deadline) { return false }
+    let reply_opt: Option<http.H2Message> = tr_wait(mut sock, id, deadline)
+    let .Some(reply) = reply_opt else { return false }
+    if tr_status(reply) != "404" { return false }
+    if (tr_msg_header(reply, "x-mw") ?? "") != "yes" { return false }
+    let body: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+    body == "{\"message\":\"custom404\"}"
+}
+
+test "HTTP/2 h2c server runs middleware and catchers (404 + header)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, http.DnsLookup } {
+        let ok_opt: Option<bool> = vein.live_serve_h2(tr_build_full, |srv: vein.LiveServer| -> bool {
+            tr_mw_catcher_check(srv.port)
+        })
+        match ok_opt {
+            .Some(ok) => assert ok,
+            .None => assert false,
+        }
+    }
+}
+
+test "run_h2 rejects an unparsable address before serving" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+        let e = vein.new()
+        let res: Result<(), vein.Error> = try e.run_h2("not-an-addr")
+        assert res is .Err(_)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TLS ALPN h2 (`Engine.run_h2_tls`)
+// ---------------------------------------------------------------------------
+
+priv fn tr_test_key(tag: u8) -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = tag
+    key[31] = tag
+    key
+}
+
+priv fn tr_test_serial(tag: u8) -> [u8; 16] {
+    let serial: [u8; 16] = [0u8; 16]
+    serial[0] = 0x80u8
+    serial[15] = tag
+    serial
+}
+
+priv fn tr_validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_600_000_000i64 * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: 2_000_000_000i64 * 1_000_000_000i64 },
+    }
+}
+
+priv fn tr_root_der() -> Option<Vec<u8>> {
+    let res: Result<Vec<u8>, tls.CertWriteError> = try tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "vein h2 test root",
+        key: tr_test_key(1u8),
+        serial: tr_test_serial(0u8),
+        validity: tr_validity(),
+    })
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn tr_build_tls() -> Option<tls.TlsServer> {
+    let .Some(root) = tr_root_der() else { return .None }
+    let leaf_res: Result<Vec<u8>, tls.CertWriteError> = try tls.cert_leaf_p256(
+        "localhost", tr_validity(), root.view_of(), tr_test_key(1u8), tr_test_key(2u8), tr_test_serial(1u8),
+    )
+    let .Ok(leaf) = leaf_res else { return .None }
+    let chain: Vec<u8> = tls.cert_pem(leaf.view_of())
+    let root_pem: Vec<u8> = tls.cert_pem(root.view_of())
+    chain.push_bytes(root_pem.view_of())
+    let key_res: Result<Vec<u8>, tls.CertWriteError> = try tls.p256_pkcs8_pem(tr_test_key(2u8))
+    let .Ok(key_pem) = key_res else { return .None }
+    defer { std.crypto.Wipe.wipe_in_place(mut key_pem) }
+    let id_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try tls.ServerIdentity.from_pem(
+        chain.view_of(), key_pem.view_of(), ["localhost"],
+    )
+    let .Ok(identity) = id_res else { return .None }
+    let cfg: tls.ServerConfig = tls.ServerConfig { identities: [identity], alpn: ["h2"] }
+    let srv_res: Result<tls.TlsServer, tls.ServerConfigError> = try tls.TlsServer.from_config(move cfg)
+    match srv_res {
+        .Ok(srv) => .Some(srv),
+        .Err(_) => .None,
+    }
+}
+
+priv fn tr_tls_client_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let .Some(root) = tr_root_der() else { return false }
+    let root_pem: Vec<u8> = tls.cert_pem(root.view_of())
+    let roots_res: Result<tls.TrustStore, tls.Error> = try tls.TrustStore.from_pem(root_pem.view_of())
+    let .Ok(roots) = roots_res else { return false }
+    let ping_url: http.Url = match try http.parse_url("https://localhost:$port/ping") {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let policy: http.H2Policy = http.H2Policy { allow_http: false, allow_private_ips: true }
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5000u64)
+    let sock_res: Result<http.H2Socket, http.FetchError> = try http.H2Socket.connect(ping_url, policy, roots, http.H2Config {}, deadline)
+    let .Ok(sock_val) = sock_res else { return false }
+    let sock: http.H2Socket = sock_val
+    defer http.H2Socket.close(move sock)
+    let req: http.H2Message = match try http.H2Message.request(http.Method.Get, ping_url) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let id: u32 = match try sock.request(req) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let flushed: bool = try { sock.flush(deadline)?; true } catch { http.FetchError.BadUrl { .. }
+            | http.FetchError.Insecure { .. }
+            | http.FetchError.Downgrade { .. }
+            | http.FetchError.BadRedirect { .. }
+            | http.FetchError.TooManyRedirects { .. }
+            | http.FetchError.NoAddress { .. }
+            | http.FetchError.BadAddress { .. }
+            | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. }
+            | http.FetchError.Timeout { .. }
+            | http.FetchError.Cancelled { .. }
+            | http.FetchError.Network { .. }
+            | http.FetchError.Tls { .. }
+            | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. }
+            | http.FetchError.Short { .. } => false }
+    if !flushed { return false }
+    let reply_opt: Option<http.H2Message> = tr_wait(mut sock, id, deadline)
+    let .Some(reply) = reply_opt else { return false }
+    if tr_status(reply) != "200" { return false }
+    let body: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+    body == "{\"message\":\"pong-h2\"}"
+}
+
+test "tls h2 test certificate builder works" {
+    match tr_build_tls() {
+        .Some(srv) => {
+            tls.TlsServer.close(move srv)
+            assert true
+        },
+        .None => assert false,
+    }
+}
+
+test "HTTP/2 over TLS 1.3 with ALPN h2 serves routed requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, http.DnsLookup } {
+        let ok_opt: Option<bool> = vein.live_serve_h2_tls(tr_build, tr_build_tls, |srv: vein.LiveServer| -> bool {
+            tr_tls_client_check(srv.port)
+        })
+        match ok_opt {
+            .Some(ok) => assert ok,
+            .None => assert false,
+        }
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

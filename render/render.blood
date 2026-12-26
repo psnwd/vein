@@ -1,0 +1,146 @@
+/// Extra renderers: ASCII-escaped JSON, prefixed (secure) JSON, JSONP, XML/YAML text.
+/// (`Engine.template`, `Context.render_html`, `Context.render_template` and the template engine
+/// live in `render/template.blood`.)
+namespace vein
+
+/// Writes `value` as JSON with status `code`, escaping every non-ASCII character as `\uXXXX`
+/// (surrogate pairs above U+FFFF), like Gin's `AsciiJSON`.
+pub fn Context.json_ascii<T: std.Json>(mut c: Context, code: u16, value: T) {
+    let raw: str = std.json.encode(value)
+    let body: str = json_ascii_escape(raw)
+    set_body_text(mut c, code, "application/json; charset=utf-8", body)
+}
+
+/// Writes `while(1);` followed by `value` as JSON with status `code` (Gin's `SecureJSON`).
+pub fn Context.json_secure<T: std.Json>(mut c: Context, code: u16, value: T) {
+    let raw: str = std.json.encode(value)
+    let body: str = "while(1);"
+    body.push(raw)
+    set_body_text(mut c, code, "application/json; charset=utf-8", body)
+}
+
+/// Writes `callback(json);` with status `code` and `application/javascript; charset=utf-8`
+/// (Gin's `JSONP`). `callback` must be a non-empty JavaScript identifier path made of
+/// `[A-Za-z0-9_$.]`; anything else answers `400` `{"error":"invalid callback"}` and aborts.
+pub fn Context.jsonp<T: std.Json>(mut c: Context, code: u16, callback: str, value: T) {
+    if !valid_jsonp_callback(callback) {
+        c.abort_with_json<BindError>(400u16, BindError { error: "invalid callback" })
+        return
+    }
+    let encoded: str = std.json.encode(value)
+    let body: str = "$callback($encoded);"
+    set_body_text(mut c, code, "application/javascript; charset=utf-8", body)
+}
+
+/// Writes raw XML text with status `code` and `application/xml; charset=utf-8`.
+pub fn Context.xml(mut c: Context, code: u16, text: str) {
+    set_body_text(mut c, code, "application/xml; charset=utf-8", text)
+}
+
+/// Writes raw YAML text with status `code` and `application/x-yaml; charset=utf-8`.
+pub fn Context.yaml(mut c: Context, code: u16, text: str) {
+    set_body_text(mut c, code, "application/x-yaml; charset=utf-8", text)
+}
+
+/// Escapes `& < > " '` as HTML entities; everything else (including UTF-8) is copied unchanged.
+pub fn html_escape(text: str) -> str {
+    let out: str = std.text.with_capacity(text.len())
+    let n: u64 = text.len()
+    let run: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = text.byte(i)
+        let rep: str = if b == '&' {
+            "&amp;"
+        } else if b == '<' {
+            "&lt;"
+        } else if b == '>' {
+            "&gt;"
+        } else if b == '"' {
+            "&quot;"
+        } else if b == '\'' {
+            "&#39;"
+        } else {
+            ""
+        }
+        if rep.len() > 0u64 {
+            if run < i { out.push(text[run..i]) }
+            out.push(rep)
+            run = i + 1u64
+        }
+    }
+    if run < n { out.push(text[run..n]) }
+    out
+}
+
+/// Whether `callback` is a safe JSONP callback: a non-empty JavaScript identifier path made of
+/// letters, digits, `_`, `$`, and `.` (not starting with a digit or a dot).
+priv fn valid_jsonp_callback(callback: str) -> bool {
+    let n: u64 = callback.len()
+    if n == 0u64 || n > 128u64 { return false }
+    for i in 0..n {
+        let b: u8 = callback.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '$' || b == '.'
+        if !ok { return false }
+        if i == 0u64 && ((b >= '0' && b <= '9') || b == '.') { return false }
+    }
+    true
+}
+
+priv fn push_hex4(mut out: str, v: u64) {
+    let hex: str = "0123456789abcdef"
+    let d0: u8 = hex.byte((v >> 12u64) & 15u64) & 127u8
+    let d1: u8 = hex.byte((v >> 8u64) & 15u64) & 127u8
+    let d2: u8 = hex.byte((v >> 4u64) & 15u64) & 127u8
+    let d3: u8 = hex.byte(v & 15u64) & 127u8
+    out.push_byte(d0)
+    out.push_byte(d1)
+    out.push_byte(d2)
+    out.push_byte(d3)
+}
+
+priv fn push_u_escape(mut out: str, cp: u64) {
+    out.push("\\u")
+    push_hex4(mut out, cp)
+}
+
+/// Copies JSON text (already encoded UTF-8) and replaces every non-ASCII byte sequence with its
+/// `\uXXXX` escape(s).
+priv fn json_ascii_escape(raw: str) -> str {
+    let src: [u8] = raw
+    let n: u64 = src.len
+    let out: str = std.text.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        if b < 0x80u8 {
+            out.push(raw[i..i + 1u64])
+            i += 1u64
+        } else if (b & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            let cp: u64 = ((b & 0x1Fu8).to_u64() << 6u64) | (src[i + 1u64] & 0x3Fu8).to_u64()
+            push_u_escape(mut out, cp)
+            i += 2u64
+        } else if (b & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            let cp: u64 = ((b & 0x0Fu8).to_u64() << 12u64)
+                | ((src[i + 1u64] & 0x3Fu8).to_u64() << 6u64)
+                | (src[i + 2u64] & 0x3Fu8).to_u64()
+            push_u_escape(mut out, cp)
+            i += 3u64
+        } else if (b & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            let cp: u64 = ((b & 0x07u8).to_u64() << 18u64)
+                | ((src[i + 1u64] & 0x3Fu8).to_u64() << 12u64)
+                | ((src[i + 2u64] & 0x3Fu8).to_u64() << 6u64)
+                | (src[i + 3u64] & 0x3Fu8).to_u64()
+            let cp2: u64 = cp - 0x10000u64
+            push_u_escape(mut out, 0xD800u64 + (cp2 >> 10u64))
+            push_u_escape(mut out, 0xDC00u64 + (cp2 & 0x3FFu64))
+            i += 4u64
+        } else {
+            out.push("?")
+            i += 1u64
+        }
+    }
+    out
+}

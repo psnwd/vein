@@ -1,0 +1,185 @@
+/// CORS middleware and preflight handling with configurable origins, methods, headers,
+/// credentials, exposed headers, and max-age.
+namespace vein
+
+/// Legacy config key holding the allowed CORS origins (comma-separated, or `*`) for `cors_guard`.
+pub const CORS_CONFIG: str = "vein.cors.origins"
+
+/// Config key holding the JSON `CorsConfig` set by `Engine.cors_with` / `Engine.cors`.
+pub const CORS_CONFIG_JSON: str = "vein.cors.config"
+
+/// Full CORS policy used by `Engine.cors_with` and `cors_guard`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CorsConfig {
+    /// Allowed origins: exact origins (`https://app.example.com`) or `"*"` for any origin.
+    pub allow_origins: Vec<str> = [],
+    /// Allowed methods for preflight (`Access-Control-Allow-Methods`). Empty means the default
+    /// list `GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS`; `["*"]` allows any requested method.
+    pub allow_methods: Vec<str> = [],
+    /// Allowed request headers (`Access-Control-Allow-Headers`). Empty echoes the browser's
+    /// `Access-Control-Request-Headers` (falling back to `Content-Type, Authorization`); `["*"]`
+    /// echoes requested headers (or `*` when none were requested).
+    pub allow_headers: Vec<str> = [],
+    /// Response headers exposed to browser scripts (`Access-Control-Expose-Headers`).
+    pub expose_headers: Vec<str> = [],
+    /// Send `Access-Control-Allow-Credentials: true`. With credentials enabled a wildcard origin
+    /// is reflected as the request's `Origin` instead of `*` (browsers reject `*` with credentials).
+    pub allow_credentials: bool = false,
+    /// Preflight cache lifetime in seconds (`Access-Control-Max-Age`; `0` omits the header).
+    pub max_age_secs: u64 = 600u64,
+}
+
+/// Adds CORS handling with default method/header settings to the current middleware stack.
+/// `allow_origins` is a comma-separated list of allowed origins (`https://app.example.com`)
+/// or `"*"` for any origin.
+///
+///     e.cors("*")
+///     e.group("/api") { mut g =>
+///         g.cors("https://app.example.com")
+///         g.get("/items", list_items)
+///     }
+pub fn Engine.cors(mut e: Engine, allow_origins: str) {
+    let origins: Vec<str> = []
+    for part in allow_origins.split(",") {
+        let p: str = part.trim().clone()
+        if p.len() > 0u64 { origins.push(move p) }
+    }
+    e.cors_with(CorsConfig { allow_origins: move origins })
+}
+
+/// Adds CORS handling with a full `CorsConfig` (methods, headers, credentials, exposed headers,
+/// max-age). Use it at engine level so preflight for every path (including unknown ones) is
+/// answered.
+///
+///     e.cors_with(vein.CorsConfig {
+///         allow_origins: ["https://app.example.com"],
+///         allow_methods: ["GET", "POST", "PATCH"],
+///         allow_headers: ["Content-Type", "Authorization", "X-CSRF-Token"],
+///         expose_headers: ["X-Request-ID"],
+///         allow_credentials: true,
+///         max_age_secs: 3600,
+///     })
+pub fn Engine.cors_with(mut e: Engine, config: CorsConfig) {
+    e.set_config(CORS_CONFIG_JSON, std.json.encode(config))
+    e.use(cors_guard)
+}
+
+/// CORS middleware reading its policy from the route config (`"vein.cors.config"`, or the legacy
+/// `"vein.cors.origins"` key).
+pub fn cors_guard(mut c: Context) {
+    let origin: str = c.get_header("Origin").trim().clone()
+    if origin.len() == 0u64 {
+        c.next()
+        return
+    }
+    let cfg: CorsConfig = cors_current_config(c)
+    let wildcard: bool = cors_contains(cfg.allow_origins, "*")
+    let matched: bool = wildcard || cors_contains(cfg.allow_origins, origin)
+    if !matched {
+        c.next()
+        return
+    }
+    let is_options: bool = c.method_name() == "OPTIONS"
+    let requested_method_opt: Option<str> = c.header("Access-Control-Request-Method")
+    if is_options && requested_method_opt is .Some(_) {
+        let requested_method: str = requested_method_opt ?? ""
+        let methods: Vec<str> = cors_effective_methods(cfg)
+        if !cors_contains(methods, "*") && !cors_method_allowed(methods, requested_method.trim()) {
+            c.header_add("Vary", "Access-Control-Request-Method")
+            c.abort_with_status(204u16)
+            return
+        }
+        cors_apply_origin(mut c, origin.clone(), wildcard, cfg.allow_credentials)
+        c.header_set("Access-Control-Allow-Methods", cors_join(methods))
+        let requested_headers: str = c.get_header("Access-Control-Request-Headers").trim().clone()
+        let allow_headers_value: str = if cfg.allow_headers.len() == 0u64 {
+            if requested_headers.len() > 0u64 { requested_headers.clone() } else { "Content-Type, Authorization" }
+        } else if cors_contains(cfg.allow_headers, "*") {
+            if requested_headers.len() > 0u64 { requested_headers.clone() } else { "*" }
+        } else {
+            cors_join(cfg.allow_headers)
+        }
+        c.header_set("Access-Control-Allow-Headers", allow_headers_value)
+        if cfg.max_age_secs > 0u64 {
+            let max_age: str = ""
+            max_age.push_u64(cfg.max_age_secs)
+            c.header_set("Access-Control-Max-Age", max_age)
+        }
+        if cfg.allow_credentials {
+            c.header_set("Access-Control-Allow-Credentials", "true")
+        }
+        c.header_add("Vary", "Access-Control-Request-Method")
+        c.header_add("Vary", "Access-Control-Request-Headers")
+        c.abort_with_status(204u16)
+        return
+    }
+    cors_apply_origin(mut c, origin.clone(), wildcard, cfg.allow_credentials)
+    if cfg.expose_headers.len() > 0u64 {
+        c.header_set("Access-Control-Expose-Headers", cors_join(cfg.expose_headers))
+    }
+    c.next()
+}
+
+/// Writes `Access-Control-Allow-Origin` (reflecting `origin` for explicit lists or credentialed
+/// wildcard requests, emitting `*` only for uncredentialed wildcard policies) and the credentials
+/// header.
+priv fn cors_apply_origin(mut c: Context, origin: str, wildcard: bool, credentials: bool) {
+    if wildcard && !credentials {
+        c.header_set("Access-Control-Allow-Origin", "*")
+    } else {
+        c.header_set("Access-Control-Allow-Origin", origin)
+        c.header_add("Vary", "Origin")
+    }
+    if credentials {
+        c.header_set("Access-Control-Allow-Credentials", "true")
+    }
+}
+
+/// Reads the route's `CorsConfig`, falling back to the legacy origins-only config key.
+priv fn cors_current_config(c: Context) -> CorsConfig {
+    let raw: str = c.config(CORS_CONFIG_JSON) ?? ""
+    if raw.len() > 0u64 {
+        match try std.json.decode<CorsConfig>(raw) {
+            .Ok(v) => return v,
+            .Err(_) => {},
+        }
+    }
+    let legacy: str = c.config(CORS_CONFIG) ?? ""
+    let origins: Vec<str> = []
+    for part in legacy.split(",") {
+        let p: str = part.trim().clone()
+        if p.len() > 0u64 { origins.push(move p) }
+    }
+    CorsConfig { allow_origins: move origins }
+}
+
+/// The configured methods, or the default list when `allow_methods` is empty.
+priv fn cors_effective_methods(cfg: CorsConfig) -> Vec<str> {
+    if cfg.allow_methods.len() > 0u64 { return cfg.allow_methods.clone() }
+    ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+}
+
+priv fn cors_contains(xs: Vec<str>, want: str) -> bool {
+    for x in xs.view_of() {
+        if x.eq_ignore_ascii_case(want) { return true }
+    }
+    false
+}
+
+priv fn cors_method_allowed(methods: Vec<str>, requested: str) -> bool {
+    for m in methods.view_of() {
+        if m.eq_ignore_ascii_case(requested) { return true }
+    }
+    false
+}
+
+priv fn cors_join(xs: Vec<str>) -> str {
+    let out: str = ""
+    let first: bool = true
+    for x in xs.view_of() {
+        if !first { out.push(", ") }
+        first = false
+        out.push(x)
+    }
+    out
+}

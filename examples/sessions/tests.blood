@@ -1,0 +1,48 @@
+namespace vein.examples.sessions.tests
+
+test "sessions example: login sets a cookie, /account/me reads it, logout revokes it" {
+    let e = vein.examples.sessions.app()
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        // Unauthenticated access and bad credentials are rejected.
+        let denied = vein.get("/account/me")
+        assert denied.status == 401
+        assert denied.text() == r#"{"error":"login required"}"#
+        assert vein.post_json("/login", r#"{"username":"ada","password":"nope"}"#).status == 401
+
+        // A successful login creates a session and sets the `sid` cookie.
+        let login = vein.post_json("/login", r#"{"username":"ada","password":"lovelace"}"#)
+        assert login.status == 200
+        assert login.text() == r#"{"user":"ada","session":"sid-1"}"#
+        let set_cookie = login.header("Set-Cookie") ?? ""
+        assert set_cookie.starts_with("sid=sid-1;")
+        assert set_cookie.contains("HttpOnly")
+        let cookie: str = set_cookie.split(";")[0u64].clone()
+        assert cookie == "sid=sid-1"
+
+        // The cookie authenticates the guarded group.
+        let me_req = vein.request("GET", "/account/me", headers: "Cookie: $cookie")
+        assert me_req.status == 200
+        assert me_req.text() == r#"{"user":"ada"}"#
+        // An unknown session id is rejected.
+        let stale = vein.request("GET", "/account/me", headers: "Cookie: sid=sid-999")
+        assert stale.status == 401
+        assert stale.text() == r#"{"error":"unknown session"}"#
+
+        // A second login gets a distinct session; logout only revokes its own cookie.
+        let login2 = vein.post_json("/login", r#"{"username":"admin","password":"s3cret"}"#)
+        assert login2.status == 200
+        assert login2.text() == r#"{"user":"admin","session":"sid-2"}"#
+        let cookie2: str = (login2.header("Set-Cookie") ?? "sid=sid-2;").split(";")[0u64].clone()
+        let out_req = vein.request("POST", "/account/logout", headers: "Cookie: $cookie")
+        assert out_req.status == 200
+        assert out_req.text() == r#"{"message":"logged out"}"#
+        assert out_req.header("Set-Cookie") == .Some("sid=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax")
+        let after_logout = vein.request("GET", "/account/me", headers: "Cookie: $cookie")
+        assert after_logout.status == 401
+        assert after_logout.text() == r#"{"error":"unknown session"}"#
+        let other_session = vein.request("GET", "/account/me", headers: "Cookie: $cookie2")
+        assert other_session.status == 200
+        assert other_session.text() == r#"{"user":"admin"}"#
+    }
+}
+

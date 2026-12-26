@@ -1,0 +1,432 @@
+/// Declarative struct validation: `@derive(vein.Validate)` generates a `Validate` impl from field
+/// attributes:
+///
+///     @derive(std.Json, http.Query, vein.Validate)
+///     pub struct NewUser {
+///         @vein.Validate(required, min_len: 2, max_len: 40) pub name: str,
+///         @vein.Validate(required, min: 1, max: 120) pub age: u64 = 18u64,
+///         @vein.Validate(max_len: 200) pub bio: Option<str> = .None,
+///     }
+///
+/// Attributes: `required` (non-empty `str`, non-empty `Vec`, `Some` for `Option<T>`, non-zero for
+/// numbers), `min` / `max` (numeric range; `0` leaves that bound unset), `min_len` / `max_len`
+/// (length range for `str`, `Vec<T>` and `Option` of them; `0` leaves that bound unset). Fields
+/// without attributes are not checked. Defaults declared on fields (for example `= 18u64` or
+/// `.None`) are already applied by `std.Json` / `http.Query` binding before `validate` runs.
+namespace vein
+
+/// One failed validation rule.
+@derive(std.Json, std.Eq, std.Show)
+pub struct FieldError {
+    /// Field name that failed.
+    pub field: str,
+    /// Human-readable reason (`"is required"`, `"is out of range"`, `"length is out of range"`).
+    pub message: str,
+}
+
+/// Error body written by `Context.validate` / `Context.bind_validated`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ValidationError {
+    pub error: str,
+    pub fields: Vec<FieldError>,
+}
+
+/// Field-level checks used by code generated for `@derive(vein.Validate)`.
+pub trait FieldCheck {
+    /// Whether the value satisfies `required` (`str` / `Vec` non-empty, `Option` is `Some` and
+    /// its value passes, numbers non-zero, `bool` always true).
+    fn fc_required(value: Self) -> bool;
+    /// Numeric range check: `min != 0` requires `value >= min`; `max != 0` requires
+    /// `value <= max`. Non-numeric types ignore range.
+    fn fc_range(value: Self, min: i64, max: i64) -> bool;
+    /// Length check for strings / collections: `min != 0` requires `len >= min`; `max != 0`
+    /// requires `len <= max`. Other types ignore length.
+    fn fc_len(value: Self, min: u64, max: u64) -> bool;
+}
+
+impl FieldCheck for str {
+    fn fc_required(value: Self) -> bool {
+        value.len() > 0u64
+    }
+    fn fc_range(value: Self, min: i64, max: i64) -> bool {
+        let _ = value
+        let _ = min
+        let _ = max
+        true
+    }
+    fn fc_len(value: Self, min: u64, max: u64) -> bool {
+        let n: u64 = value.len()
+        let lo: bool = min == 0u64 || n >= min
+        let hi: bool = max == 0u64 || n <= max
+        lo && hi
+    }
+}
+
+impl FieldCheck for bool {
+    fn fc_required(value: Self) -> bool {
+        let _ = value
+        true
+    }
+    fn fc_range(value: Self, min: i64, max: i64) -> bool {
+        let _ = value
+        let _ = min
+        let _ = max
+        true
+    }
+    fn fc_len(value: Self, min: u64, max: u64) -> bool {
+        let _ = value
+        let _ = min
+        let _ = max
+        true
+    }
+}
+
+impl FieldCheck for u8 {
+    fn fc_required(value: Self) -> bool { value != 0u8 }
+    fn fc_range(value: Self, min: i64, max: i64) -> bool {
+        let v: u64 = value.to_u64()
+        let lo: bool = if min > 0i64 { v >= min.to_u64() } else { true }
+        let hi: bool = if max > 0i64 { v <= max.to_u64() } else { true }
+        lo && hi
+    }
+    fn fc_len(value: Self, min: u64, max: u64) -> bool { let _ = value; let _ = min; let _ = max; true }
+}
+
+impl FieldCheck for u16 {
+    fn fc_required(value: Self) -> bool { value != 0u16 }
+    fn fc_range(value: Self, min: i64, max: i64) -> bool {
+        let v: u64 = value.to_u64()
+        let lo: bool = if min > 0i64 { v >= min.to_u64() } else { true }
+        let hi: bool = if max > 0i64 { v <= max.to_u64() } else { true }
+        lo && hi
+    }
+    fn fc_len(value: Self, min: u64, max: u64) -> bool { let _ = value; let _ = min; let _ = max; true }
+}
+
+impl FieldCheck for u32 {
+    fn fc_required(value: Self) -> bool { value != 0u32 }
+    fn fc_range(value: Self, min: i64, max: i64) -> bool {
+        let v: u64 = value.to_u64()
+        let lo: bool = if min > 0i64 { v >= min.to_u64() } else { true }
+        let hi: bool = if max > 0i64 { v <= max.to_u64() } else { true }
+        lo && hi
+    }
+    fn fc_len(value: Self, min: u64, max: u64) -> bool { let _ = value; let _ = min; let _ = max; true }
+}
+
+impl FieldCheck for u64 {
+    fn fc_required(value: Self) -> bool { value != 0u64 }
+    fn fc_range(value: Self, min: i64, max: i64) -> bool {
+        let lo: bool = if min > 0i64 { value >= min.to_u64() } else { true }
+        let hi: bool = if max > 0i64 { value <= max.to_u64() } else { true }
+        lo && hi
+    }
+    fn fc_len(value: Self, min: u64, max: u64) -> bool { let _ = value; let _ = min; let _ = max; true }
+}
+
+impl FieldCheck for i8 {
+    fn fc_required(value: Self) -> bool { value != 0i8 }
+    fn fc_range(value: Self, min: i64, max: i64) -> bool {
+        let v: i64 = value.to_i64()
+        let lo: bool = min == 0i64 || v >= min
+        let hi: bool = max == 0i64 || v <= max
+        lo && hi
+    }
+    fn fc_len(value: Self, min: u64, max: u64) -> bool { let _ = value; let _ = min; let _ = max; true }
+}
+
+impl FieldCheck for i16 {
+    fn fc_required(value: Self) -> bool { value != 0i16 }
+    fn fc_range(value: Self, min: i64, max: i64) -> bool {
+        let v: i64 = value.to_i64()
+        let lo: bool = min == 0i64 || v >= min
+        let hi: bool = max == 0i64 || v <= max
+        lo && hi
+    }
+    fn fc_len(value: Self, min: u64, max: u64) -> bool { let _ = value; let _ = min; let _ = max; true }
+}
+
+impl FieldCheck for i32 {
+    fn fc_required(value: Self) -> bool { value != 0i32 }
+    fn fc_range(value: Self, min: i64, max: i64) -> bool {
+        let v: i64 = value.to_i64()
+        let lo: bool = min == 0i64 || v >= min
+        let hi: bool = max == 0i64 || v <= max
+        lo && hi
+    }
+    fn fc_len(value: Self, min: u64, max: u64) -> bool { let _ = value; let _ = min; let _ = max; true }
+}
+
+impl FieldCheck for i64 {
+    fn fc_required(value: Self) -> bool { value != 0i64 }
+    fn fc_range(value: Self, min: i64, max: i64) -> bool {
+        let lo: bool = min == 0i64 || value >= min
+        let hi: bool = max == 0i64 || value <= max
+        lo && hi
+    }
+    fn fc_len(value: Self, min: u64, max: u64) -> bool { let _ = value; let _ = min; let _ = max; true }
+}
+
+impl FieldCheck for f32 {
+    fn fc_required(value: Self) -> bool { value != 0.0f32 }
+    fn fc_range(value: Self, min: i64, max: i64) -> bool {
+        let v: f64 = value.to_f64()
+        let lo: bool = min == 0i64 || v >= min.to_f64()
+        let hi: bool = max == 0i64 || v <= max.to_f64()
+        lo && hi
+    }
+    fn fc_len(value: Self, min: u64, max: u64) -> bool { let _ = value; let _ = min; let _ = max; true }
+}
+
+impl FieldCheck for f64 {
+    fn fc_required(value: Self) -> bool { value != 0.0f64 }
+    fn fc_range(value: Self, min: i64, max: i64) -> bool {
+        let lo: bool = min == 0i64 || value >= min.to_f64()
+        let hi: bool = max == 0i64 || value <= max.to_f64()
+        lo && hi
+    }
+    fn fc_len(value: Self, min: u64, max: u64) -> bool { let _ = value; let _ = min; let _ = max; true }
+}
+
+impl<T: FieldCheck> FieldCheck for Vec<T> {
+    fn fc_required(value: Self) -> bool {
+        value.len() > 0u64
+    }
+    fn fc_range(value: Self, min: i64, max: i64) -> bool {
+        let _ = value
+        let _ = min
+        let _ = max
+        true
+    }
+    fn fc_len(value: Self, min: u64, max: u64) -> bool {
+        let n: u64 = value.len()
+        let lo: bool = min == 0u64 || n >= min
+        let hi: bool = max == 0u64 || n <= max
+        lo && hi
+    }
+}
+
+impl<T: FieldCheck> FieldCheck for Option<T> {
+    fn fc_required(value: Self) -> bool {
+        match value {
+            .Some(v) => T.fc_required(v),
+            .None => false,
+        }
+    }
+    fn fc_range(value: Self, min: i64, max: i64) -> bool {
+        match value {
+            .Some(v) => T.fc_range(v, min, max),
+            .None => true,
+        }
+    }
+    fn fc_len(value: Self, min: u64, max: u64) -> bool {
+        match value {
+            .Some(v) => T.fc_len(v, min, max),
+            .None => true,
+        }
+    }
+}
+
+/// Appends one field error and returns the updated list (called by generated validation code).
+pub fn validate_append_error(errs: Vec<FieldError>, field: str, message: str) -> Vec<FieldError> {
+    let out: Vec<FieldError> = errs.clone()
+    out.push(FieldError { field: field.clone(), message: message.clone() })
+    out
+}
+/// Wrappers called by code generated for `@derive(vein.Validate)`.
+pub fn validate_field_required<T: FieldCheck>(value: T) -> bool {
+    FieldCheck.fc_required(value)
+}
+
+/// Numeric range check for code generated by `@derive(vein.Validate)`.
+pub fn validate_field_range<T: FieldCheck>(value: T, min: i64, max: i64) -> bool {
+    FieldCheck.fc_range(value, min, max)
+}
+
+/// Length check for code generated by `@derive(vein.Validate)`.
+pub fn validate_field_len<T: FieldCheck>(value: T, min: u64, max: u64) -> bool {
+    FieldCheck.fc_len(value, min, max)
+}
+
+/// Attribute keys accepted inside `@vein.Validate(...)` on struct fields.
+@derive(Copy)
+pub struct Validate.Attrs {
+    /// Must be present and non-empty (non-zero for numbers, `Some` for options).
+    pub required: bool = false,
+    /// Lower numeric bound (`0` leaves it unset).
+    pub min: i64 = 0i64,
+    /// Upper numeric bound (`0` leaves it unset).
+    pub max: i64 = 0i64,
+    /// Minimum length for strings / lists (`0` leaves it unset).
+    pub min_len: i64 = 0i64,
+    /// Maximum length for strings / lists (`0` leaves it unset).
+    pub max_len: i64 = 0i64,
+}
+
+/// Struct validation derived from field attributes (`@derive(vein.Validate)`).
+///
+///     @derive(std.Json, http.Query, vein.Validate)
+///     pub struct NewUser {
+///         @vein.Validate(required, min_len: 2, max_len: 40) pub name: str,
+///         @vein.Validate(required, min: 1, max: 120) pub age: u64 = 18u64,
+///     }
+///
+///     let .Some(user) = c.bind_validated<NewUser>() else { return }
+@deriver(
+    derive_validate,
+    attrs: Validate.Attrs,
+    uses: [
+        FieldError,
+        FieldCheck,
+        std.Vec,
+        std.Vec.new,
+        validate_append_error,
+        validate_field_required,
+        validate_field_range,
+        validate_field_len,
+    ],
+)
+pub trait Validate {
+    /// Returns one `FieldError` per failed rule (empty when the value is valid).
+    fn validate(value: Self) -> Vec<FieldError>;
+}
+
+/// Validates `value` and returns its errors (empty when valid).
+pub fn Validate.errors_of<T: Validate>(value: T) -> Vec<FieldError> {
+    value.validate()
+}
+
+priv fn v_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields,
+        std.meta.DefShape.Struct { linear: true, .. } => fail v_refuse("", "`vein.Validate` cannot be derived for a linear struct"),
+        _ => fail v_refuse("", "`vein.Validate` can only be derived for a non-linear struct"),
+    }
+    let _ = std.meta.declared_use(s, "vein.FieldError")?
+    let _ = std.meta.declared_use(s, "vein.FieldCheck")?
+    let fe_def: std.meta.Def = std.meta.declared_use(s, "vein.FieldError")?
+    let vec_def: std.meta.Def = std.meta.declared_use(s, "std.Vec")?
+    let vec_new: std.meta.Def = std.meta.declared_use(s, "std.Vec.new")?
+
+    let b: std.meta.Builder = std.meta.builder(s)
+    let target: std.meta.Def = s.target
+    let self_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+    let self_expr: std.meta.Expr = std.meta.param(mut b, 0u32)
+    let errs_name: str = "v_errs"
+    let errs_expr: std.meta.Expr = std.meta.local(mut b, errs_name)
+    let steps: Vec<std.meta.Step> = []
+    let active_fields: u64 = 0u64
+
+    for fi in 0..fields.len() {
+        let f: std.meta.Field = fields[fi]
+        let required: bool = std.meta.attr_bool(f.attrs, "required")?
+        let min: i64 = std.meta.attr_int(f.attrs, "min", 0i64)?
+        let max: i64 = std.meta.attr_int(f.attrs, "max", 0i64)?
+        let min_len: i64 = std.meta.attr_int(f.attrs, "min_len", 0i64)?
+        let max_len: i64 = std.meta.attr_int(f.attrs, "max_len", 0i64)?
+        if min_len < 0i64 || max_len < 0i64 {
+            fail v_refuse(f.name, "`min_len` / `max_len` must not be negative")
+        }
+        if max != 0i64 && min != 0i64 && min > max {
+            fail v_refuse(f.name, "`min` is greater than `max`")
+        }
+        if max_len != 0i64 && min_len != 0i64 && min_len > max_len {
+            fail v_refuse(f.name, "`min_len` is greater than `max_len`")
+        }
+        if !required && min == 0i64 && max == 0i64 && min_len == 0i64 && max_len == 0i64 {
+            continue
+        }
+        active_fields += 1u64
+        let f_expr: std.meta.Expr = std.meta.field_expr(mut b, self_expr, f.name)
+        let f_lit: std.meta.Expr = std.meta.str_lit(mut b, f.name)
+        if required {
+            let msg: std.meta.Expr = std.meta.str_lit(mut b, "is required")
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_required($f_expr) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if min != 0i64 || max != 0i64 {
+            let min_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: min })
+            let max_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: max })
+            let msg: std.meta.Expr = std.meta.str_lit(mut b, "is out of range")
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_range($f_expr, $min_e, $max_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if min_len != 0i64 || max_len != 0i64 {
+            let min_l: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: min_len.to_u64() })
+            let max_l: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: max_len.to_u64() })
+            let msg: std.meta.Expr = std.meta.str_lit(mut b, "length is out of range")
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_len($f_expr, $min_l, $max_l) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+    }
+    let _ = active_fields
+    let _ = target
+    let _ = self_ty
+
+    let fe_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: fe_def, args: std.Vec.new<std.meta.Ty>() })
+    let vec_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec_def, args: [fe_ty] })
+    let empty_vec: std.meta.Expr = std.meta.push_expr(
+        mut b,
+        std.meta.ExprNode.Call {
+            callee: vec_new,
+            type_args: [fe_ty],
+            has_member: false,
+            member: "",
+            args: [],
+        },
+    )
+    let inner: std.meta.Expr = std.meta.seq(mut b, steps, errs_expr)
+    let body: std.meta.Expr = std.meta.let_expr(mut b, errs_name, vec_ty, empty_vec, inner)
+    std.meta.emit(b, [std.meta.ImplFn { name: "validate", overflow: .Default, body }])
+}
+
+/// Compile-time deriver for `@derive(vein.Validate)`.
+pub fn derive_validate(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_validate(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// Validates `value`; when it has errors, answers `400` with a JSON
+/// `{"error":"validation failed","fields":[{"field":"...","message":"..."}]}` body, aborts the
+/// chain, and returns `false`. Returns `true` (touching nothing) when valid.
+pub fn Context.validate<V: Validate>(mut c: Context, value: V) -> bool {
+    let errs: Vec<FieldError> = value.validate()
+    if errs.len() == 0u64 { return true }
+    c.abort_with_json<ValidationError>(400u16, ValidationError { error: "validation failed", fields: errs })
+    false
+}
+
+/// Binds the request body by content type (`Context.bind`) and validates it (`Context.validate`).
+/// On a binding or validation failure the `400` response is already written and the chain is
+/// aborted; returns `None`.
+///
+///     let .Some(input) = c.bind_validated<NewUser>() else { return }
+pub fn Context.bind_validated<T: std.Json + http.Query + Validate>(mut c: Context) -> Option<T> {
+    let .Some(v) = c.bind<T>() else { return .None }
+    let errs: Vec<FieldError> = v.validate()
+    if errs.len() > 0u64 {
+        c.abort_with_json<ValidationError>(400u16, ValidationError { error: "validation failed", fields: errs })
+        return .None
+    }
+    .Some(v)
+}

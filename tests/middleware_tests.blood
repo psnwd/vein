@@ -1,0 +1,333 @@
+namespace vein.tests
+
+// Middleware, groups, 404/405 handlers, auth, cookies, forms, redirects.
+
+pub fn mw_tag_first(mut c: vein.Context) {
+    c.log("first-before")
+    c.set("trace", "first")
+    c.next()
+    c.log("first-after")
+}
+
+pub fn mw_tag_second(mut c: vein.Context) {
+    let joined: str = c.must_get("trace")
+    joined.push("+second")
+    c.set("trace", joined)
+    c.next()
+}
+
+pub fn mw_require_token(mut c: vein.Context) {
+    let token: str = c.query_or("token", "")
+    if token == "letmein" {
+        c.set("user", "admin")
+        c.next()
+    } else {
+        c.abort_with_json(401u16, Message { message: "unauthorized" })
+    }
+}
+
+pub fn mw_set_header(mut c: vein.Context) {
+    c.next()
+    c.header_set("X-Powered-By", "vein")
+}
+
+pub fn mw_never(mut c: vein.Context) {
+    c.string(500u16, "should not run")
+}
+
+pub fn h_trace(mut c: vein.Context) {
+    c.string(200u16, c.must_get("trace"))
+}
+
+pub fn h_hello(mut c: vein.Context) {
+    c.string(200u16, "hello")
+}
+
+pub fn h_secret(mut c: vein.Context) {
+    let user: str = c.must_get("user")
+    c.string(200u16, "secret:$user")
+}
+
+pub fn h_echo_header(mut c: vein.Context) {
+    let user: str = c.must_get("user")
+    c.string(200u16, "admin:$user")
+}
+
+pub fn h_custom_404(mut c: vein.Context) {
+    c.json(404u16, Message { message: "nothing here" })
+}
+
+pub fn h_custom_405(mut c: vein.Context) {
+    c.json(405u16, Message { message: "wrong method" })
+}
+
+pub fn h_cookie(mut c: vein.Context) {
+    c.set_cookie("sid", "abc123", 3600u64)
+    c.string(200u16, "set")
+}
+
+pub fn h_cookie_read(mut c: vein.Context) {
+    c.string(200u16, c.cookie("sid") ?? "none")
+}
+
+pub fn h_form(mut c: vein.Context) {
+    let name: str = c.post_form_or("name", "nobody")
+    let tags: Vec<str> = c.post_form_array("tag")
+    let out: str = name
+    for t in tags {
+        out.push(",")
+        out.push(t)
+    }
+    c.string(200u16, out)
+}
+
+pub fn h_redirect(mut c: vein.Context) {
+    c.redirect(302u16, "/new-location")
+}
+
+pub fn h_reqinfo(mut c: vein.Context) {
+    let out: str = c.method_name()
+    out.push(" ")
+    out.push(c.full_path())
+    out.push(" | ")
+    out.push(c.get_header("X-Test"))
+    out.push(" | ")
+    out.push(c.client_ip())
+    out.push(" | ")
+    out.push(c.content_type())
+    out.push(" | ")
+    out.push(c.body_str())
+    c.string(200u16, out)
+}
+
+pub fn h_html(mut c: vein.Context) {
+    c.html(200u16, "<h1>hi</h1>")
+}
+
+pub fn h_bytes(mut c: vein.Context) {
+    c.data(200u16, "application/octet-stream", b"\x01\x02\x03")
+}
+
+test "middleware runs in order around next" {
+    let e = vein.new()
+    e.use(mw_tag_first)
+    e.use(mw_tag_second)
+    e.get("/trace", h_trace)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/trace")
+        assert r.status == 200
+        assert r.text() == "first+second"
+        assert r.header("X-Powered-By") == .None
+    }
+}
+
+test "middleware added after a route does not apply to it" {
+    let e = vein.new()
+    e.get("/plain", h_hello)
+    e.use(mw_set_header)
+    e.get("/wrapped", h_hello)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/plain").header("X-Powered-By") == .None
+        assert vein.get("/wrapped").header("X-Powered-By") == .Some("vein")
+    }
+}
+
+test "middleware can abort with json and skip the handler" {
+    let e = vein.new()
+    e.use(mw_require_token)
+    e.get("/secret", h_secret)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let denied = vein.get("/secret")
+        assert denied.status == 401
+        assert denied.text() == r#"{"message":"unauthorized"}"#
+        let allowed = vein.get("/secret?token=letmein")
+        assert allowed.status == 200
+        assert allowed.text() == "secret:admin"
+    }
+}
+
+test "groups prefix routes and scope middleware" {
+    let e = vein.new()
+    e.get("/outer", h_trace)
+    e.group("/api") { mut g =>
+        g.use(mw_tag_first)
+        g.get("/v1/items/:id", h_item)
+        g.group("/admin") { mut a =>
+            a.use(mw_require_token)
+            a.get("/secret", h_secret)
+        }
+    }
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let outer = vein.get("/outer")
+        assert outer.text() == ""
+        let item = vein.get("/api/v1/items/99")
+        assert item.text() == "item:99|first"
+        let admin = vein.get("/api/admin/secret?token=letmein")
+        assert admin.text() == "secret:admin"
+        let admin_denied = vein.get("/api/admin/secret")
+        assert admin_denied.status == 401
+    }
+}
+
+pub fn h_item(mut c: vein.Context) {
+    let id: str = c.param("id")
+    let trace: str = c.must_get("trace")
+    let out: str = "item:$id|$trace"
+    c.string(200u16, out)
+}
+
+test "handle registers a per-route middleware chain" {
+    let e = vein.new()
+    e.handle("GET", "/chained", [mw_tag_first, h_trace])
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/chained")
+        assert r.status == 200
+        assert r.text() == "first"
+    }
+}
+
+test "custom no_route and no_method handlers" {
+    let e = vein.new()
+    e.set_handle_method_not_allowed(true)
+    e.get("/only-get", h_hello)
+    e.no_route(h_custom_404)
+    e.no_method(h_custom_405)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/missing")
+        assert r.status == 404
+        assert r.text() == r#"{"message":"nothing here"}"#
+        let m = vein.request("DELETE", "/only-get")
+        assert m.status == 405
+        assert m.text() == r#"{"message":"wrong method"}"#
+    }
+}
+
+test "basic auth guards routes inside a group only" {
+    let e = vein.new()
+    e.get("/open", h_hello)
+    e.group("/admin") { mut g =>
+        g.basic_auth("admin", "s3cret")
+        g.get("/panel", h_echo_header)
+    }
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/open").status == 200
+        let no_auth = vein.get("/admin/panel")
+        assert no_auth.status == 401
+        assert no_auth.header("WWW-Authenticate") == .Some("Basic realm=\"Authorization Required\"")
+        let wrong = vein.request("GET", "/admin/panel", headers: "Authorization: Basic d3Jvbmc=")
+        assert wrong.status == 401
+        let ok = vein.request("GET", "/admin/panel", headers: "Authorization: Basic YWRtaW46czNjcmV0")
+        assert ok.status == 200
+        assert ok.text() == "admin:admin"
+    }
+}
+
+test "cookies are set and read" {
+    let e = vein.new()
+    e.get("/set", h_cookie)
+    e.get("/read", h_cookie_read)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/set")
+        assert r.header("Set-Cookie") == .Some("sid=abc123; Path=/; Max-Age=3600; SameSite=Lax; HttpOnly")
+        let v = vein.request("GET", "/read", headers: "Cookie: sid=abc123")
+        assert v.text() == "abc123"
+        assert vein.get("/read").text() == "none"
+    }
+}
+
+test "urlencoded form fields are parsed" {
+    let e = vein.new()
+    e.post("/form", h_form)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request(
+            "POST", "/form",
+            headers: "Content-Type: application/x-www-form-urlencoded",
+            body: "name=Ada+Lovelace&tag=a&tag=b",
+        )
+        assert r.status == 200
+        assert r.text() == "Ada Lovelace,a,b"
+    }
+}
+
+test "redirect sets status and location" {
+    let e = vein.new()
+    e.get("/old", h_redirect)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/old")
+        assert r.status == 302
+        assert r.header("Location") == .Some("/new-location")
+    }
+}
+
+test "request info helpers" {
+    let e = vein.new()
+    e.post("/info", h_reqinfo)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request(
+            "POST", "/info",
+            headers: "X-Test: yes\r\nX-Forwarded-For: 203.0.113.5, 10.0.0.1\r\nContent-Type: text/plain",
+            body: "raw body",
+        )
+        assert r.text() == "POST /info | yes | 203.0.113.5 | text/plain | raw body"
+    }
+}
+
+test "html and binary helpers" {
+    let e = vein.new()
+    e.get("/html", h_html)
+    e.get("/bin", h_bytes)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let h = vein.get("/html")
+        assert h.header("Content-Type") == .Some("text/html; charset=utf-8")
+        assert h.text() == "<h1>hi</h1>"
+        let b = vein.get("/bin")
+        assert b.header("Content-Type") == .Some("application/octet-stream")
+        assert b.body.len() == 3 && b.body[0] == 1u8 && b.body[2] == 3u8
+    }
+}
+
+test "route list describes registered routes" {
+    let e = vein.new()
+    e.get("/a", h_hello)
+    e.post("/b/:id", h_hello)
+    e.group("/api") { mut g =>
+        g.delete("/c", h_hello)
+    }
+    assert e.route_count() == 3
+    let rs = e.route_list()
+    assert rs.len() == 3
+    assert rs[0].method == "GET" && rs[0].path == "/a"
+    assert rs[1].method == "POST" && rs[1].path == "/b/:id"
+    assert rs[2].method == "DELETE" && rs[2].path == "/api/c"
+    vein.close(move e)
+}
+
+pub fn h_read_config(mut c: vein.Context) {
+    c.string(200u16, c.config("app.name") ?? "unset")
+}
+
+test "route config is snapshotted at registration and scoped to groups" {
+    let e = vein.new()
+    e.set_config("app.name", "outer")
+    e.get("/outer", h_read_config)
+    e.group("/inner") { mut g =>
+        g.set_config("app.name", "inner")
+        g.get("/cfg", h_read_config)
+    }
+    e.get("/after", h_read_config)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/outer").text() == "outer"
+        assert vein.get("/inner/cfg").text() == "inner"
+        assert vein.get("/after").text() == "outer"
+    }
+}
+
+test "default engine serves with logger middleware" {
+    let e = vein.default()
+    e.get("/ping", t_ping)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/ping")
+        assert r.status == 200
+        assert r.text() == "pong"
+    }
+}

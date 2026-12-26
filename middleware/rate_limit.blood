@@ -1,0 +1,96 @@
+/// Token-bucket rate-limiting middleware backed by `pkg/ratelimit`.
+namespace vein
+
+/// Config key holding the token replenishment rate (requests per second).
+pub const RATE_LIMIT_RPS_CONFIG: str = "vein.ratelimit.rps"
+
+/// Config key holding the bucket burst capacity (maximum requests admitted at once).
+pub const RATE_LIMIT_BURST_CONFIG: str = "vein.ratelimit.burst"
+
+/// Config key holding the rate-limit scope (`"ip"` per client address, or `"global"`).
+pub const RATE_LIMIT_SCOPE_CONFIG: str = "vein.ratelimit.scope"
+
+/// Adds a per-client-IP token-bucket rate limiter to the current middleware stack: each client
+/// may burst up to `burst` requests and is replenished at `requests_per_second` tokens per
+/// second. Rejected requests get `429 Too Many Requests`, `Retry-After` (whole seconds), and
+/// `{"error":"rate limit exceeded"}` without running the handler.
+///
+///     e.rate_limit(100, 20)
+pub fn Engine.rate_limit(mut e: Engine, requests_per_second: u64, burst: u64) {
+    e.set_config(RATE_LIMIT_RPS_CONFIG, rate_limit_decimal(requests_per_second))
+    e.set_config(RATE_LIMIT_BURST_CONFIG, rate_limit_decimal(burst))
+    e.set_config(RATE_LIMIT_SCOPE_CONFIG, "ip")
+    e.use(rate_limit_guard)
+}
+
+/// Like `Engine.rate_limit`, but one shared bucket for all clients instead of one per client IP.
+pub fn Engine.rate_limit_global(mut e: Engine, requests_per_second: u64, burst: u64) {
+    e.set_config(RATE_LIMIT_RPS_CONFIG, rate_limit_decimal(requests_per_second))
+    e.set_config(RATE_LIMIT_BURST_CONFIG, rate_limit_decimal(burst))
+    e.set_config(RATE_LIMIT_SCOPE_CONFIG, "global")
+    e.use(rate_limit_guard)
+}
+
+/// Rate-limit middleware; see `Engine.rate_limit`.
+///
+/// State lives in the engine-wide telemetry table (bounded to 4096 limiter buckets; the table is
+/// cleared when full so unique spoofed client keys cannot grow memory without bound).
+pub fn rate_limit_guard(mut c: Context) {
+    let rps_opt: Option<str> = c.config(RATE_LIMIT_RPS_CONFIG)
+    let .Some(rps_text) = rps_opt else {
+        c.next()
+        return
+    }
+    let rps: u64 = std.num.parse_u64(rps_text.trim()) ?? 0u64
+    let burst: u64 = match c.config(RATE_LIMIT_BURST_CONFIG) {
+        .Some(v) => std.num.parse_u64(v.trim()) ?? rps,
+        .None => rps,
+    }
+    let scope: str = c.config(RATE_LIMIT_SCOPE_CONFIG) ?? "ip"
+    let client: str = if scope == "global" {
+        "global"
+    } else {
+        let ip: str = c.real_client_ip()
+        if ip.len() == 0u64 { "unknown" } else { ip }
+    }
+    let bucket_key: str = "$rps:$burst:$scope:$client"
+    let now: u64 = std.perf.now_ns()
+    let decision: ratelimit.Decision = std.sync.Shared.with_mutex<TelemetryState, ratelimit.Decision>(c.telemetry, |mut st: TelemetryState| -> ratelimit.Decision {
+        if st.limiters.len() >= 4096u64 && !st.limiters.contains(bucket_key) {
+            st.limiters.clear()
+        }
+        let existing: Option<ratelimit.Limiter> = st.limiters.remove(bucket_key.clone())
+        match move existing {
+            .Some(lim) => {
+                let d: ratelimit.Decision = lim.check(now)
+                st.limiters.insert(bucket_key.clone(), move lim)
+                d
+            },
+            .None => {
+                let lim: ratelimit.Limiter = ratelimit.Limiter.new(ratelimit.Config.per_second(rps, burst))
+                let d: ratelimit.Decision = lim.check(now)
+                st.limiters.insert(bucket_key.clone(), move lim)
+                d
+            },
+        }
+    })
+    match decision {
+        .Allowed => c.next(),
+        .Denied { retry_after_ns } => {
+            let secs: u64 = (retry_after_ns + 999_999_999u64) / 1_000_000_000u64
+            let wait: u64 = if secs == 0u64 { 1u64 } else { secs }
+            c.header_set("Retry-After", rate_limit_decimal(wait))
+            c.abort_with_json<BindError>(429u16, BindError { error: "rate limit exceeded" })
+        },
+        .ExceedsBurst => {
+            c.header_set("Retry-After", "1")
+            c.abort_with_json<BindError>(429u16, BindError { error: "rate limit exceeded" })
+        },
+    }
+}
+
+priv fn rate_limit_decimal(n: u64) -> str {
+    let out: str = ""
+    out.push_u64(n)
+    out
+}

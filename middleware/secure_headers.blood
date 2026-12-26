@@ -1,0 +1,23 @@
+/// Secure-by-default response headers middleware.
+namespace vein
+
+/// Adds secure-by-default response headers to the current middleware stack: sets
+/// `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`
+/// unless the handler or an outer middleware already set each header.
+pub fn Engine.secure_headers(mut e: Engine) {
+    e.use(secure_headers_guard)
+}
+
+/// Secure headers middleware; see `Engine.secure_headers`.
+pub fn secure_headers_guard(mut c: Context) {
+    c.next()
+    if c.headers.get("X-Content-Type-Options") is .None {
+        c.header_set("X-Content-Type-Options", "nosniff")
+    }
+    if c.headers.get("X-Frame-Options") is .None {
+        c.header_set("X-Frame-Options", "DENY")
+    }
+    if c.headers.get("Referrer-Policy") is .None {
+        c.header_set("Referrer-Policy", "no-referrer")
+    }
+}

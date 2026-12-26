@@ -1,0 +1,562 @@
+/// Runtime bridges callable from handlers without holding services: engine-store persistence
+/// and snapshots, handler-generated randomness, SSE publishing, WebSocket broadcasts and the
+/// engine job queue. Each one stores its state in the engine's shared `Store` (or in handles the
+/// layer/`main` created while services were in scope), so a plain `fn(mut Context)` handler can
+/// use it.
+namespace vein
+
+/// One Server-Sent Event queued by `Context.publish_event`; delivered by `VeinExchange` after the
+/// handler chain through the layer's `http.SseHub`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PublishedEvent {
+    pub topic: str,
+    pub event: str,
+    pub data: str,
+}
+
+/// One WebSocket text broadcast queued by `Context.ws_broadcast` / `WsConn.broadcast`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WsBroadcast {
+    pub topic: str,
+    pub text: str,
+}
+
+// ---------------------------------------------------------------------------
+// SSE publishing from handlers
+// ---------------------------------------------------------------------------
+
+/// Queues one Server-Sent Event on `topic` (same `event`/`data` conventions as `vein.publish`).
+/// `VeinExchange` publishes queued frames when the handler chain finishes (after catchers, before
+/// the response is built): through `vein.publish`, or with numeric ids and `Last-Event-ID` replay
+/// when `Engine.set_sse_replay` is enabled. On `VeinApp` (buffered layer) frames are discarded.
+///
+///     c.publish_event("project/$id", "task.created", task_json)
+pub fn Context.publish_event(mut c: Context, topic: str, event: str, data: str) {
+    c.published.push(PublishedEvent { topic: topic.clone(), event: event.clone(), data: data.clone() })
+}
+
+/// Number of SSE events queued on this request so far.
+pub fn Context.published_event_count(c: Context) -> u64 {
+    c.published.len()
+}
+
+/// Drains the queued SSE events (used by the `VeinExchange` layer).
+pub fn Context.take_published_events(mut c: Context) -> Vec<PublishedEvent> {
+    let empty: Vec<PublishedEvent> = []
+    std.mem.replace(mut c.published, move empty)
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket broadcast
+// ---------------------------------------------------------------------------
+
+/// Queues a text message for every WebSocket session subscribed to `topic`
+/// (`WsConn.subscribe`). `Engine.run_exchange*` delivers it on its next reactor turn (plain text
+/// frame, compressed when the session negotiated permessage-deflate); other layers ignore it.
+pub fn Context.ws_broadcast(mut c: Context, topic: str, text: str) {
+    let msg: WsBroadcast = WsBroadcast { topic: topic.clone(), text: text.clone() }
+    std.sync.Shared.with_mutex<Store, ()>(c.store, |mut s: Store| -> () {
+        s.ws_outbox.push(msg.clone())
+    })
+}
+
+/// Drains the queued WebSocket broadcasts (used by the Exchange poll loop and tests).
+pub fn Engine.take_ws_broadcasts(e: Engine) -> Vec<WsBroadcast> {
+    std.sync.Shared.with_mutex<Store, Vec<WsBroadcast>>(e.store, |mut s: Store| -> Vec<WsBroadcast> {
+        let empty: Vec<WsBroadcast> = []
+        std.mem.replace(mut s.ws_outbox, move empty)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Handler-randomness (`Context.random_bytes` / `random_hex` / `random_u64`)
+// ---------------------------------------------------------------------------
+
+/// Store slot holding the engine's 32-byte entropy seed (hex).
+pub const ENTROPY_SLOT: str = "v.entropy"
+/// Store slot holding the random-generator counter.
+pub const RNG_COUNTER_SLOT: str = "v.rng.counter"
+
+/// Mixes 32 bytes from the operating system CSPRNG (`std.sys.Random`, part of `std.sys.Host`)
+/// into the engine's entropy seed. Call once in `main` inside the `provide { std.sys.Host }`
+/// block so `Context.random_bytes` / `random_hex` / `random_u64` produce unpredictable values.
+/// Without it the generator still mixes the request clock sample and a counter, which is unique
+/// per call but not suitable for secrets.
+pub fn Engine.seed_entropy(e: Engine) needs { std.sys.Random } {
+    let fresh_res: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(32u64)
+    let fresh: Vec<u8> = match fresh_res {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    std.sync.Shared.with_mutex<Store, ()>(e.store, |mut s: Store| -> () {
+        let prev: str = match s.slots.get_view(ENTROPY_SLOT) {
+            .Some(v) => v.to_owned(),
+            .None => "",
+        }
+        let h: std.hash.Blake3 = std.hash.Blake3.new()
+        let label: Vec<u8> = std.bytes.of_str("vein-entropy|$prev|")
+        h.update(label.view_of())
+        h.update(fresh.view_of())
+        let digest: [u8; 32] = h.finish()
+        s.slots.insert(ENTROPY_SLOT.clone(), hex_encode(digest))
+        s.dirty = true
+    })
+}
+
+/// Sets the engine entropy seed directly (hex or arbitrary text; hashed into the seed slot).
+/// Useful in tests for deterministic sequences; production code should call `Engine.seed_entropy`.
+pub fn Engine.set_entropy_seed(e: Engine, seed: str) {
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    let bytes: Vec<u8> = std.bytes.of_str("vein-entropy-seed|$seed")
+    h.update(bytes.view_of())
+    let digest: [u8; 32] = h.finish()
+    std.sync.Shared.with_mutex<Store, ()>(e.store, |mut s: Store| -> () {
+        s.slots.insert(ENTROPY_SLOT.clone(), hex_encode(digest))
+        s.dirty = true
+    })
+}
+
+/// `n` pseudo-random bytes from an engine-wide BLAKE3 counter-mode generator seeded by
+/// `Engine.seed_entropy` + the request clock sample + a monotonic store counter. Pure computation
+/// over `Context` (no `needs`), so handlers can generate salts, tokens and ids.
+pub fn Context.random_bytes(mut c: Context, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if n == 0u64 { return out }
+    let now: u64 = c.now_unix_ns
+    let pair: (str, u64) = std.sync.Shared.with_mutex<Store, (str, u64)>(c.store, |mut s: Store| -> (str, u64) {
+        let seed: str = match s.slots.get_view(ENTROPY_SLOT) {
+            .Some(v) => v.to_owned(),
+            .None => "unseeded",
+        }
+        let prev: u64 = match s.slots.get_view(RNG_COUNTER_SLOT) {
+            .Some(v) => std.num.parse_u64(v.to_owned()) ?? 0u64,
+            .None => 0u64,
+        }
+        let next: u64 = prev + 1u64
+        let text: str = ""
+        text.push_u64(next)
+        s.slots.insert(RNG_COUNTER_SLOT.clone(), text)
+        s.dirty = true
+        (seed, next)
+    })
+    let seed: str = pair.0
+    let ctr: u64 = pair.1
+    let blocks: u64 = (n + 31u64) / 32u64
+    let block: u64 = 0u64
+    while block < blocks {
+        let h: std.hash.Blake3 = std.hash.Blake3.new()
+        let input: str = "vein-rng|$seed|$ctr|$now|$block"
+        let ib: Vec<u8> = std.bytes.of_str(input)
+        h.update(ib.view_of())
+        let digest: [u8; 32] = h.finish()
+        let k: u64 = 0u64
+        while k < 32u64 && out.len() < n {
+            out.push(digest[k])
+            k += 1u64
+        }
+        block += 1u64
+    }
+    out
+}
+
+/// `bytes` random bytes rendered as lowercase hex (`2 * bytes` characters).
+pub fn Context.random_hex(mut c: Context, bytes: u64) -> str {
+    let raw: Vec<u8> = c.random_bytes(bytes)
+    hex_encode(raw.view_of())
+}
+
+/// One random `u64`.
+pub fn Context.random_u64(mut c: Context) -> u64 {
+    let raw: Vec<u8> = c.random_bytes(8u64)
+    let v: u64 = 0u64
+    for i in 0..8u64 {
+        v = (v << 8u8) | raw[i].to_u64()
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Engine job queue (`Context.enqueue_job` + `Engine.job_queue`)
+// ---------------------------------------------------------------------------
+
+/// Store slots for the job queue. Each pending job lives in its own slot
+/// (`v.jobs.j.<seq>`) so enqueue/pop are O(1) regardless of queue length; the meta slots
+/// (`head`, `tail`, `count`, `seq`) track the ring and the public job id. All of them persist
+/// with `Engine.set_store_file`.
+const JOBS_PREFIX: str = "v.jobs."
+const JOBS_HEAD_SLOT: str = "v.jobs.head"
+const JOBS_TAIL_SLOT: str = "v.jobs.tail"
+const JOBS_COUNT_SLOT: str = "v.jobs.count"
+const JOBS_SEQ_SLOT: str = "v.jobs.seq"
+
+/// One queued background job. `payload` is app-defined text (often JSON).
+@derive(std.Json, std.Eq, std.Show)
+pub struct Job {
+    pub id: u64,
+    pub kind: str,
+    pub payload: str,
+    pub created_at: i64,
+    pub attempts: u32,
+}
+
+/// Handle to the engine job queue (`Engine.job_queue`). Handlers enqueue with
+/// `Context.enqueue_job`; a worker — typically the tick hook or a forked task in `main`, where
+/// host services like `std.sys.Fs`, `sql.Db` or `http.Client` can be held — drains with `pop` and
+/// optionally puts failed jobs back with `retry`. Jobs live in the engine store, so they persist
+/// with `Engine.set_store_file` and are visible to handlers via `Context.job_count`.
+///
+///     let jobs = e.job_queue();                       // before run* consumes e
+///     let tick = |_ms: u64| -> http.TickAction {
+///         match jobs.pop() { .Some(job) => process(job), .None => {} }
+///         http.TickAction.Continue
+///     };
+pub struct JobQueue {
+    priv store: std.sync.Shared<std.sync.Mutex<Store>>,
+}
+
+/// Creates a handle for the engine's job queue.
+pub fn Engine.job_queue(e: Engine) -> JobQueue {
+    JobQueue { store: std.sync.Shared.share<std.sync.Mutex<Store>>(e.store) }
+}
+
+/// Creates another handle to the same queue (call `release` once for the shared handle when done).
+pub fn JobQueue.share(q: JobQueue) -> JobQueue {
+    JobQueue { store: std.sync.Shared.share<std.sync.Mutex<Store>>(q.store) }
+}
+
+/// Releases this handle.
+pub fn JobQueue.release(move q: JobQueue) {
+    let JobQueue { store } = move q
+    std.sync.Shared.release_mutex<Store>(move store)
+}
+
+priv fn jobs_u64_text(v: u64) -> str {
+    let t: str = ""
+    t.push_u64(v)
+    t
+}
+
+priv fn jobs_slot_u64(s: Store, slot: str) -> u64 {
+    match s.slots.get_view(slot) {
+        .Some(v) => std.num.parse_u64(v.to_owned()) ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn jobs_slot_key(seq: u64) -> str {
+    let k: str = JOBS_PREFIX.clone()
+    k.push("j.")
+    k.push_u64(seq)
+    k
+}
+
+priv fn jobs_push_store(store: view std.sync.Shared<std.sync.Mutex<Store>>, kind: str, payload: str, now: i64) -> u64 {
+    std.sync.Shared.with_mutex<Store, u64>(store, |mut s: Store| -> u64 {
+        let id: u64 = jobs_slot_u64(s, JOBS_SEQ_SLOT) + 1u64
+        let tail: u64 = jobs_slot_u64(s, JOBS_TAIL_SLOT)
+        let count: u64 = jobs_slot_u64(s, JOBS_COUNT_SLOT)
+        let next_seq: u64 = tail + 1u64
+        let job: Job = Job { id, kind: kind.clone(), payload: payload.clone(), created_at: now, attempts: 0u32 }
+        s.slots.insert(jobs_slot_key(next_seq), std.json.encode(job))
+        if !s.slots.contains(JOBS_HEAD_SLOT.clone()) {
+            s.slots.insert(JOBS_HEAD_SLOT.clone(), jobs_u64_text(0u64))
+        }
+        s.slots.insert(JOBS_TAIL_SLOT.clone(), jobs_u64_text(next_seq))
+        s.slots.insert(JOBS_COUNT_SLOT.clone(), jobs_u64_text(count + 1u64))
+        s.slots.insert(JOBS_SEQ_SLOT.clone(), jobs_u64_text(id))
+        s.dirty = true
+        id
+    })
+}
+
+priv fn jobs_len_store(store: view std.sync.Shared<std.sync.Mutex<Store>>) -> u64 {
+    std.sync.Shared.with_mutex<Store, u64>(store, |mut s: Store| -> u64 {
+        jobs_slot_u64(s, JOBS_COUNT_SLOT)
+    })
+}
+
+/// Enqueues a background job and returns its id. The payload is opaque text (often JSON).
+pub fn Context.enqueue_job(mut c: Context, kind: str, payload: str) -> u64 {
+    let now: i64 = c.now_unix()
+    jobs_push_store(c.store, kind, payload, now)
+}
+
+/// Number of pending jobs in the engine queue.
+pub fn Context.job_count(c: Context) -> u64 {
+    jobs_len_store(c.store)
+}
+
+/// Enqueues a job from owner-side code (for example a tick hook or startup task).
+pub fn JobQueue.push(q: JobQueue, kind: str, payload: str, now_unix: i64 = 0i64) -> u64 {
+    jobs_push_store(q.store, kind, payload, now_unix)
+}
+
+/// Removes and returns the oldest pending job, or `None` when the queue is empty.
+pub fn JobQueue.pop(q: JobQueue) -> Option<Job> {
+    std.sync.Shared.with_mutex<Store, Option<Job>>(q.store, |mut s: Store| -> Option<Job> {
+        let count: u64 = jobs_slot_u64(s, JOBS_COUNT_SLOT)
+        if count == 0u64 { return .None }
+        let head: u64 = jobs_slot_u64(s, JOBS_HEAD_SLOT)
+        let tail: u64 = jobs_slot_u64(s, JOBS_TAIL_SLOT)
+        let seq: u64 = head + 1u64
+        let found: bool = false
+        let mut_seq: u64 = seq
+        while mut_seq <= tail {
+            let slot: str = jobs_slot_key(mut_seq)
+            if s.slots.contains(slot.clone()) {
+                found = true
+                let raw: str = match s.slots.get_view(slot.clone()) {
+                    .Some(v) => v.to_owned(),
+                    .None => "",
+                }
+                let _ = s.slots.remove(slot)
+                s.slots.insert(JOBS_HEAD_SLOT.clone(), jobs_u64_text(mut_seq))
+                s.slots.insert(JOBS_COUNT_SLOT.clone(), jobs_u64_text(count - 1u64))
+                s.dirty = true
+                match try std.json.decode<Job>(raw) {
+                    .Ok(job) => return .Some(job),
+                    .Err(_) => return .None,
+                }
+            }
+            mut_seq += 1u64
+        }
+        if !found {
+            let _ = s.slots.remove(JOBS_HEAD_SLOT.clone())
+            let _ = s.slots.remove(JOBS_TAIL_SLOT.clone())
+            let _ = s.slots.remove(JOBS_COUNT_SLOT.clone())
+            s.dirty = true
+        }
+        .None
+    })
+}
+
+/// Puts a failed job back at the tail of the queue with `attempts` incremented by one.
+pub fn JobQueue.retry(q: JobQueue, job: Job) {
+    std.sync.Shared.with_mutex<Store, ()>(q.store, |mut s: Store| -> () {
+        let (tail, count): (u64, u64) = if s.slots.contains(JOBS_TAIL_SLOT.clone()) {
+            (jobs_slot_u64(s, JOBS_TAIL_SLOT), jobs_slot_u64(s, JOBS_COUNT_SLOT))
+        } else {
+            (0u64, 0u64)
+        }
+        let next_seq: u64 = tail + 1u64
+        let mut_job: Job = job
+        mut_job.attempts = mut_job.attempts + 1u32
+        s.slots.insert(jobs_slot_key(next_seq), std.json.encode(mut_job))
+        if !s.slots.contains(JOBS_HEAD_SLOT.clone()) {
+            s.slots.insert(JOBS_HEAD_SLOT.clone(), jobs_u64_text(0u64))
+        }
+        s.slots.insert(JOBS_TAIL_SLOT.clone(), jobs_u64_text(next_seq))
+        s.slots.insert(JOBS_COUNT_SLOT.clone(), jobs_u64_text(count + 1u64))
+        s.dirty = true
+    })
+}
+
+/// Number of pending jobs.
+pub fn JobQueue.len(q: JobQueue) -> u64 {
+    jobs_len_store(q.store)
+}
+
+/// Drops every pending job.
+pub fn JobQueue.clear(q: JobQueue) {
+    std.sync.Shared.with_mutex<Store, ()>(q.store, |mut s: Store| -> () {
+        let doomed: Vec<str> = []
+        for k in s.slots.keys_view() {
+            if k.starts_with(JOBS_PREFIX) { doomed.push(k.clone()) }
+        }
+        for k in doomed {
+            let _ = s.slots.remove(k)
+        }
+        s.dirty = true
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Store persistence, snapshots and key iteration
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct StoreEntry {
+    priv key: str,
+    priv value: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct StoreSnapshot {
+    priv entries: Vec<StoreEntry>,
+}
+
+/// Points the engine's store at `path`: when a serving layer starts it loads the snapshot if the
+/// file exists, and on shutdown (and after mutating requests when `Engine.set_store_autosave` is
+/// true) it writes the store back atomically (`std.sys.Fs.write_atomic`). `""` (default) disables
+/// file persistence.
+pub fn Engine.set_store_file(mut e: Engine, path: str) {
+    e.store_file = path.trim().clone()
+}
+
+/// The configured store snapshot path (`""` when persistence is off).
+pub fn Engine.store_file(e: Engine) -> str {
+    e.store_file.clone()
+}
+
+/// Enables/disables writing the store snapshot after every request whose handler chain dirtied
+/// the store (in addition to the flush performed when the serving layer stops).
+pub fn Engine.set_store_autosave(mut e: Engine, on: bool) {
+    e.store_autosave = on
+}
+
+/// Whether store autosave is enabled.
+pub fn Engine.store_autosave(e: Engine) -> bool {
+    e.store_autosave
+}
+
+/// Every store key currently present (insertion order of the store map).
+pub fn Engine.store_keys(e: Engine) -> Vec<str> {
+    std.sync.Shared.with_mutex<Store, Vec<str>>(e.store, |mut s: Store| -> Vec<str> {
+        let out: Vec<str> = []
+        for k in s.slots.keys_view() {
+            out.push(k.clone())
+        }
+        out
+    })
+}
+
+/// Number of store slots.
+pub fn Engine.store_count(e: Engine) -> u64 {
+    std.sync.Shared.with_mutex<Store, u64>(e.store, |mut s: Store| -> u64 { s.slots.len() })
+}
+
+/// Removes every store slot.
+pub fn Engine.store_clear(e: Engine) {
+    std.sync.Shared.with_mutex<Store, ()>(e.store, |mut s: Store| -> () {
+        s.slots.clear()
+        s.dirty = true
+    })
+}
+
+/// JSON snapshot of the whole store (`{"entries":[{"key":"...","value":"..."}]}` where `value`
+/// is the stored JSON text). Restore with `Engine.store_restore_json`.
+pub fn Engine.store_snapshot_json(e: Engine) -> str {
+    let entries: Vec<StoreEntry> = std.sync.Shared.with_mutex<Store, Vec<StoreEntry>>(e.store, |mut s: Store| -> Vec<StoreEntry> {
+        let out: Vec<StoreEntry> = []
+        for k in s.slots.keys_view() {
+            let v: str = match s.slots.get_view(k) {
+                .Some(val) => val.to_owned(),
+                .None => "",
+            }
+            out.push(StoreEntry { key: k.clone(), value: v })
+        }
+        out
+    })
+    std.json.encode(StoreSnapshot { entries })
+}
+
+/// Replaces the store with a snapshot produced by `Engine.store_snapshot_json`. Returns `false`
+/// (leaving the store unchanged) when `text` is not a valid snapshot.
+pub fn Engine.store_restore_json(e: Engine, text: str) -> bool {
+    let decoded: Result<StoreSnapshot, std.json.Bad> = try std.json.decode<StoreSnapshot>(text)
+    let snap: StoreSnapshot = match decoded {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    std.sync.Shared.with_mutex<Store, ()>(e.store, |mut s: Store| -> () {
+        s.slots.clear()
+        for i in 0..snap.entries.len() {
+            s.slots.insert(snap.entries[i].key.clone(), snap.entries[i].value.clone())
+        }
+        s.dirty = true
+    })
+    true
+}
+
+/// Every store key currently present (handler view).
+pub fn Context.store_keys(c: Context) -> Vec<str> {
+    std.sync.Shared.with_mutex<Store, Vec<str>>(c.store, |mut s: Store| -> Vec<str> {
+        let out: Vec<str> = []
+        for k in s.slots.keys_view() {
+            out.push(k.clone())
+        }
+        out
+    })
+}
+
+/// Number of store slots (handler view).
+pub fn Context.store_count(c: Context) -> u64 {
+    std.sync.Shared.with_mutex<Store, u64>(c.store, |mut s: Store| -> u64 { s.slots.len() })
+}
+
+/// Removes every store key starting with `prefix`.
+pub fn Context.store_clear_prefix(mut c: Context, prefix: str) {
+    std.sync.Shared.with_mutex<Store, ()>(c.store, |mut s: Store| -> () {
+        let doomed: Vec<str> = []
+        for k in s.slots.keys_view() {
+            if k.starts_with(prefix) { doomed.push(k.clone()) }
+        }
+        for k in doomed {
+            let _ = s.slots.remove(k)
+        }
+        s.dirty = true
+    })
+}
+
+/// Removes every store key.
+pub fn Context.store_clear_all(mut c: Context) {
+    std.sync.Shared.with_mutex<Store, ()>(c.store, |mut s: Store| -> () {
+        s.slots.clear()
+        s.dirty = true
+    })
+}
+
+/// Loads the snapshot at `Engine.store_file` into the engine store at layer startup (no-op when
+/// persistence is off or the file does not exist / is malformed).
+pub fn store_load_from_file(e: Engine) needs { std.sys.Fs } {
+    let path: str = e.store_file.clone()
+    if path.len() == 0u64 { return }
+    let exists: bool = std.sys.Fs.exists(path) ?? false
+    if !exists { return }
+    let text: str = std.sys.Fs.read_text(path) ?? ""
+    if text.len() == 0u64 { return }
+    let decoded: Result<StoreSnapshot, std.json.Bad> = try std.json.decode<StoreSnapshot>(text)
+    match decoded {
+        .Ok(snap) => {
+            std.sync.Shared.with_mutex<Store, ()>(e.store, |mut s: Store| -> () {
+                s.slots.clear()
+                for i in 0..snap.entries.len() {
+                    s.slots.insert(snap.entries[i].key.clone(), snap.entries[i].value.clone())
+                }
+                s.dirty = false
+            })
+        },
+        .Err(_) => {},
+    }
+}
+
+/// Writes the store snapshot to `Engine.store_file` when configured and dirty (atomic replace).
+/// On an I/O error the dirty flag is restored so a later flush retries.
+pub fn store_flush_quiet(e: Engine) needs { std.sys.Fs } {
+    let path: str = e.store_file.clone()
+    if path.len() == 0u64 { return }
+    let snap_opt: Option<StoreSnapshot> = std.sync.Shared.with_mutex<Store, Option<StoreSnapshot>>(e.store, |mut s: Store| -> Option<StoreSnapshot> {
+        if !s.dirty { return .None }
+        s.dirty = false
+        let entries: Vec<StoreEntry> = []
+        for k in s.slots.keys_view() {
+            let v: str = match s.slots.get_view(k) {
+                .Some(val) => val.to_owned(),
+                .None => "",
+            }
+            entries.push(StoreEntry { key: k.clone(), value: v })
+        }
+        .Some(StoreSnapshot { entries })
+    })
+    let .Some(snap) = snap_opt else { return }
+    let text: str = std.json.encode(snap)
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    match try std.sys.Fs.write_atomic(path, bytes.view_of()) {
+        .Ok(_) => {},
+        .Err(_) => {
+            std.sync.Shared.with_mutex<Store, ()>(e.store, |mut s: Store| -> () {
+                s.dirty = true
+            })
+        },
+    }
+}

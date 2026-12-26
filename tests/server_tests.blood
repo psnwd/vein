@@ -1,0 +1,432 @@
+// Server tuning, graceful shutdown, tick hooks and the live App serving loop.
+namespace vein
+
+pub fn srv_ping(mut c: Context) {
+    c.string(200u16, "pong")
+}
+
+pub fn srv_shutdown(mut c: Context) {
+    assert !c.is_shutdown_requested()
+    c.request_shutdown()
+    assert c.is_shutdown_requested()
+    c.string(200u16, "bye")
+}
+
+/// Sends one raw HTTP/1.1 request to `127.0.0.1:port` on a blocking socket and reports whether
+/// the reply contains `want`.
+priv fn srv_ask(port: u16, req: str, want: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let fd: std.os.Fd = std.sys.Net.connect(addr, Option.None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = std.sys.Net.send(fd, req)?
+    let got: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut got, 4096u64)?
+        let text: str = std.bytes.to_str(got.view_of()) ?? ""
+        if text.contains("HTTP/1.1 200 OK") && text.contains(want) { return true }
+        if n == 0u64 { break }
+    }
+    let text: str = std.bytes.to_str(got.view_of()) ?? ""
+    text.contains("HTTP/1.1 200 OK") && text.contains(want)
+}
+
+test "server: ServerConfig defaults and Engine config accessors" {
+    let e = new()
+    let d: ServerConfig = e.server_config()
+    assert d.max_conns == 0u64
+    assert d.drain_ms == 5_000u64
+    assert d.tick_ms is Option.None
+    assert d.max_body == 0u64
+    assert d.max_chunked_wire == 0u64
+    assert d.idle_ms == 60_000u64
+    assert d.read_progress_ms == 0u64
+    assert d.write_ms == 30_000u64
+    assert d.linger_ms == 2_000u64
+    assert d.linger_max_bytes == 0u64
+    assert d.max_requests == 0u64
+    assert !d.queue_at_cap
+    e.set_server_config(ServerConfig {
+        max_conns: 256u64,
+        drain_ms: 250u64,
+        tick_ms: Option.Some(25u64),
+        max_body: 4096u64,
+        max_chunked_wire: 8192u64,
+        idle_ms: 1234u64,
+        read_progress_ms: 77u64,
+        write_ms: 999u64,
+        linger_ms: 11u64,
+        linger_max_bytes: 12u64,
+        max_requests: 5u64,
+        queue_at_cap: true,
+    })
+    let got: ServerConfig = e.server_config()
+    assert got.max_conns == 256u64
+    assert got.drain_ms == 250u64
+    assert got.tick_ms == Option.Some(25u64)
+    assert got.max_body == 4096u64
+    assert got.max_chunked_wire == 8192u64
+    assert got.idle_ms == 1234u64
+    assert got.read_progress_ms == 77u64
+    assert got.write_ms == 999u64
+    assert got.linger_ms == 11u64
+    assert got.linger_max_bytes == 12u64
+    assert got.max_requests == 5u64
+    assert got.queue_at_cap
+    e.close()
+}
+
+test "server: serve options mirror ServerConfig and body-limit precedence" {
+    let e = new()
+    e.set_server_config(ServerConfig {
+        max_conns: 7u64,
+        idle_ms: 1234u64,
+        write_ms: 4321u64,
+        read_progress_ms: 55u64,
+        linger_ms: 11u64,
+        linger_max_bytes: 12u64,
+        max_requests: 3u64,
+        max_chunked_wire: 999u64,
+        tick_ms: Option.Some(25u64),
+        drain_ms: 250u64,
+        queue_at_cap: true,
+    })
+    let o: http.ServeOptions = serve_options(e, true)
+    assert o.addr == http.ANY_ADDR
+    assert o.config.max_body == 1_048_576u64
+    assert o.config.idle_ms == 1234u64
+    assert o.config.write_ms == 4321u64
+    assert o.config.read_progress_ms == 55u64
+    assert o.config.linger_ms == 11u64
+    assert o.config.linger_max_bytes == 12u64
+    assert o.config.max_requests == 3u64
+    assert o.config.max_chunked_wire == 999u64
+    assert o.config.queue_at_cap
+    assert o.max_conns == 7u64
+    assert o.tick_ms == Option.Some(25u64)
+    assert o.drain_ms == 250u64
+    e.set_max_body(2_000u64)
+    let o2: http.ServeOptions = serve_options(e, false)
+    assert o2.config.max_body == 2_000u64
+    assert o2.addr == http.LOOPBACK
+    e.set_server_config(ServerConfig { max_body: 500u64 })
+    let o3: http.ServeOptions = serve_options(e, false)
+    assert o3.config.max_body == 500u64
+    e.close()
+}
+
+test "server: shutdown handle requests shutdown seen by engine and shared handles" {
+    let e = new()
+    let stop: Shutdown = e.shutdown_handle()
+    assert !stop.is_requested()
+    assert !e.is_shutdown_requested()
+    let stop2: Shutdown = stop.share()
+    Shutdown.request(stop2)
+    assert stop.is_requested()
+    assert stop2.is_requested()
+    assert e.is_shutdown_requested()
+    Shutdown.release(move stop2)
+    Shutdown.release(move stop)
+    assert e.is_shutdown_requested()
+    e.close()
+}
+
+test "server: Context.request_shutdown sets the engine flag and the response is sent" {
+    let e = new()
+    e.get("/shutdown", srv_shutdown)
+    let stop: Shutdown = e.shutdown_handle()
+    defer Shutdown.release(move stop)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, VeinApp(move e) } {
+        let r = get("/shutdown")
+        assert r.is(200u16)
+        assert r.text() == "bye"
+    }
+    assert stop.is_requested()
+}
+
+@timeout(ms: 5000)
+test "server: live VeinApp loop serves requests then drains on handler-requested shutdown" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.MemFs(), std.tasks.PoolTasks } {
+        let listener: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let e = new()
+        e.get("/ping", srv_ping)
+        e.get("/shutdown", srv_shutdown)
+        e.set_server_config(ServerConfig { tick_ms: Option.Some(5u64), drain_ms: 200u64 })
+        let options: http.ServeOptions = serve_options(e, false)
+        let stop: Shutdown = e.shutdown_handle()
+        let ok: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let failed: bool = false
+        scope {
+            let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                if srv_ask(port, "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "pong")? {
+                    let _ = ok.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                }
+                if srv_ask(port, "GET /shutdown HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "bye")? {
+                    let _ = ok.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                }
+            }
+            provide { VeinApp(move e) } {
+                let router_res: Result<http.Router, http.RouteConflict> = try http.compile_app()
+                match router_res {
+                    .Ok(router) => {
+                        let run_res: Result<(), std.sys.IoError> = try serve_app_poll(
+                            router, listener, options, stop,
+                            |_ms: u64| -> http.TickAction { http.TickAction.Continue },
+                        )
+                        match run_res {
+                            .Ok(_) => {},
+                            .Err(_) => { failed = true },
+                        }
+                    },
+                    .Err(_) => { failed = true },
+                }
+            }
+            let joined: Result<(), std.sys.IoError> = client.join()
+            match joined {
+                .Ok(_) => {},
+                .Err(_) => { failed = true },
+            }
+        }
+        Shutdown.release(move stop)
+        assert !failed
+        assert ok.load(std.sync.Ordering.Acquire) == 2u64
+    }
+}
+@timeout(ms: 5000)
+test "server: external Shutdown handle is noticed while the loop is idle" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.MemFs() } {
+        let listener: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let e = new()
+        e.get("/ping", srv_ping)
+        e.set_server_config(ServerConfig { drain_ms: 50u64 })
+        let options: http.ServeOptions = serve_options(e, false)
+        let stop: Shutdown = e.shutdown_handle()
+        Shutdown.request(stop)
+        let t0: u64 = std.sys.Clock.now()
+        let failed: bool = false
+        provide { VeinApp(move e) } {
+            let router_res: Result<http.Router, http.RouteConflict> = try http.compile_app()
+            match router_res {
+                .Ok(router) => {
+                    let run_res: Result<(), std.sys.IoError> = try serve_app_poll(
+                        router, listener, options, stop,
+                        |_ms: u64| -> http.TickAction { http.TickAction.Continue },
+                    )
+                    match run_res {
+                        .Ok(_) => {},
+                        .Err(_) => { failed = true },
+                    }
+                },
+                .Err(_) => { failed = true },
+            }
+        }
+        let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        Shutdown.release(move stop)
+        assert !failed
+        assert elapsed_ms < 2_000u64
+    }
+}
+
+@timeout(ms: 5000)
+test "server: tick hook returning Stop drains and ends the loop" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.MemFs() } {
+        let listener: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let e = new()
+        e.set_server_config(ServerConfig { tick_ms: Option.Some(1u64), drain_ms: 50u64 })
+        let options: http.ServeOptions = serve_options(e, false)
+        let stop: Shutdown = e.shutdown_handle()
+        let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let failed: bool = false
+        provide { VeinApp(move e) } {
+            let router_res: Result<http.Router, http.RouteConflict> = try http.compile_app()
+            match router_res {
+                .Ok(router) => {
+                    let run_res: Result<(), std.sys.IoError> = try serve_app_poll(
+                        router, listener, options, stop,
+                        |_ms: u64| -> http.TickAction {
+                            let n: u64 = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+                            if n >= 3u64 { http.TickAction.Stop } else { http.TickAction.Continue }
+                        },
+                    )
+                    match run_res {
+                        .Ok(_) => {},
+                        .Err(_) => { failed = true },
+                    }
+                },
+                .Err(_) => { failed = true },
+            }
+        }
+        Shutdown.release(move stop)
+        assert !failed
+        assert ticks.load(std.sync.Ordering.Acquire) == 3u64
+    }
+}
+
+@timeout(ms: 5000)
+test "server: run_with forwards a capturing tick hook and returns after Stop" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.MemFs() } {
+        let e = new()
+        e.get("/ping", srv_ping)
+        e.set_server_config(ServerConfig { tick_ms: Option.Some(1u64), drain_ms: 50u64 })
+        let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let result: Result<(), Error> = try run_with(move e, "127.0.0.1:0", |_ms: u64| -> http.TickAction {
+            let n: u64 = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+            if n >= 3u64 { http.TickAction.Stop } else { http.TickAction.Continue }
+        })
+        match result {
+            .Ok(_) => {},
+            .Err(err) => fail err,
+        }
+        assert ticks.load(std.sync.Ordering.Acquire) == 3u64
+    }
+}
+
+@timeout(ms: 5000)
+test "server: signal watcher starts a graceful drain (Signals.Test)" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Signals.Test } {
+        let sig_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])
+        let signals: std.sys.SignalWatcher = match sig_res {
+            .Ok(w) => move w,
+            .Err(_) => { assert false; return },
+        }
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let listener: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let e = new()
+        e.set_server_config(ServerConfig { tick_ms: Option.Some(10u64), drain_ms: 50u64 })
+        let options: http.ServeOptions = serve_options(e, false)
+        let stop: Shutdown = e.shutdown_handle()
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let failed: bool = false
+        provide { VeinApp(move e) } {
+            let router_res: Result<http.Router, http.RouteConflict> = try http.compile_app()
+            match router_res {
+                .Ok(router) => {
+                    let run_res: Result<(), std.sys.IoError> = try serve_app_poll_signals(
+                        router, listener, options, stop, signals,
+                        |_ms: u64| -> http.TickAction { http.TickAction.Continue },
+                    )
+                    match run_res {
+                        .Ok(_) => {},
+                        .Err(_) => { failed = true },
+                    }
+                },
+                .Err(_) => { failed = true },
+            }
+        }
+        Shutdown.release(move stop)
+        assert !failed
+        assert std.sys.Signals.Test.open_count() == 1u64
+    }
+}
+
+pub fn srv_ws_hello(mut ws: WsConn) {
+    if ws.kind() is .Open {
+        ws.send_text("welcome")
+    } else if ws.kind() is .Text {
+        let t: str = ws.text()
+        ws.send_text("echo:$t")
+    }
+}
+
+/// Whether byte slice `hay` contains the ASCII bytes of `needle` (binary-safe).
+priv fn srv_contains(hay: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    if nb.len == 0u64 { return true }
+    if hay.len < nb.len { return false }
+    for i in 0..(hay.len - nb.len + 1u64) {
+        let hit: bool = true
+        for j in 0..nb.len {
+            if hay[i + j] != nb[j] {
+                hit = false
+                break
+            }
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// Opens a WebSocket, then asks the server to shut down over HTTP, and reports whether the/// WebSocket received the `1001 going away` close frame.
+priv fn srv_ws_shutdown_roundtrip(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let ws: std.os.Fd = std.sys.Net.connect(addr, Option.None)?
+    defer std.sys.Net.close_quiet(move ws)
+    let handshake: str = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let _ = std.sys.Net.send(ws, handshake)?
+    let seen: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let up: bool = false
+    for _ in 0..20u64 {
+        let n: u64 = std.sys.Net.recv_upto(ws, mut seen, 4096u64)?
+        if srv_contains(seen.view_of(), "101 Switching Protocols") && srv_contains(seen.view_of(), "welcome") {
+            up = true
+            break
+        }
+        if n == 0u64 { break }
+    }
+    if !up { return false }
+    if !srv_ask(port, "GET /shutdown HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "bye")? {
+        return false
+    }
+    let closed: bool = false
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(ws, mut seen, 4096u64)?
+        if srv_contains(seen.view_of(), "going away") {
+            closed = true
+            break
+        }
+        if n == 0u64 { break }
+    }
+    closed
+}
+
+@timeout(ms: 5000)
+test "server: exchange loop closes WebSocket sessions with 1001 on handler-requested shutdown" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.MemFs(), http.SseHub.None, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let e = new()
+        e.get("/shutdown", srv_shutdown)
+        e.websocket("/ws", srv_ws_hello)
+        e.set_server_config(ServerConfig { tick_ms: Option.Some(5u64), drain_ms: 300u64 })
+        let options: http.ServeOptions = serve_options(e, false)
+        let stop: Shutdown = e.shutdown_handle()
+        let ok: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let failed: bool = false
+        scope {
+            let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                if srv_ws_shutdown_roundtrip(port)? {
+                    let _ = ok.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                }
+            }
+            provide { VeinExchange(move e), http.WorkerLane.None, http.PipeLane.None } {
+                let router_res: Result<http.Router, http.RouteConflict> = try http.compile_exchange()
+                match router_res {
+                    .Ok(router) => {
+                        let run_res: Result<(), std.sys.IoError> = try serve_exchange_poll(
+                            router, listener, options, stop,
+                            |_ms: u64| -> http.TickAction { http.TickAction.Continue },
+                        )
+                        match run_res {
+                            .Ok(_) => {},
+                            .Err(_) => { failed = true },
+                        }
+                    },
+                    .Err(_) => { failed = true },
+                }
+            }
+            let joined: Result<(), std.sys.IoError> = client.join()
+            match joined {
+                .Ok(_) => {},
+                .Err(_) => { failed = true },
+            }
+        }
+        Shutdown.release(move stop)
+        assert !failed
+        assert ok.load(std.sync.Ordering.Acquire) == 1u64
+    }
+}

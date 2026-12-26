@@ -1,0 +1,134 @@
+/// Gzip response compression middleware.
+namespace vein
+
+/// Config key holding the gzip compression level (`0..=9`, default `6`).
+pub const GZIP_LEVEL_CONFIG: str = "vein.gzip.level"
+
+/// Config key holding the minimum body size in bytes that gets compressed (default `512`).
+pub const GZIP_MIN_SIZE_CONFIG: str = "vein.gzip.min_size"
+
+/// Adds gzip response compression to the current middleware stack with the default level (`6`)
+/// and minimum size (`512` bytes). Responses are compressed only when the client sends
+/// `Accept-Encoding: gzip`, the buffered body is large enough, and the response has no existing
+/// `Content-Encoding`. Streaming, `Context.file`, `HEAD`, `204`/`304`, and non-compressible content
+/// types are left untouched. Compressed responses carry `Content-Encoding: gzip` and
+/// `Vary: Accept-Encoding`.
+///
+///     e.gzip()
+pub fn Engine.gzip(mut e: Engine) {
+    e.gzip_with(6u8, 512u64)
+}
+
+/// Like `Engine.gzip`, with an explicit compression `level` (`0..=9`, clamped) and `min_size`
+/// threshold in bytes.
+pub fn Engine.gzip_with(mut e: Engine, level: u8, min_size: u64) {
+    e.set_config(GZIP_LEVEL_CONFIG, decimal_u64(level.to_u64()))
+    e.set_config(GZIP_MIN_SIZE_CONFIG, decimal_u64(min_size))
+    e.use(gzip_guard)
+}
+
+/// Gzip compression middleware; see `Engine.gzip`.
+pub fn gzip_guard(mut c: Context) {
+    let wants_gzip: bool = accepts_gzip(c.get_header("Accept-Encoding"))
+    c.next()
+    if !wants_gzip || c.method_name() == "HEAD" {
+        return
+    }
+    if c.stream_mode || c.send_file_path.len() > 0u64 {
+        return
+    }
+    if c.status == 204u16 || c.status == 304u16 || c.body.len() == 0u64 {
+        return
+    }
+    if c.headers.get("Content-Encoding") is .Some(_) {
+        return
+    }
+    let min_size: u64 = parse_config_u64(c, GZIP_MIN_SIZE_CONFIG, 512u64)
+    if c.body.len() < min_size {
+        return
+    }
+    let ct: str = match c.headers.content_type() {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+    if !gzip_compressible_type(ct) {
+        return
+    }
+    let level_u64: u64 = parse_config_u64(c, GZIP_LEVEL_CONFIG, 6u64)
+    let level: u8 = if level_u64 > 9u64 { 9u8 } else { level_u64.to_u8() }
+    let compressed: Vec<u8> = std.compress.gzip.compress_level(c.body.view_of(), level)
+    if compressed.len() == 0u64 {
+        return
+    }
+    std.mem.replace(mut c.body, move compressed)
+    c.header_set("Content-Encoding", "gzip")
+    let _ = c.headers.remove("Content-Length")
+    c.header_add("Vary", "Accept-Encoding")
+}
+
+/// Parses a decimal `u64` config entry, falling back to `fallback` when absent or malformed.
+priv fn parse_config_u64(c: Context, key: str, fallback: u64) -> u64 {
+    let raw: str = c.config(key) ?? ""
+    if raw.len() == 0u64 { return fallback }
+    std.num.parse_u64(raw.trim()) ?? fallback
+}
+
+/// Decimal text for `n`.
+priv fn decimal_u64(n: u64) -> str {
+    let out: str = ""
+    out.push_u64(n)
+    out
+}
+
+/// Whether `Accept-Encoding` permits gzip (honors explicit `gzip;q=0` and wildcard `*`).
+pub fn accepts_gzip(value: str) -> bool {
+    let explicit_gzip: bool = false
+    let gzip_q_zero: bool = false
+    let wildcard_ok: bool = false
+    let wildcard_q_zero: bool = false
+    for part in value.split(",") {
+        let p: str = part.trim()
+        if p.len() == 0u64 { continue }
+        let semi: u64 = p.find(";") ?? p.len()
+        let coding: str = std.text.ascii_lower_str(p[..semi].trim())
+        let q_ok: bool = true
+        if semi < p.len() {
+            let params: str = p[semi + 1u64..].trim()
+            for param in params.split(";") {
+                let kv: str = param.trim()
+                let lower: str = std.text.ascii_lower_str(kv)
+                if lower.starts_with("q=") {
+                    let q_text: str = lower[2u64..].trim()
+                    let q: f64 = std.num.parse_f64(q_text) ?? 1.0
+                    if q <= 0.0 { q_ok = false }
+                }
+            }
+        }
+        if coding == "gzip" {
+            explicit_gzip = true
+            if !q_ok { gzip_q_zero = true }
+        } else if coding == "*" {
+            if q_ok { wildcard_ok = true } else { wildcard_q_zero = true }
+        }
+    }
+    if gzip_q_zero { return false }
+    explicit_gzip || (wildcard_ok && !wildcard_q_zero)
+}
+
+/// Whether responses with this `Content-Type` are worth gzip-compressing.
+pub fn gzip_compressible_type(content_type: str) -> bool {
+    let ct: str = std.text.ascii_lower_str(content_type)
+    if ct.len() == 0u64 { return true }
+    let semi: u64 = ct.find(";") ?? ct.len()
+    let media: str = ct[..semi].trim()
+    if media.starts_with("text/") { return true }
+    if media == "application/json" || media == "application/problem+json" || media.ends_with("+json") { return true }
+    if media == "application/javascript" || media == "application/x-javascript" { return true }
+    if media == "application/xml" || media.ends_with("+xml") { return true }
+    if media == "image/svg+xml" { return true }
+    if media == "application/x-www-form-urlencoded" { return true }
+    if media == "application/csv" || media == "text/csv" { return true }
+    if media == "application/yaml" || media == "application/x-yaml" { return true }
+    if media == "application/wasm" { return true }
+    false
+}

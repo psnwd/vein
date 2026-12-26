@@ -1,0 +1,830 @@
+/// Live test helpers: start an `Engine` on an ephemeral loopback port and talk to it over real
+/// sockets with raw HTTP, SSE and WebSocket clients.
+///
+/// Tests provide `std.sys.Host`, `std.tasks.PoolTasks` and (for exchange routes) an
+/// `http.SseHub`, then start a server and close it when done:
+///
+///     provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.MemoryWithKey(key, http.SseHubConfig {}) } {
+///         let ok = vein.live_serve_exchange(move e, |srv: vein.LiveServer| -> bool {
+///             let r = vein.live_get(srv, "/ping")
+///             if r.status != 200u16 { return false }
+///             let .Some(sse) = vein.sse_open(srv, "/events/demo") else { return false }
+///             defer vein.sse_close(move sse)
+///             let _ = vein.publish("room/demo", "tick", "1")
+///             vein.sse_next(mut sse, 2_000u64) is .Some(_)
+///         })
+///         assert ok == .Some(true)
+///     }
+///
+/// `live_serve` serves the buffered `VeinApp` layer (`Engine.run`); `live_serve_exchange` serves
+/// the streaming `VeinExchange` layer (`Engine.run_exchange`) for chunked, SSE and WebSocket
+/// routes. Both pick a free loopback port, wait until the listener accepts connections, run the
+/// closure, then request a graceful shutdown and wait for the server task before returning the
+/// closure's result.
+namespace vein
+
+const LIVE_READY_ATTEMPTS: u64 = 400u64;
+const LIVE_READY_SLEEP_MS: i64 = 2i64;
+
+/// A running vein server on an ephemeral `127.0.0.1` port, passed to the closure of
+/// `live_serve` / `live_serve_exchange`. Borrow it to call the `live_*`, `sse_*` and `ws_*`
+/// helpers.
+@derive(Copy, std.Eq, std.Show)
+pub struct LiveServer {
+    pub port: u16,
+}
+
+/// `"127.0.0.1:<port>"`.
+pub fn LiveServer.addr(srv: LiveServer) -> str {
+    let port_text: str = ""
+    port_text.push_u64(srv.port.to_u64())
+    "127.0.0.1:$port_text"
+}
+
+/// `"http://127.0.0.1:<port><target>"`.
+pub fn LiveServer.url(srv: LiveServer, target: str) -> str {
+    let port_text: str = ""
+    port_text.push_u64(srv.port.to_u64())
+    "http://127.0.0.1:$port_text$target"
+}
+
+/// `"ws://127.0.0.1:<port><target>"`.
+pub fn LiveServer.ws_url(srv: LiveServer, target: str) -> str {
+    let port_text: str = ""
+    port_text.push_u64(srv.port.to_u64())
+    "ws://127.0.0.1:$port_text$target"
+}
+
+/// Binds a loopback listener on port `0`, reads the OS-assigned port, and releases it so the
+/// server can bind that port.
+priv fn live_ephemeral_port() -> Option<u16> needs { std.sys.Net } {
+    let listener_opt: Option<std.os.Fd> = try {
+        .Some(http.listen_on(http.LOOPBACK, 0u16)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(listener) = listener_opt else { return .None }
+    let port_opt: Option<u16> = try {
+        .Some(std.sys.Net.local_port(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    std.sys.Net.close_quiet(move listener)
+    port_opt
+}
+
+priv fn live_connect(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    fd_opt
+}
+
+/// Retries loopback connections until the server's listener accepts one (or the attempts run out).
+priv fn live_wait_ready(port: u16) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    for _ in 0..LIVE_READY_ATTEMPTS {
+        let fd_opt: Option<std.os.Fd> = live_connect(port)
+        match fd_opt {
+            .Some(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return true
+            },
+            .None => {},
+        }
+        match try std.tasks.sleep(std.time.millis(LIVE_READY_SLEEP_MS)) {
+            .Ok(_) => {},
+            .Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Serves `Engine.run_with` (the buffered `VeinApp` layer) on an ephemeral loopback port while
+/// `body` runs, then stops the server cleanly and returns `body`'s result. `build` creates the
+/// engine inside the server task (a free function, like a handler factory), so the engine never
+/// has to cross a task boundary. Returns `None` when no port could be bound or the listener never
+/// became ready. Needs `std.tasks.Tasks` (for example `std.tasks.PoolTasks`).
+///
+/// `@inline` keeps `body` in the caller's task (so it can use test assertions and local state)
+/// while the server itself runs in a forked task.
+@inline
+pub fn live_serve<T>(build: fn() -> Engine, body: |LiveServer| -> T) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let port_opt: Option<u16> = live_ephemeral_port()
+    let .Some(port) = port_opt else { return .None }
+    let port_text: str = ""
+    port_text.push_u64(port.to_u64())
+    let addr: str = "127.0.0.1:$port_text"
+    let stop_flag: std.sync.Shared<std.sync.Mutex<u32>> = std.sync.Shared.new_mutex<u32>(0u32)
+    let result: Option<T> = scope {
+        let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let engine: Engine = build()
+            let res: Result<(), Error> = try engine.run_with(addr, |_ms: u64| -> http.TickAction {
+                if live_flag_get(stop_flag) { http.TickAction.Stop } else { http.TickAction.Continue }
+            })
+            match res {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+        let out: Option<T> = .None
+        if live_wait_ready(port) {
+            out = .Some(body(LiveServer { port }))
+        }
+        live_flag_set(stop_flag)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move task)
+        out
+    }
+    std.sync.Shared.release_mutex<u32>(move stop_flag)
+    result
+}
+
+/// Like `live_serve`, but serves `Engine.run_exchange_with` (the streaming `VeinExchange` layer)
+/// for chunked, SSE and WebSocket routes. Needs `std.tasks.Tasks` and an `http.SseHub` (for
+/// example `http.SseHub.MemoryWithKey(...)`).
+@inline
+pub fn live_serve_exchange<T>(build: fn() -> Engine, body: |LiveServer| -> T) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let port_opt: Option<u16> = live_ephemeral_port()
+    let .Some(port) = port_opt else { return .None }
+    let port_text: str = ""
+    port_text.push_u64(port.to_u64())
+    let addr: str = "127.0.0.1:$port_text"
+    let stop_flag: std.sync.Shared<std.sync.Mutex<u32>> = std.sync.Shared.new_mutex<u32>(0u32)
+    let result: Option<T> = scope {
+        let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let engine: Engine = build()
+            let res: Result<(), Error> = try engine.run_exchange_with(addr, |_ms: u64| -> http.TickAction {
+                if live_flag_get(stop_flag) { http.TickAction.Stop } else { http.TickAction.Continue }
+            })
+            match res {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+        let out: Option<T> = .None
+        if live_wait_ready(port) {
+            out = .Some(body(LiveServer { port }))
+        }
+        live_flag_set(stop_flag)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move task)
+        out
+    }
+    std.sync.Shared.release_mutex<u32>(move stop_flag)
+    result
+}
+
+/// Like `live_serve_exchange`, but serves `Engine.run_h2` (cleartext HTTP/2 prior knowledge)
+/// for an HTTP/2 client such as `http.H2Socket.connect`. The server task is cancelled when
+/// `body` returns and joined at scope exit.
+@inline
+pub fn live_serve_h2<T>(build: fn() -> Engine, body: |LiveServer| -> T) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.tasks.Tasks } {
+    let port_opt: Option<u16> = live_ephemeral_port()
+    let .Some(port) = port_opt else { return .None }
+    let port_text: str = ""
+    port_text.push_u64(port.to_u64())
+    let addr: str = "127.0.0.1:$port_text"
+    let result: Option<T> = scope {
+        let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let engine: Engine = build()
+            let res: Result<(), vein.Error> = try engine.run_h2(addr)
+            match res {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+        let out: Option<T> = .None
+        if live_wait_ready(port) {
+            out = .Some(body(LiveServer { port }))
+        }
+        std.tasks.Task.cancel<(), std.tasks.NoError>(move task)
+        out
+    }
+    result
+}
+
+/// Like `live_serve_h2`, but serves `Engine.run_h2_tls` with a TLS 1.3 server built inside the
+/// server task (`build_tls` returns `None` when certificates cannot be constructed). Cancels the
+/// server task when `body` returns and joins it at scope exit.
+@inline
+pub fn live_serve_h2_tls<T>(build: fn() -> Engine, build_tls: fn() -> Option<tls.TlsServer>, body: |LiveServer| -> T) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.tasks.Tasks } {
+    let port_opt: Option<u16> = live_ephemeral_port()
+    let .Some(port) = port_opt else { return .None }
+    let port_text: str = ""
+    port_text.push_u64(port.to_u64())
+    let addr: str = "127.0.0.1:$port_text"
+    let result: Option<T> = scope {
+        let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let engine: Engine = build()
+            match build_tls() {
+                .Some(server) => {
+                    let res: Result<(), vein.Error> = try engine.run_h2_tls(addr, move server)
+                    match res {
+                        .Ok(_) => {},
+                        .Err(_) => {},
+                    }
+                },
+                .None => { engine.close() },
+            }
+        }
+        let out: Option<T> = .None
+        if live_wait_ready(port) {
+            out = .Some(body(LiveServer { port }))
+        }
+        std.tasks.Task.cancel<(), std.tasks.NoError>(move task)
+        out
+    }
+    result
+}
+
+priv fn live_flag_set(flag: std.sync.Shared<std.sync.Mutex<u32>>) {
+    std.sync.Shared.with_mutex<u32, ()>(flag, |mut v: u32| -> () { v = 1u32 })
+}
+
+priv fn live_flag_get(flag: std.sync.Shared<std.sync.Mutex<u32>>) -> bool {
+    std.sync.Shared.with_mutex<u32, u32>(flag, |mut v: u32| -> u32 { v }) != 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Live HTTP client
+// ---------------------------------------------------------------------------
+
+/// Response of a live HTTP request made by `vein.live_request`, `vein.live_get` or
+/// `vein.live_post_json`. Mirrors `TestResponse`; `status == 0` with `error` set means the
+/// exchange could not be completed or parsed.
+pub struct LiveResponse {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    pub error: Option<str>,
+}
+
+/// Response body decoded as UTF-8, or `""` when it is not valid UTF-8.
+pub fn LiveResponse.text(r: LiveResponse) -> str {
+    std.bytes.to_str(r.body.view_of()) ?? ""
+}
+
+/// Response body decoded as JSON `T`, or `None`.
+pub fn LiveResponse.json<T: std.Json>(r: LiveResponse) -> Option<T> {
+    let raw: str = std.bytes.to_str(r.body.view_of()) ?? ""
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// First response header named `name` (ASCII case-insensitive), or `None`.
+pub fn LiveResponse.header(r: LiveResponse, name: str) -> Option<str> {
+    for pair in r.headers {
+        if pair.0.eq_ignore_ascii_case(name) { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+/// Whether the exchange completed without error and produced a `2xx` status.
+pub fn LiveResponse.ok(r: LiveResponse) -> bool {
+    r.error is .None && r.status >= 200u16 && r.status <= 299u16
+}
+
+/// Whether the exchange completed without error and produced exactly `status`.
+pub fn LiveResponse.is(r: LiveResponse, status: u16) -> bool {
+    r.error is .None && r.status == status
+}
+
+priv fn live_failed(msg: str) -> LiveResponse {
+    LiveResponse { status: 0u16, headers: [], body: [], error: .Some(msg.clone()) }
+}
+
+/// Parsed HTTP/1.1 response head.
+priv struct LiveHead {
+    status: u16,
+    headers: Vec<(str, str)>,
+    body_start: u64,
+}
+
+priv fn live_find_crlf(data: [u8], from: u64) -> Option<u64> {
+    if data.len < 2u64 || from + 2u64 > data.len { return .None }
+    let limit: u64 = data.len - 1u64
+    let i: u64 = from
+    while i < limit {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn live_find_head_end(data: [u8]) -> Option<u64> {
+    if data.len < 4u64 { return .None }
+    let limit: u64 = data.len - 3u64
+    let i: u64 = 0u64
+    while i < limit {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn live_contains_ci(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if hay.len() < needle.len() { return false }
+    let limit: u64 = hay.len() - needle.len() + 1u64
+    for i in 0..limit {
+        let matched: bool = for j in 0..needle.len() {
+            let a: u8 = hay.byte(i + j)
+            let b: u8 = needle.byte(j)
+            let al: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let bl: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if al != bl { break false }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn live_parse_status(line: str) -> Option<u16> {
+    let parts: Vec<str> = line.split(" ")
+    if parts.len() < 2u64 { return .None }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(parts[1u64].trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => if v <= 999u64 { .Some(v.to_u16()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn live_parse_head(bytes: [u8]) -> Option<LiveHead> {
+    let head_end_opt: Option<u64> = live_find_head_end(bytes)
+    let .Some(head_end) = head_end_opt else { return .None }
+    let text_opt: Option<str> = try {
+        .Some(std.bytes.to_str(bytes[0..head_end])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return .None }
+    let lines: Vec<str> = text.split("\r\n")
+    if lines.len() == 0u64 { return .None }
+    let status_opt: Option<u16> = live_parse_status(lines[0u64])
+    let .Some(status) = status_opt else { return .None }
+    let headers: Vec<(str, str)> = []
+    for i in 1u64..lines.len() {
+        let line: str = lines[i]
+        if line.len() == 0u64 { continue }
+        match try line.find(":") {
+            .Ok(colon) => {
+                let name: str = line[..colon].trim().clone()
+                let value: str = line[colon + 1u64..].trim().clone()
+                headers.push((move name, move value))
+            },
+            .Err(_) => {},
+        }
+    }
+    .Some(LiveHead { status, headers: move headers, body_start: head_end + 4u64 })
+}
+
+priv fn live_parse_hex(text: str) -> Option<u64> {
+    let t: str = text.trim()
+    if t.len() == 0u64 { return .None }
+    let value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b: u8 = t.byte(i)
+        if b == 59u8 { return .Some(value) }
+        let digit: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            return .None
+        }
+        value = (value << 4u64) | digit
+        i += 1u64
+    }
+    .Some(value)
+}
+
+priv fn live_decode_chunked(body: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0u64
+    while pos < body.len {
+        let line_end_opt: Option<u64> = live_find_crlf(body, pos)
+        let .Some(line_end) = line_end_opt else { return .None }
+        let size_text_opt: Option<str> = try {
+            .Some(std.bytes.to_str(body[pos..line_end])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(size_text) = size_text_opt else { return .None }
+        let size_opt: Option<u64> = live_parse_hex(size_text)
+        let .Some(size) = size_opt else { return .None }
+        pos = line_end + 2u64
+        if size == 0u64 { return .Some(out) }
+        if pos + size > body.len { return .None }
+        out.push_bytes(body[pos..pos + size])
+        pos += size
+        if pos + 2u64 > body.len { return .None }
+        pos += 2u64
+    }
+    .Some(out)
+}
+
+priv fn live_read_all(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut buf, 8192u64) {
+            .Ok(n) => if n == 0u64 { return true },
+            .Err(_) => return false,
+        }
+    }
+}
+
+/// Sends one HTTP/1.1 request over a fresh loopback TCP connection and reads the reply until the
+/// server closes it (`Connection: close`). `headers` are extra `(name, value)` pairs; `body` is
+/// sent with a matching `Content-Length` when non-empty. Chunked response bodies are decoded.
+pub fn live_request(srv: LiveServer, method: str, target: str, headers: Vec<(str, str)> = [], body: str = "") -> LiveResponse needs { std.sys.Net } {
+    let fd_opt: Option<std.os.Fd> = live_connect(srv.port)
+    let .Some(fd) = fd_opt else { return live_failed("connect failed") }
+    defer std.sys.Net.close_quiet(move fd)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(method)
+    out.push_str(" ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+    out.push_u64(srv.port.to_u64())
+    out.push_str("\r\nConnection: close\r\n")
+    for pair in headers {
+        out.push_str(pair.0)
+        out.push_str(": ")
+        out.push_str(pair.1)
+        out.push_str("\r\n")
+    }
+    if body.len() > 0u64 {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if body.len() > 0u64 { out.push_str(body) }
+    match try std.sys.Net.send(fd, out.view_of()) {
+        .Ok(_) => {},
+        .Err(_) => return live_failed("send failed"),
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !live_read_all(fd, mut raw) { return live_failed("recv failed") }
+    let bytes: [u8] = raw.view_of()
+    let head_opt: Option<LiveHead> = live_parse_head(bytes)
+    let .Some(head) = head_opt else { return live_failed("malformed HTTP response") }
+    let LiveHead { status, headers: response_headers, body_start } = head
+    let body_bytes: [u8] = bytes[body_start..bytes.len]
+    let chunked: bool = false
+    for pair in response_headers {
+        if pair.0.eq_ignore_ascii_case("Transfer-Encoding") && live_contains_ci(pair.1, "chunked") {
+            chunked = true
+        }
+    }
+    let decoded: Vec<u8> = []
+    if chunked {
+        let decoded_opt: Option<Vec<u8>> = live_decode_chunked(body_bytes)
+        let .Some(v) = decoded_opt else { return live_failed("malformed chunked body") }
+        decoded = move v
+    } else {
+        decoded.push_bytes(body_bytes)
+    }
+    LiveResponse { status, headers: move response_headers, body: move decoded, error: .None }
+}
+
+/// Sends a live `GET target` request to `srv`.
+pub fn live_get(srv: LiveServer, target: str) -> LiveResponse needs { std.sys.Net } {
+    live_request(srv, "GET", target)
+}
+
+/// Sends a live `POST target` request with `json` as the body (`application/json`).
+pub fn live_post_json(srv: LiveServer, target: str, json: str) -> LiveResponse needs { std.sys.Net } {
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    live_request(srv, "POST", target, headers, json)
+}
+
+// ---------------------------------------------------------------------------
+// Live SSE client
+// ---------------------------------------------------------------------------
+
+/// Live Server-Sent Events connection returned by `vein.sse_open`. Even when the server answered
+/// with a non-`200` reply (for example `401` from auth middleware), `status` and `headers` report
+/// that reply and `sse_next` immediately returns `None`.
+pub struct SseClient {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv parser: http.SseParser,
+    priv inbox: std.bytes.Bytes,
+    /// Undelivered events, stored in reverse so `pop` yields the oldest one.
+    priv pending: Vec<http.SseEvent>,
+    priv eof: bool,
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+}
+
+/// First header named `name` (ASCII case-insensitive) on an SSE handshake reply.
+pub fn SseClient.header(c: SseClient, name: str) -> Option<str> {
+    for pair in c.headers {
+        if pair.0.eq_ignore_ascii_case(name) { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn live_poll_close(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    match try std.sys.Poll.close(mut p) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+/// Opens a live SSE connection to `target` (`GET` with `Accept: text/event-stream`) and reads the
+/// response head. Returns `None` only when the connection or head exchange fails.
+pub fn sse_open(srv: LiveServer, target: str) -> Option<SseClient> needs { std.sys.Net, std.sys.Poll } {
+    let headers: Vec<(str, str)> = []
+    sse_open_with(srv, target, headers)
+}
+
+/// Like `sse_open`, with extra request headers (for example `Authorization` or `Cookie`).
+pub fn sse_open_with(srv: LiveServer, target: str, headers: Vec<(str, str)>) -> Option<SseClient> needs { std.sys.Net, std.sys.Poll } {
+    let fd_opt: Option<std.os.Fd> = live_connect(srv.port)
+    let .Some(fd) = fd_opt else { return .None }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("GET ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+    out.push_u64(srv.port.to_u64())
+    out.push_str("\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\n")
+    for pair in headers {
+        out.push_str(pair.0)
+        out.push_str(": ")
+        out.push_str(pair.1)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    match try std.sys.Net.send(fd, out.view_of()) {
+        .Ok(_) => {},
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        },
+    }
+    let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head_opt: Option<LiveHead> = live_read_sse_head(fd, mut inbox)
+    let .Some(head) = head_opt else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let LiveHead { status, headers: response_headers, body_start } = head
+    // Keep any SSE bytes that arrived in the same read as the response head.
+    let leftover: [u8] = inbox.view_of()[body_start..inbox.len()]
+    let rest: Vec<u8> = []
+    if leftover.len > 0u64 { rest.push_bytes(leftover) }
+    inbox.clear()
+    if rest.len() > 0u64 { inbox.push_bytes(rest.view_of()) }
+    let poller_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(poller) = poller_opt else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+    if reg is .Err(_) {
+        live_poll_close(mut poller)
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some(SseClient {
+        fd,
+        poller,
+        parser: http.SseParser.new(),
+        inbox: move inbox,
+        pending: [],
+        eof: false,
+        status,
+        headers: move response_headers,
+    })
+}
+
+/// Reads from `fd` until a complete HTTP response head is in `inbox`.
+priv fn live_read_sse_head(fd: std.os.Fd, mut inbox: std.bytes.Bytes) -> Option<LiveHead> needs { std.sys.Net } {
+    loop {
+        let head_opt: Option<LiveHead> = live_parse_head(inbox.view_of())
+        if head_opt is .Some(h) { return .Some(h) }
+        if inbox.len() > 65_536u64 { return .None }
+        match try std.sys.Net.recv_upto(fd, mut inbox, 4096u64) {
+            .Ok(n) => if n == 0u64 { return .None },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+/// Feeds the bytes currently in `inbox` through the SSE parser, queueing dispatched events.
+priv fn sse_pump(mut c: SseClient) -> bool {
+    if c.inbox.len() == 0u64 { return true }
+    let chunk: std.bytes.Bytes = std.mem.replace(mut c.inbox, std.bytes.Bytes.new())
+    let bytes: [u8] = chunk.view_of()
+    let at: u64 = 0u64
+    loop {
+        let step_res: Result<Option<http.SseEvent>, http.BadReply> = try c.parser.step(bytes, mut at)
+        match step_res {
+            .Ok(parsed) => match parsed {
+                .Some(ev) => c.pending.push(ev),
+                .None => break,
+            },
+            .Err(_) => return false,
+        }
+    }
+    // `pending` is a stack: reverse the batch so `pop` delivers events in arrival order.
+    if c.pending.len() > 1u64 { c.pending.reverse() }
+    true
+}
+
+/// Waits up to `timeout_ms` for the next SSE event on `c`; returns `None` on timeout, EOF, or when
+/// the handshake reply was not `200`. Comment lines (heartbeats) are skipped by the parser.
+pub fn sse_next(mut c: SseClient, timeout_ms: u64) -> Option<http.SseEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    loop {
+        if c.pending.len() > 0u64 {
+            match try c.pending.pop() {
+                .Ok(ev) => return .Some(ev),
+                .Err(_) => {},
+            }
+        }
+        if c.eof { return .None }
+        if c.inbox.len() > 0u64 {
+            if !sse_pump(mut c) { return .None }
+            continue
+        }
+        let now: u64 = std.sys.Clock.now()
+        let wait_ns: u64 = if deadline > now { deadline - now } else { 0u64 }
+        let events: Vec<std.sys.PollEvent> = []
+        match try std.sys.Poll.wait(mut c.poller, mut events, Option.Some(wait_ns)) {
+            .Ok(n) => if n == 0u64 { return .None },
+            .Err(_) => return .None,
+        }
+        match try std.sys.Net.recv_upto(c.fd, mut c.inbox, 8192u64) {
+            .Ok(n) => if n == 0u64 {
+                c.eof = true
+                return .None
+            },
+            .Err(_) => {
+                c.eof = true
+                return .None
+            },
+        }
+    }
+}
+
+/// Closes an SSE connection (poller and socket).
+pub fn sse_close(move c: SseClient) needs { std.sys.Net, std.sys.Poll } {
+    let SseClient { fd, poller, parser: _, inbox: _, pending: _, eof: _, status: _, headers: _ } = move c
+    live_poll_close(mut poller)
+    std.sys.Net.shutdown_write(fd) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+// ---------------------------------------------------------------------------
+// Live WebSocket client (wraps `http.WsConn` from pkg/http)
+// ---------------------------------------------------------------------------
+
+/// Opens a WebSocket connection to `srv` at `target`, optionally offering `protocol` and sending
+/// extra handshake `headers`. Resolves the host locally, so no DNS service is needed; cleartext
+/// `ws://` and private loopback addresses are allowed for tests.
+///
+/// A rejected upgrade comes back as `Err(http.WsConnError.Protocol(http.WsError.BadUpgrade { status, .. }))`.
+pub fn ws_dial(srv: LiveServer, target: str, protocol: Option<str> = Option.None, headers: Vec<(str, str)> = []) -> Result<http.WsConn, http.WsConnError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let url: str = srv.ws_url(target)
+    provide { http.LiteralLookup } {
+        let cfg: http.WsDialConfig = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+        let res: Result<http.WsConn, http.WsConnError> = try http.WsConn.connect(url, headers.view_of(), protocol, cfg)
+        res
+    }
+}
+
+priv fn live_ws_deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    http.read_deadline(std.sys.Clock.now(), timeout_ms)
+}
+
+/// Waits up to `timeout_ms` for the next WebSocket event (`Opened`, `Message`, `Ping`, `Pong`,
+/// `Closed`); returns `None` on timeout, EOF or protocol error.
+pub fn ws_next(mut ws: http.WsConn, timeout_ms: u64) -> Option<http.WsEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let deadline: u64 = live_ws_deadline(timeout_ms)
+    let res: Result<Option<http.WsEvent>, http.WsConnError> = try ws.next_event(deadline)
+    match res {
+        .Ok(ev) => ev,
+        .Err(_) => .None,
+    }
+}
+
+/// Waits up to `timeout_ms` for the next text message, skipping control and binary traffic.
+pub fn ws_recv_text(mut ws: http.WsConn, timeout_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let deadline: u64 = live_ws_deadline(timeout_ms)
+    loop {
+        let res: Result<Option<http.WsEvent>, http.WsConnError> = try ws.next_event(deadline)
+        match res {
+            .Ok(opt) => match opt {
+                .Some(ev) => match ev {
+                    http.WsEvent.Message(http.WsMessage.Text(text)) => return .Some(text),
+                    http.WsEvent.Closed(_) => return .None,
+                    _ => {},
+                },
+                .None => return .None,
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` for the next binary message, skipping control and text traffic.
+pub fn ws_recv_binary(mut ws: http.WsConn, timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let deadline: u64 = live_ws_deadline(timeout_ms)
+    loop {
+        let res: Result<Option<http.WsEvent>, http.WsConnError> = try ws.next_event(deadline)
+        match res {
+            .Ok(opt) => match opt {
+                .Some(ev) => match ev {
+                    http.WsEvent.Message(http.WsMessage.Binary(data)) => return .Some(data),
+                    http.WsEvent.Closed(_) => return .None,
+                    _ => {},
+                },
+                .None => return .None,
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` for the connection to close and returns `(code, reason)`:
+/// `1005` when the peer's close frame carried no status, `1006` on an abnormal EOF.
+pub fn ws_recv_close(mut ws: http.WsConn, timeout_ms: u64) -> Option<(u16, str)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let deadline: u64 = live_ws_deadline(timeout_ms)
+    loop {
+        let res: Result<Option<http.WsEvent>, http.WsConnError> = try ws.next_event(deadline)
+        match res {
+            .Ok(opt) => match opt {
+                .Some(ev) => match ev {
+                    http.WsEvent.Closed(closed) => match closed {
+                        http.WsClosed.Clean(http.WsClose.Status { code, reason }) => return .Some((code, reason)),
+                        http.WsClosed.Clean(http.WsClose.NoStatus) => return .Some((1005u16, "")),
+                        http.WsClosed.Abnormal => return .Some((1006u16, "")),
+                    },
+                    _ => {},
+                },
+                .None => return .None,
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+/// Sends one masked text message; `false` when the connection is no longer open.
+pub fn ws_send_text(mut ws: http.WsConn, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let deadline: u64 = live_ws_deadline(2_000u64)
+    match try ws.send_text(text, deadline) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Sends one masked binary message; `false` when the connection is no longer open.
+pub fn ws_send_binary(mut ws: http.WsConn, data: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let deadline: u64 = live_ws_deadline(2_000u64)
+    match try ws.send_binary(data, deadline) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Sends one masked ping control frame; `false` when the connection is no longer open.
+pub fn ws_send_ping(mut ws: http.WsConn, data: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let deadline: u64 = live_ws_deadline(2_000u64)
+    match try ws.send_ping(data, deadline) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Runs the closing handshake with `code`/`reason` (falling back to a normal `1000` close when
+/// the code/reason cannot be sent) and closes the socket.
+pub fn ws_close(move ws: http.WsConn, code: u16, reason: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let chosen: http.WsClose = match try http.WsClose.try_new(code, reason) {
+        .Ok(c) => c,
+        .Err(_) => http.WsClose.normal(),
+    }
+    http.WsConn.close(move ws, chosen, 1_000u64)
+}
+
+
+

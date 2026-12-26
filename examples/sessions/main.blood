@@ -1,0 +1,127 @@
+namespace vein.examples.sessions
+
+// Cookie sessions: `POST /login` checks credentials, creates a session in the engine's shared
+// store and sets an HttpOnly `sid` cookie; `require_session` middleware guards the `/account`
+// group; `POST /account/logout` deletes the session and expires the cookie.
+//
+// Run from the workspace root with `blood run examples/sessions/main.blood` (PORT overrides :8080), then:
+//   curl -i -c cookies.txt -X POST http://localhost:8080/login \
+//        -H 'Content-Type: application/json' -d '{"username":"ada","password":"lovelace"}'
+//   curl -b cookies.txt http://localhost:8080/account/me
+//   curl -b cookies.txt -X POST http://localhost:8080/account/logout
+//
+// Sessions live in the engine's in-memory store, so they are lost on restart and shared by every
+// request handled by the same engine.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LoginRequest {
+    pub username: str,
+    pub password: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SessionUser {
+    pub user: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LoginReply {
+    pub user: str,
+    pub session: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ErrorBody {
+    pub error: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Goodbye {
+    pub message: str,
+}
+
+const SESSION_COOKIE: str = "sid"
+const SESSION_TTL_SECS: u64 = 3600u64
+
+priv fn password_for(username: str) -> str {
+    if username == "ada" { "lovelace" } else if username == "admin" { "s3cret" } else { "" }
+}
+
+/// Middleware: resolves the `sid` cookie to a stored session and sets `"user"` and `"session"`
+/// context keys, or answers `401`.
+pub fn require_session(mut c: vein.Context) {
+    let sid_opt: Option<str> = c.cookie(SESSION_COOKIE)
+    let .Some(sid) = sid_opt else {
+        c.abort_with_json(401u16, ErrorBody { error: "login required" })
+        return
+    }
+    let user_opt: Option<SessionUser> = c.store_get<SessionUser>("session/$sid")
+    let .Some(session) = user_opt else {
+        c.abort_with_json(401u16, ErrorBody { error: "unknown session" })
+        return
+    }
+    c.set("user", session.user)
+    c.set("session", sid)
+    c.next()
+}
+
+/// `POST /login` with `{"username": "...", "password": "..."}` creates a session and sets the
+/// `sid` cookie.
+pub fn login(mut c: vein.Context) {
+    let .Some(input) = c.bind_json<LoginRequest>() else { return }
+    let expected: str = password_for(input.username)
+    if expected.len() == 0u64 || !(input.password == expected) {
+        c.abort_with_json(401u16, ErrorBody { error: "invalid credentials" })
+        return
+    }
+    let seq: u64 = (c.store_get<u64>("session_seq") ?? 0u64) + 1u64
+    c.store_set("session_seq", seq)
+    let sid: str = ""
+    sid.push("sid-")
+    sid.push_u64(seq)
+    c.store_set("session/$sid", SessionUser { user: input.username.clone() })
+    c.set_cookie(SESSION_COOKIE, sid, SESSION_TTL_SECS)
+    c.json(200u16, LoginReply { user: input.username.clone(), session: sid })
+}
+
+/// The current session's user (`require_session` has already validated the cookie).
+pub fn me(mut c: vein.Context) {
+    let user: str = c.must_get("user")
+    c.json(200u16, SessionUser { user })
+}
+
+/// Deletes the session from the store and sends an expired `Set-Cookie` header.
+pub fn logout(mut c: vein.Context) {
+    let sid: str = c.must_get("session")
+    c.store_delete("session/$sid")
+    c.header_add("Set-Cookie", "sid=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax")
+    c.json(200u16, Goodbye { message: "logged out" })
+}
+
+pub fn app() -> vein.Engine {
+    let e = vein.new()
+    e.use(vein.logger)
+    e.post("/login", login)
+    e.group("/account") { mut g =>
+        g.use(require_session)
+        g.get("/me", me)
+        g.post("/logout", logout)
+    }
+    e
+}
+
+pub fn main() -> u8 {
+    let e = app()
+    provide { std.sys.Host } {
+        let port: str = std.sys.Env.var("PORT") ?? ":8080"
+        let result: Result<(), vein.Error> = try vein.run(move e, port)
+        match result {
+            .Ok(_) => 0,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("vein sessions: $err")
+                1
+            },
+        }
+    }
+}
+

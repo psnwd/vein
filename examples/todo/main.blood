@@ -1,0 +1,161 @@
+namespace vein.examples.todo
+
+// A small JSON REST API backed by the engine's shared state store.
+//
+// Run with `blood run examples/todo/main.blood` (or `blood run vein.examples.todo.main`) from the
+// workspace root:
+//   curl http://localhost:8080/todos
+//   curl -X POST http://localhost:8080/todos -H 'Content-Type: application/json' -d '{"title":"write docs"}'
+//   curl http://localhost:8080/todos/1
+//   curl -X PATCH http://localhost:8080/todos/1 -H 'Content-Type: application/json' -d '{"done":true}'
+//   curl -X DELETE http://localhost:8080/todos/1
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Todo {
+    pub id: u64,
+    pub title: str,
+    pub done: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TodoList {
+    pub items: Vec<Todo>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct NewTodo {
+    pub title: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TodoUpdate {
+    pub title: Option<str> = .None,
+    pub done: Option<bool> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ErrorBody {
+    pub error: str,
+}
+
+fn load(c: vein.Context) -> TodoList {
+    c.store_get_or("todos", move TodoList { items: [] })
+}
+
+fn parse_id(text: str) -> Option<u64> {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(text.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    parsed
+}
+
+pub fn list_todos(mut c: vein.Context) {
+    c.json(200u16, load(c))
+}
+
+pub fn create_todo(mut c: vein.Context) {
+    let .Some(input) = c.bind_json<NewTodo>() else { return }
+    let title: str = input.title.trim().clone()
+    if title.len() == 0u64 {
+        c.abort_with_json(422u16, ErrorBody { error: "title is required" })
+        return
+    }
+    let todos: TodoList = load(c)
+    let todo: Todo = Todo { id: todos.items.len() + 1u64, title, done: false }
+    todos.items.push(todo.clone())
+    c.store_set("todos", todos)
+    c.json(201u16, todo)
+}
+
+pub fn get_todo(mut c: vein.Context) {
+    let .Some(id) = parse_id(c.param("id")) else {
+        c.abort_with_json(400u16, ErrorBody { error: "invalid id" })
+        return
+    }
+    let todos: TodoList = load(c)
+    for item in todos.items {
+        if item.id == id {
+            c.json(200u16, item.clone())
+            return
+        }
+    }
+    c.abort_with_json(404u16, ErrorBody { error: "todo not found" })
+}
+
+pub fn update_todo(mut c: vein.Context) {
+    let .Some(id) = parse_id(c.param("id")) else {
+        c.abort_with_json(400u16, ErrorBody { error: "invalid id" })
+        return
+    }
+    let .Some(update) = c.bind_json<TodoUpdate>() else { return }
+    let todos: TodoList = load(c)
+    for item in mut todos.items {
+        if item.id == id {
+            if update.title is .Some(title) {
+                if title.trim().len() == 0u64 {
+                    c.abort_with_json(422u16, ErrorBody { error: "title must not be empty" })
+                    return
+                }
+                item.title = title.trim().clone()
+            }
+            if update.done is .Some(done) {
+                item.done = done
+            }
+            let updated: Todo = item.clone()
+            c.store_set("todos", todos)
+            c.json(200u16, updated)
+            return
+        }
+    }
+    c.abort_with_json(404u16, ErrorBody { error: "todo not found" })
+}
+
+pub fn delete_todo(mut c: vein.Context) {
+    let .Some(id) = parse_id(c.param("id")) else {
+        c.abort_with_json(400u16, ErrorBody { error: "invalid id" })
+        return
+    }
+    let todos: TodoList = load(c)
+    let kept: Vec<Todo> = []
+    let removed: bool = false
+    for item in todos.items {
+        if item.id == id {
+            removed = true
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    if !removed {
+        c.abort_with_json(404u16, ErrorBody { error: "todo not found" })
+        return
+    }
+    c.store_set("todos", TodoList { items: move kept })
+    c.no_content()
+}
+
+pub fn main() -> u8 {
+    let e = vein.new()
+    e.use(vein.logger)
+    e.group("/todos") { mut g =>
+        g.get("", list_todos)
+        g.post("", create_todo)
+        g.get("/:id", get_todo)
+        g.patch("/:id", update_todo)
+        g.delete("/:id", delete_todo)
+    }
+    provide { std.sys.Host } {
+        let port: str = std.sys.Env.var("PORT") ?? ":8080"
+        let result: Result<(), vein.Error> = try vein.run(move e, port)
+        match result {
+            .Ok(_) => 0,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("vein todo: $err")
+                1
+            },
+        }
+    }
+}
+

@@ -1,0 +1,498 @@
+/// Routing extras: host-scoped routes (`Engine.host`), named routes and URL building
+/// (`Engine.get_named`, `Engine.url`, `Engine.url_with`), typed / regex path parameters
+/// (`:id<u64>`, `:slug<re:[a-z0-9-]+>`), route metadata (`RouteInfo`, `Engine.route_info`), and
+/// mounting a sub-`Engine` under a prefix (`Engine.mount`).
+namespace vein
+
+/// Host pattern of a route (`""` = no host restriction), read from the route's config snapshot.
+priv fn route_host(r: Route) -> str {
+    match r.config.get_view(HOST_CFG_KEY) {
+        .Some(h) => h.to_owned(),
+        .None => { let empty: str = ""; empty },
+    }
+}
+
+/// Strips a port from a `Host` header value and lowercases it (`Example.com:8080` -> `example.com`).
+priv fn normalize_host(raw: str) -> str {
+    let text: str = raw.trim().clone()
+    if text.starts_with("[") {
+        let close: Option<u64> = try {
+            .Some(text.find("]")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        match close {
+            .Some(at) => return std.text.ascii_lower_str(text[..at + 1u64].clone()),
+            .None => {},
+        }
+    }
+    let cut: u64 = match try text.find(":") {
+        .Ok(v) => v,
+        .Err(_) => text.len(),
+    }
+    std.text.ascii_lower_str(text[..cut].clone())
+}
+
+/// Whether request host `host` (already normalized) satisfies pattern `pattern`.
+/// Supported patterns: `""` or `"*"` (any host), an exact host (`api.example.com`, compared
+/// case-insensitively), or a leading wildcard (`*.example.com`, matching any subdomain).
+pub fn host_matches(pattern: str, host: str) -> bool {
+    let p: str = normalize_host(pattern)
+    if p.len() == 0u64 || p == "*" { return true }
+    let h: str = normalize_host(host)
+    if h.len() == 0u64 { return false }
+    if p.starts_with("*.") {
+        let suffix: str = p[1..].clone()
+        if h.ends_with(suffix) && h.len() > suffix.len() {
+            return true
+        }
+        return false
+    }
+    h == p
+}
+
+/// Restricts routes registered inside `f` to requests whose `Host` matches `pattern`
+/// (`api.example.com`, `*.example.com`, or `*` for any host). Nested host blocks and groups
+/// compose; the previous host restriction is restored when the block exits.
+///
+///     e.host("admin.example.com") { mut h =>
+///         h.get("/stats", stats)
+///     }
+///
+/// Host matching filters requests after normal path matching: a request with another `Host`
+/// gets the `404` response (engine middleware still runs). Because `pkg/http`'s router keys
+/// routes by method and pattern only, two host-scoped routes with the same method and path
+/// still conflict at startup; vary the paths or mount one under a prefix.
+pub fn Engine.host(mut e: Engine, pattern: str, f: (mut Engine) -> ()) {
+    let prev: Option<str> = e.cfg.get_cloned(HOST_CFG_KEY)
+    e.cfg.insert(HOST_CFG_KEY.clone(), pattern.clone())
+    f(mut e)
+    match prev {
+        .Some(v) => { e.cfg.insert(HOST_CFG_KEY.clone(), v) },
+        .None => { let _ = e.cfg.remove(HOST_CFG_KEY) },
+    }
+}
+
+/// Whether `value` satisfies a parameter constraint: named types (`int`, `uint`, `uuid`,
+/// `alpha`, `alnum`, `slug`) or a regular expression written `re:<pattern>` (whole-value match).
+pub fn constraint_matches(constraint: str, value: str) -> bool {
+    if constraint == "int" {
+        let text: str = value.clone()
+        let digits: str = if text.starts_with("-") || text.starts_with("+") { text[1..].clone() } else { text.clone() }
+        if digits.len() == 0u64 || !all_digits(digits) { return false }
+        if text.starts_with("+") { return false }
+        try {
+            let _ = std.num.parse_i64(text)?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+            std.Overflow { .. } => false,
+        }
+    } else if constraint == "uint" || constraint == "u64" {
+        if value.len() == 0u64 || !all_digits(value) { return false }
+        try {
+            let _ = std.num.parse_u64(value)?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+            std.Overflow { .. } => false,
+        }
+    } else if constraint == "uuid" {
+        is_uuid(value)
+    } else if constraint == "alpha" {
+        value.len() > 0u64 && all_of_kind(value, .Alpha)
+    } else if constraint == "alnum" {
+        value.len() > 0u64 && all_of_kind(value, .Alnum)
+    } else if constraint == "slug" {
+        value.len() > 0u64 && all_of_kind(value, .Slug)
+    } else if constraint.starts_with("re:") {
+        let pattern: str = constraint[3..].clone()
+        if pattern.len() == 0u64 { return false }
+        match try regex.Matcher.compile(pattern, regex.CompileOptions {}) {
+            .Ok(m) => m.matches(value),
+            .Err(_) => false,
+        }
+    } else {
+        false
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum CharKind {
+    Alpha,
+    Alnum,
+    Slug,
+}
+
+priv fn all_digits(text: str) -> bool {
+    if text.len() == 0u64 { return false }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn all_of_kind(text: str, kind: CharKind) -> bool {
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        let alpha: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let digit: bool = b >= '0' && b <= '9'
+        let ok: bool = match kind {
+            .Alpha => alpha,
+            .Alnum => alpha || digit,
+            .Slug => alpha || digit || b == '_' || b == '-',
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_hex_char(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_uuid(text: str) -> bool {
+    if text.len() != 36u64 { return false }
+    for i in 0..36u64 {
+        let b: u8 = text.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != '-' { return false }
+        } else if !is_hex_char(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the matched route `r` accepts this request: its `Host` restriction (if any) matches
+/// the request's `Host` header and every typed / regex path parameter matches its constraint.
+/// A failing request is treated as unmatched (`404`), so constraints filter matches rather than
+/// choosing between routes.
+pub fn route_accepts_request(r: Route, req: http.Request) -> bool {
+    let pattern: str = route_host(r)
+    if pattern.len() > 0u64 {
+        let host: str = req.header("Host") ?? ""
+        if !host_matches(pattern, host) { return false }
+    }
+    if r.constraints.len() == 0u64 { return true }
+    for i in 0..r.params.len() {
+        let name: str = r.params[i].clone()
+        let c: str = ""
+        for pair in r.constraints {
+            if pair.0 == name { c = pair.1.clone() }
+        }
+        if c.len() == 0u64 { continue }
+        let raw_res: Option<str> = req.param(i)
+        let .Some(raw) = raw_res else { return false }
+        let decoded: str = decode_segment(raw)
+        if !constraint_matches(c, decoded) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Named routes and URL building
+// ---------------------------------------------------------------------------
+
+priv fn name_last_route(mut e: Engine, name: str) {
+    let n: u64 = e.route_table.len()
+    if n > 0u64 {
+        e.route_table[n - 1u64].name = name.clone()
+    }
+}
+
+/// Registers a named route for `method` (e.g. `"GET"`) with handler chain `hs`.
+pub fn Engine.route_named(mut e: Engine, method: str, name: str, path: str, hs: [fn(mut Context) -> ()]) {
+    e.handle(method, path, hs)
+    name_last_route(mut e, name)
+}
+
+/// Named form of `Engine.get`; the route can be turned into a URL with `Engine.url` /
+/// `Engine.url_with`.
+pub fn Engine.get_named(mut e: Engine, name: str, path: str, h: fn(mut Context) -> ()) {
+    e.get(path, h)
+    name_last_route(mut e, name)
+}
+
+/// Named form of `Engine.post`.
+pub fn Engine.post_named(mut e: Engine, name: str, path: str, h: fn(mut Context) -> ()) {
+    e.post(path, h)
+    name_last_route(mut e, name)
+}
+
+/// Named form of `Engine.put`.
+pub fn Engine.put_named(mut e: Engine, name: str, path: str, h: fn(mut Context) -> ()) {
+    e.put(path, h)
+    name_last_route(mut e, name)
+}
+
+/// Named form of `Engine.patch`.
+pub fn Engine.patch_named(mut e: Engine, name: str, path: str, h: fn(mut Context) -> ()) {
+    e.patch(path, h)
+    name_last_route(mut e, name)
+}
+
+/// Named form of `Engine.delete`.
+pub fn Engine.delete_named(mut e: Engine, name: str, path: str, h: fn(mut Context) -> ()) {
+    e.delete(path, h)
+    name_last_route(mut e, name)
+}
+
+/// Named form of `Engine.head`.
+pub fn Engine.head_named(mut e: Engine, name: str, path: str, h: fn(mut Context) -> ()) {
+    e.head(path, h)
+    name_last_route(mut e, name)
+}
+
+/// Named form of `Engine.options`.
+pub fn Engine.options_named(mut e: Engine, name: str, path: str, h: fn(mut Context) -> ()) {
+    e.options(path, h)
+    name_last_route(mut e, name)
+}
+
+/// Named form of `Engine.any` (every method shares the path; the name resolves to it once).
+pub fn Engine.any_named(mut e: Engine, name: str, path: str, h: fn(mut Context) -> ()) {
+    e.any(path, h)
+    for i in 1u64..=9u64 {
+        let n: u64 = e.route_table.len()
+        if n >= i { e.route_table[n - i].name = name.clone() }
+    }
+}
+
+/// Sets the summary shown by `Engine.route_info` / `Engine.route_list` for every route named
+/// `name` (the most recent registration of a name wins in `Engine.url`).
+pub fn Engine.describe_route(mut e: Engine, name: str, summary: str) {
+    for i in 0..e.route_table.len() {
+        if e.route_table[i].name == name {
+            e.route_table[i].summary = summary.clone()
+        }
+    }
+}
+
+priv fn route_info_of(r: Route) -> RouteInfo {
+    let kind_name: str = match r.kind {
+        .Reply => "reply",
+        .Sse => "sse",
+        .Upgrade => "websocket",
+    }
+    RouteInfo {
+        method: http.method_name(r.method),
+        path: r.path.clone(),
+        kind: kind_name,
+        name: r.name.clone(),
+        host: route_host(r),
+        summary: r.summary.clone(),
+        params: r.params.clone(),
+        constraints: r.constraints.clone(),
+    }
+}
+
+/// Metadata for the most recently registered route with `name`, or `None`.
+pub fn Engine.route_info(e: Engine, name: str) -> Option<RouteInfo> {
+    let n: u64 = e.route_table.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if e.route_table[i].name == name {
+            return .Some(route_info_of(e.route_table[i]))
+        }
+    }
+    .None
+}
+
+/// Finds the most recently registered route named `name`.
+priv fn find_named_route(e: Engine, name: str) -> Option<Route> {
+    let n: u64 = e.route_table.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if e.route_table[i].name == name {
+            return .Some(e.route_table[i].clone())
+        }
+    }
+    .None
+}
+
+/// Percent-encodes one path parameter value. When `keep_slash` is true (`*wildcard` values),
+/// `/` separators are kept and each segment is encoded separately.
+priv fn encode_path_param(value: str, keep_slash: bool) -> str {
+    let out: str = ""
+    if !keep_slash {
+        std.url.encode_component(mut out, value)
+        return out
+    }
+    let first: bool = true
+    for seg in value.split("/") {
+        if !first { out.push("/") }
+        first = false
+        std.url.encode_component(mut out, seg)
+    }
+    out
+}
+
+/// Builds the URL path for route `r` from `params`. Path parameters are consumed by name; the
+/// rest become a percent-encoded query string in the order given. Returns `None` when a required
+/// parameter is missing, when a value fails its typed / regex constraint, or when the route has
+/// duplicate parameter names.
+priv fn build_url(r: Route, params: [(str, str)]) -> Option<str> {
+    let used: Vec<bool> = Vec.filled<bool>(params.len(), false)
+    let out: str = ""
+    let path: str = r.path.clone()
+    if path == "/" || path.len() == 0u64 {
+        out.push("/")
+    } else {
+        let seen: Set<str> = Set.new()
+        for seg in path.split("/") {
+            if seg.len() == 0u64 { continue }
+            match param_segment(seg) {
+                .Some((pname, constraint)) => {
+                    if seen.contains(pname.clone()) { return .None }
+                    seen.insert(pname.clone())
+                    let found_at: Option<u64> = match param_at(params, pname, used) {
+                        .Some(v) => .Some(v),
+                        .None => .None,
+                    }
+                    let .Some(pi) = found_at else { return .None }
+                    let value: str = params[pi].1.clone()
+                    if constraint.len() > 0u64 && !constraint_matches(constraint, value) {
+                        return .None
+                    }
+                    if value.len() == 0u64 && constraint.len() > 0u64 { return .None }
+                    used[pi] = true
+                    out.push("/")
+                    out.push(encode_path_param(value, seg.byte(0) == '*'))
+                },
+                .None => {
+                    out.push("/")
+                    out.push(seg)
+                },
+            }
+        }
+    }
+    let query: str = ""
+    for i in 0..params.len() {
+        if used[i] { continue }
+        if query.len() == 0u64 { query.push("?") } else { query.push("&") }
+        std.url.encode_component(mut query, params[i].0.clone())
+        query.push("=")
+        std.url.encode_component(mut query, params[i].1.clone())
+    }
+    out.push(query)
+    .Some(out)
+}
+
+priv fn param_at(params: [(str, str)], name: str, used: Vec<bool>) -> Option<u64> {
+    for i in 0..params.len() {
+        if !used[i] && params[i].0 == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Builds the URL path of the named route (most recent registration) with no parameters. Use it
+/// for static routes; routes with required parameters return `None` (use `url_with`).
+pub fn Engine.url(e: Engine, name: str) -> Option<str> {
+    let empty: [(str, str)] = []
+    e.url_with(name, empty)
+}
+
+/// Validates named-route metadata: every non-empty `Route.name` must be unique across the
+/// engine (mounting a sub-engine can introduce collisions). Returns `Err("duplicate route
+/// name: <name>")` for the first duplicate, or `Ok(())` when names are unique. Call at startup
+/// before building URLs with `Engine.url` / `Engine.url_with` from route descriptors.
+pub fn Engine.validate_named_routes(e: Engine) -> Result<(), str> {
+    let seen: Set<str> = Set.new()
+    for r in e.route_table {
+        if r.name.len() == 0u64 { continue }
+        if seen.contains(r.name) {
+            let msg: str = "duplicate route name: "
+            msg.push(r.name)
+            return .Err(msg)
+        }
+        seen.insert(r.name.clone())
+    }
+    .Ok(())
+}
+
+/// Builds the URL path of the named route, substituting `:param` and `*wildcard` segments from
+/// `params` (validating typed / regex constraints and percent-encoding values) and appending any
+/// remaining pairs as a query string:
+///
+///     e.get_named("user.show", "/users/:id<u64>", show_user)
+///     let u: Option<str> = e.url_with("user.show", [("id", "42"), ("tab", "posts")])
+///     // -> Some("/users/42?tab=posts")
+///
+/// Returns `None` when the name is unknown, a parameter is missing, or a value does not satisfy
+/// its constraint.
+pub fn Engine.url_with(e: Engine, name: str, params: [(str, str)]) -> Option<str> {
+    let r: Option<Route> = find_named_route(e, name)
+    match r {
+        .Some(route) => build_url(route, params),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mounting a sub-Engine
+// ---------------------------------------------------------------------------
+
+/// Mounts every route of `sub` under `prefix` (Gin's `r.Group` + route copy / Axum's `nest`).
+///
+///     let api = vein.new()
+///     api.get("/users/:id", get_user)
+///     e.mount("/api/v1", move api)
+///     // -> GET /api/v1/users/:id
+///
+/// The parent's current middleware stack is prepended to each mounted route's chain, the
+/// parent's current host restriction applies to routes without their own, and the parent's
+/// current config is merged with (and overridden by) each route's registration-time config.
+/// Mounted routes keep their names, summaries, constraints, WebSocket handlers and static file
+/// mappings. `sub` is consumed; its own 404/405 handlers and server settings are not copied.
+pub fn Engine.mount(mut e: Engine, prefix: str, move sub: Engine) {
+    let base: str = join_paths(e.prefix, prefix)
+    for i in 0..sub.route_table.len() {
+        let r_path: str = sub.route_table[i].path.clone()
+        let full: str = join_paths(base, r_path)
+        let handlers: Vec<fn(mut Context) -> ()> = []
+        for mw in e.middleware { handlers.push(mw) }
+        for h in sub.route_table[i].handlers { handlers.push(h) }
+        let config: Map<str, str> = e.cfg.clone()
+        for pair in sub.route_table[i].config.keys_view() {
+            match sub.route_table[i].config.get_view(pair) {
+                .Some(v) => { config.insert(pair.clone(), v.to_owned()) },
+                .None => {},
+            }
+        }
+        let static_prefix: str = if sub.route_table[i].static_root is .Some(_) {
+            let sp: str = sub.route_table[i].static_prefix.clone()
+            if sp.len() > 0u64 {
+                join_paths(base, sp)
+            } else if base == "/" {
+                ""
+            } else {
+                base.clone()
+            }
+        } else {
+            sub.route_table[i].static_prefix.clone()
+        }
+        let nr: Route = Route {
+            method: sub.route_table[i].method,
+            path: full.clone(),
+            router_path: to_router_pattern(full),
+            params: parse_param_names(full),
+            handlers: move handlers,
+            kind: sub.route_table[i].kind,
+            ws_handler: sub.route_table[i].ws_handler,
+            ws_protocol: sub.route_table[i].ws_protocol.clone(),
+            config: move config,
+            static_root: sub.route_table[i].static_root.clone(),
+            static_prefix,
+            static_raw: sub.route_table[i].static_raw.clone(),
+            name: sub.route_table[i].name.clone(),
+            summary: sub.route_table[i].summary.clone(),
+            constraints: parse_param_constraints(full),
+        }
+        e.route_table.push(move nr)
+    }
+    drop_engine(move sub)
+}

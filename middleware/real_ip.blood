@@ -1,0 +1,195 @@
+/// Trusted-proxy-aware client IP resolution (`real_client_ip`).
+namespace vein
+
+/// Config key holding the comma-separated trusted proxy addresses / CIDRs set by
+/// `Engine.set_trusted_proxies`.
+pub const TRUSTED_PROXIES_CONFIG: str = "vein.trusted_proxies"
+
+/// Sets the proxies whose `X-Forwarded-For` / `X-Real-IP` headers are trusted when resolving
+/// `Context.real_client_ip`: a comma-separated list of IP addresses (`10.0.0.1`, `::1`) and
+/// CIDR ranges (`10.0.0.0/8`, `127.0.0.0/8`), or `"*"` to trust every hop. Inside a group block
+/// the setting is scoped to that group (snapshotted per route like other config).
+///
+/// With trusted proxies configured, `real_client_ip` walks `X-Forwarded-For` from right to left
+/// and returns the first address that is not a trusted proxy (so a client-spoofed leftmost entry
+/// cannot override the address added by your proxy). `Context.client_ip()` keeps its historical
+/// header-only behavior.
+///
+///     e.set_trusted_proxies("127.0.0.1,10.0.0.0/8")
+pub fn Engine.set_trusted_proxies(mut e: Engine, spec: str) {
+    e.set_config(TRUSTED_PROXIES_CONFIG, spec)
+}
+
+/// Alias for `Engine.set_trusted_proxies`.
+pub fn Engine.trusted_proxies(mut e: Engine, spec: str) {
+    e.set_trusted_proxies(spec)
+}
+
+/// The resolved client address. **Without `Engine.set_trusted_proxies` this returns `""`**
+/// (unknown): forwarding headers are client-controlled, so trusting them by default would let
+/// any caller pick their own rate-limit bucket or log identity. With trusted proxies configured
+/// it walks `X-Forwarded-For` from right to left as described on
+/// `Engine.set_trusted_proxies` (falling back to `X-Real-IP` when `X-Forwarded-For` is absent).
+///
+/// Note: `pkg/http`'s buffered request does not expose the TCP peer address, so this resolver
+/// works from headers only; configure `set_trusted_proxies` only when the service sits behind
+/// proxies that overwrite/append `X-Forwarded-For` and cannot be reached directly by untrusted
+/// clients (otherwise a direct client can still spoof the header). When no address can be
+/// resolved, `Engine.rate_limit` keys all such requests under one `"unknown"` bucket instead of
+/// giving spoofed headers their own buckets.
+pub fn Context.real_client_ip(c: Context) -> str {
+    let spec: str = match c.config(TRUSTED_PROXIES_CONFIG) {
+        .Some(v) => v,
+        .None => "",
+    }
+    if spec.trim().len() == 0u64 {
+        return ""
+    }
+    let xff: str = c.get_header("X-Forwarded-For").trim().clone()
+    if xff.len() == 0u64 {
+        return c.get_header("X-Real-IP").trim().clone()
+    }
+    let entries: Vec<str> = []
+    for part in xff.split(",") {
+        let p: str = part.trim().clone()
+        if p.len() > 0u64 { entries.push(move p) }
+    }
+    if entries.len() == 0u64 {
+        return c.get_header("X-Real-IP").trim().clone()
+    }
+    let i: u64 = entries.len()
+    loop {
+        if i == 0u64 { break }
+        i -= 1u64
+        let candidate: str = entries[i].clone()
+        if !real_ip_is_trusted(candidate, spec) {
+            return candidate
+        }
+    }
+    entries[0u64].clone()
+}
+
+/// Whether `addr` matches any entry in the comma-separated trusted proxy `spec`.
+pub fn real_ip_is_trusted(addr: str, spec: str) -> bool {
+    for part in spec.split(",") {
+        let rule: str = part.trim().clone()
+        if rule.len() == 0u64 { continue }
+        if real_ip_matches_rule(addr, rule) { return true }
+    }
+    false
+}
+
+priv fn real_ip_matches_rule(addr: str, rule: str) -> bool {
+    if rule == "*" { return true }
+    let slash: Option<u64> = try {
+        .Some(rule.find("/")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    match slash {
+        .Some(at) => {
+            let net_text: str = rule[..at].trim()
+            let prefix_text: str = rule[at + 1u64..].trim()
+            let prefix: u64 = std.num.parse_u64(prefix_text) ?? 999u64
+            real_ip_cidr_match(addr, net_text, prefix)
+        },
+        .None => {
+            let .Some(want) = real_ip_canonical(rule) else { return false }
+            let .Some(got) = real_ip_canonical(addr) else { return false }
+            real_ip_eq(want, got)
+        },
+    }
+}
+
+priv fn real_ip_eq(a: http.Ip, b: http.Ip) -> bool {
+    match (a, b) {
+        (.V4 { addr: x }, .V4 { addr: y }) => x == y,
+        (.V6 { hi: ahi, lo: alo }, .V6 { hi: bhi, lo: blo }) => ahi == bhi && alo == blo,
+        _ => false,
+    }
+}
+
+priv fn real_ip_cidr_match(addr: str, net_text: str, prefix: u64) -> bool {
+    let .Some(want) = http.parse_ip(net_text.trim()) else { return false }
+    let .Some(got_raw) = real_ip_canonical(addr) else { return false }
+    let got: http.Ip = real_ip_normalize(got_raw)
+    let net: http.Ip = real_ip_normalize(want)
+    match (got, net) {
+        (.V4 { addr: a }, .V4 { addr: b }) => {
+            if prefix > 32u64 { return false }
+            if prefix == 0u64 { return true }
+            if prefix == 32u64 { return a == b }
+            let shift: u32 = (32u64 - prefix).to_u32()
+            (a >> shift) == (b >> shift)
+        },
+        (.V6 { hi: ahi, lo: alo }, .V6 { hi: bhi, lo: blo }) => {
+            if prefix > 128u64 { return false }
+            if prefix == 0u64 { return true }
+            if prefix <= 64u64 {
+                if prefix == 64u64 { return ahi == bhi }
+                let shift: u32 = (64u64 - prefix).to_u32()
+                return (ahi >> shift) == (bhi >> shift)
+            }
+            if ahi != bhi { return false }
+            let rest: u64 = prefix - 64u64
+            if rest == 64u64 { return alo == blo }
+            let shift2: u32 = (64u64 - rest).to_u32()
+            (alo >> shift2) == (blo >> shift2)
+        },
+        _ => false,
+    }
+}
+
+/// Parses `addr` (bare IP, `[IPv6]:port`, or `IPv4:port`) into `http.Ip`.
+priv fn real_ip_canonical(addr: str) -> Option<http.Ip> {
+    let text: str = addr.trim()
+    if text.len() == 0u64 { return .None }
+    match http.parse_ip(text) {
+        .Some(ip) => return .Some(real_ip_normalize(ip)),
+        .None => {},
+    }
+    let bare: str = real_ip_strip_port(text)
+    if bare.len() == 0u64 || bare == text { return .None }
+    match http.parse_ip(bare) {
+        .Some(ip) => .Some(real_ip_normalize(ip)),
+        .None => .None,
+    }
+}
+
+/// Strips a port from `[IPv6]:port` or `IPv4:port`; returns `text` unchanged otherwise.
+priv fn real_ip_strip_port(text: str) -> str {
+    if text.starts_with("[") {
+        let close: Option<u64> = try {
+            .Some(text.find("]")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        match close {
+            .Some(at) if at > 1u64 => return text[1u64..at].trim().clone(),
+            _ => return text.clone(),
+        }
+    }
+    let first: Option<u64> = try {
+        .Some(text.find(":")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let .Some(colon) = first else { return text.clone() }
+    let second: Option<u64> = try {
+        .Some(text.find_from(":", colon + 1u64)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if second is .Some(_) { return text.clone() }
+    text[..colon].trim().clone()
+}
+
+/// Maps IPv4-embedded IPv6 addresses (`::ffff:127.0.0.1`) to their IPv4 form.
+priv fn real_ip_normalize(ip: http.Ip) -> http.Ip {
+    match ip {
+        .V6 { hi, lo } if hi == 0u64 && ((lo >> 32u32) & 0xffffu64) == 0xffffu64 => {
+            .V4 { addr: (lo & 0xffff_ffffu64).to_u32() }
+        },
+        _ => ip,
+    }
+}

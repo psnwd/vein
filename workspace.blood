@@ -1,0 +1,8 @@
+/// The `vein` workspace: the framework package at this root plus the runnable `examples`
+/// member. Kept here so a checkout of the `vein` repository alone can run `blood test`.
+Workspace {
+    members: [".", "examples"]
+    grants: [
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

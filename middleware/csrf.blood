@@ -1,0 +1,127 @@
+/// CSRF protection middleware using the double-submit cookie pattern.
+namespace vein
+
+/// Config key holding the JSON `CsrfConfig` for `csrf_guard`.
+pub const CSRF_CONFIG: str = "vein.csrf"
+
+/// Configuration for `Engine.csrf_with`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CsrfConfig {
+    /// Name of the cookie holding the CSRF token (default `csrf_token`).
+    pub cookie_name: str = "csrf_token",
+    /// Request header checked on unsafe requests (default `X-CSRF-Token`).
+    pub header_name: str = "X-CSRF-Token",
+    /// Form field checked when the header is absent (default `_csrf`).
+    pub form_field: str = "_csrf",
+    /// Add `Secure` to the CSRF cookie (enable behind HTTPS).
+    pub cookie_secure: bool = false,
+    /// Cookie lifetime in seconds (`0` writes a session cookie).
+    pub cookie_max_age_secs: u64 = 86_400u64,
+    /// Optional server secret mixed into generated tokens.
+    pub secret: str = "",
+}
+
+/// Adds CSRF protection with the default `CsrfConfig` to the current middleware stack.
+///
+/// Safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`) pass through; if the CSRF cookie is missing,
+/// a token is generated, set as a readable (`HttpOnly` off) `SameSite=Lax` cookie, and stored
+/// under the `"csrf_token"` context key (read it with `Context.csrf_token`). Unsafe methods
+/// (`POST`, `PUT`, `PATCH`, `DELETE`, ...) must present the same token in the configured header
+/// (or form field); otherwise the request is answered `403` with
+/// `{"error":"invalid csrf token"}`.
+///
+///     e.csrf()
+///     e.get("/form", form_page)        // handler renders c.csrf_token() into a hidden field
+pub fn Engine.csrf(mut e: Engine) {
+    e.csrf_with(CsrfConfig {})
+}
+
+/// Like `Engine.csrf`, with an explicit `CsrfConfig`.
+pub fn Engine.csrf_with(mut e: Engine, config: CsrfConfig) {
+    e.set_config(CSRF_CONFIG, std.json.encode(config))
+    e.use(csrf_guard)
+}
+
+/// CSRF middleware; see `Engine.csrf`.
+pub fn csrf_guard(mut c: Context) {
+    let config: CsrfConfig = csrf_current_config(c)
+    let method: str = c.method_name()
+    let safe: bool = method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE"
+    if safe {
+        let existing: str = c.cookie(config.cookie_name) ?? ""
+        let token: str = if existing.len() > 0u64 { existing } else { csrf_new_token(mut c, config.secret) }
+        c.set("csrf_token", token.clone())
+        if existing.len() == 0u64 {
+            csrf_set_cookie(mut c, config, token)
+        }
+        c.next()
+        return
+    }
+    let cookie_token: str = c.cookie(config.cookie_name) ?? ""
+    if cookie_token.len() == 0u64 {
+        csrf_reject(mut c)
+        return
+    }
+    let header_token: str = c.get_header(config.header_name).trim().clone()
+    if header_token.len() == 0u64 {
+        header_token = c.post_form_or(config.form_field, "")
+    }
+    if header_token.len() == 0u64 {
+        csrf_reject(mut c)
+        return
+    }
+    let a: Vec<u8> = std.bytes.of_str(cookie_token)
+    let b: Vec<u8> = std.bytes.of_str(header_token)
+    if !std.crypto.ct_eq(a.view_of(), b.view_of()) {
+        csrf_reject(mut c)
+        return
+    }
+    c.set("csrf_token", cookie_token)
+    c.next()
+}
+
+/// The CSRF token for this request (set by `csrf_guard` on safe and verified unsafe requests),
+/// or `""` when the middleware is not active.
+pub fn Context.csrf_token(c: Context) -> str {
+    c.must_get("csrf_token")
+}
+
+/// Decodes the route's `CsrfConfig` (defaults when missing or malformed).
+priv fn csrf_current_config(c: Context) -> CsrfConfig {
+    let raw: str = c.config(CSRF_CONFIG) ?? ""
+    if raw.len() == 0u64 { return CsrfConfig {} }
+    match try std.json.decode<CsrfConfig>(raw) {
+        .Ok(v) => v,
+        .Err(_) => CsrfConfig {},
+    }
+}
+
+/// Generates a fresh 64-hex-character token from the request clock, a store counter, and the
+/// configured secret. No ambient randomness service is needed inside middleware.
+priv fn csrf_new_token(mut c: Context, secret: str) -> str {
+    let next: u64 = c.store_get_or<u64>("vein.csrf.counter", move 0u64) + 1u64
+    c.store_set<u64>("vein.csrf.counter", next)
+    let material: str = "${c.now_unix_ns()}:$next:${std.perf.now_ns()}:$secret"
+    let digest: [u8; 32] = std.hash.blake3(std.bytes.of_str(material).view_of())
+    std.enc.hex_32(digest)
+}
+
+priv fn csrf_set_cookie(mut c: Context, config: CsrfConfig, token: str) {
+    let opts: http.CookieOptions = http.CookieOptions {
+        http_only: false,
+        secure: config.cookie_secure,
+        same_site: http.SameSite.Lax,
+        path: "/",
+        max_age: if config.cookie_max_age_secs > 0u64 { Option.Some(config.cookie_max_age_secs) } else { Option.None },
+    }
+    match http.Cookie.format(config.cookie_name, token, opts) {
+        .Some(line) => {
+            let _ = c.headers.push("Set-Cookie", line)
+        },
+        .None => (),
+    }
+}
+
+priv fn csrf_reject(mut c: Context) {
+    c.abort_with_json<BindError>(403u16, BindError { error: "invalid csrf token" })
+}

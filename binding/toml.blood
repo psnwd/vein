@@ -1,0 +1,37 @@
+/// TOML request binding (`application/toml`): parses a TOML document with `pkg/toml` and
+/// decodes its JSON projection into any `T: std.Json` (Gin's `toml.go`).
+namespace vein
+
+/// Parses a TOML document into JSON text (`toml` values keep document order; date-times become
+/// their source text, non-finite floats become `"nan"`/`"inf"`/`"-inf"` strings). `None` when
+/// the document is not valid TOML.
+pub fn toml_to_json(body: str) -> Option<str> {
+    let parsed: Result<toml.Value, toml.Error> = try toml.parse(body)
+    match parsed {
+        .Ok(v) => .Some(toml.encode_json(v, false)),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes a TOML body into `T` (`std.Json`) without touching the response.
+pub fn Context.should_bind_toml<T: std.Json>(c: Context) -> Option<T> {
+    let json: Option<str> = toml_to_json(c.body_str())
+    let .Some(raw) = json else { return .None }
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes a TOML body into `T`. On failure answers `400` with `{"error":"invalid TOML body"}`
+/// and aborts the chain.
+pub fn Context.bind_toml<T: std.Json>(mut c: Context) -> Option<T> {
+    let bound: Option<T> = c.should_bind_toml<T>()
+    match bound {
+        .Some(v) => .Some(v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid TOML body" })
+            .None
+        },
+    }
+}
