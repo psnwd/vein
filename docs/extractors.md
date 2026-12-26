@@ -34,14 +34,14 @@ fn me(mut c: vein.Context) {
   touching the response; `c.extract::<E>()` / `c.extract_body::<E>()` write the rejection,
   abort, and return `Option<E>`.
 - Built-in wrappers (all with a `pub value: T` field):
-  - `vein.Json<T>` — JSON body (`@derive(std.Json)`), `extract_body`;
-  - `vein.Query<T>` — query string (`@derive(http.Query)`);
-  - `vein.FormBody<T>` — urlencoded body (`@derive(http.Query)`), `extract_body`;
-  - `vein.Uri<T>` — route parameters (`@derive(http.Query)`);
-  - `vein.Headers<T>` — headers normalized to lowercase snake_case (`@derive(http.Query)`);
-  - `vein.MappedForm<F>` — `@derive(vein.Form)` urlencoded or multipart body including files,
+  - `vein.Json<T>`: JSON body (`@derive(std.Json)`), `extract_body`;
+  - `vein.Query<T>`: query string (`@derive(http.Query)`);
+  - `vein.FormBody<T>`: urlencoded body (`@derive(http.Query)`), `extract_body`;
+  - `vein.Uri<T>`: route parameters (`@derive(http.Query)`);
+  - `vein.Headers<T>`: headers normalized to lowercase snake_case (`@derive(http.Query)`);
+  - `vein.MappedForm<F>`: `@derive(vein.Form)` urlencoded or multipart body including files,
     `extract_body`;
-  - `vein.Validated<T>` — JSON body plus `@derive(vein.Validate)` rules; invalid input is
+  - `vein.Validated<T>`: JSON body plus `@derive(vein.Validate)` rules; invalid input is
     rejected `422` with `{"error":"validation failed","fields":[...]}`.
   - Typed header guards: `vein.BearerToken` (`Authorization: Bearer ...`; `401` with
     `WWW-Authenticate: Bearer`), `vein.BasicCredentials` (`user`/`password` from Basic auth;

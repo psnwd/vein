@@ -98,7 +98,7 @@ fn signup(mut c: vein.Context) {
 - Text scalars decode through `vein.FormValue`: `str`, `bool` (`1/0/t/f/true/false`), `u8`..`u64`,
   `i8`..`i64`, `f32`, `f64`, `std.time.Duration` (Go duration syntax, non-negative),
   `std.time.Timestamp` (RFC 3339), `std.time.Date` (`YYYY-MM-DD`). For your own type implement
-  `vein.FormValue` (`fn parse_form_value(raw: str) -> Option<Self>`) — that is the custom
+  `vein.FormValue` (`fn parse_form_value(raw: str) -> Option<Self>`). That is the custom
   converter hook. `parse_duration_ns(raw)` exposes the duration parser.
 - `Option<T>` is `None` when absent (duplicates fail); `Vec<T>` collects repeated keys;
   `FormPart`, `Option<FormPart>`, `Vec<FormPart>` map uploaded file parts (`filename != ""`);

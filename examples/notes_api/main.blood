@@ -143,7 +143,7 @@ pub fn catcher_not_found(mut c: vein.Context) {
     })
 }
 
-/// `GET /notes?limit=&offset=&tag=` — paginated/filterable list with content negotiation.
+/// `GET /notes?limit=&offset=&tag=`, paginated/filterable list with content negotiation.
 pub fn list_notes(mut c: vein.Context) {
     let .Some(q) = c.extract<vein.Query<PageQuery>>() else { return }
     let limit: u64 = q.value.limit
@@ -176,7 +176,7 @@ pub fn list_notes(mut c: vein.Context) {
     c.json(200u16, NoteList { items: move page, total, limit, offset: q.value.offset })
 }
 
-/// `POST /notes` — authenticated, validated JSON body -> `201` with the created note.
+/// `POST /notes`, authenticated, validated JSON body -> `201` with the created note.
 pub fn create_note(mut c: vein.Context) {
     let .Some(input) = c.extract_body<vein.Validated<NewNote>>() else { return }
     let title: str = input.value.title.trim().clone()
@@ -199,7 +199,7 @@ pub fn create_note(mut c: vein.Context) {
     c.json(201u16, note)
 }
 
-/// `GET /notes/:id` — typed route parameter; missing note rejects `404` (rendered by the catcher).
+/// `GET /notes/:id`, typed route parameter; missing note rejects `404` (rendered by the catcher).
 pub fn get_note(mut c: vein.Context) {
     let .Some(ids) = c.extract<vein.Uri<NoteId>>() else { return }
     let state: NotesState = load_state(c)
@@ -212,7 +212,7 @@ pub fn get_note(mut c: vein.Context) {
     c.reject(vein.Rejection.not_found("note not found"))
 }
 
-/// `PATCH /notes/:id` — partial validated update; keeps existing fields when omitted.
+/// `PATCH /notes/:id`, partial validated update; keeps existing fields when omitted.
 pub fn update_note(mut c: vein.Context) {
     let .Some(ids) = c.extract<vein.Uri<NoteId>>() else { return }
     let .Some(input) = c.extract_body<vein.Validated<UpdateNote>>() else { return }
@@ -238,7 +238,7 @@ pub fn update_note(mut c: vein.Context) {
     c.reject(vein.Rejection.not_found("note not found"))
 }
 
-/// `DELETE /notes/:id` — `204 No Content`, or `404` when the id does not exist.
+/// `DELETE /notes/:id`, `204 No Content`, or `404` when the id does not exist.
 pub fn delete_note(mut c: vein.Context) {
     let .Some(ids) = c.extract<vein.Uri<NoteId>>() else { return }
     let state: NotesState = load_state(c)

@@ -60,10 +60,10 @@ variants rather than placing the red wordmark on low-contrast backgrounds.
 
 Audited with the logo-design skill's `svg_audit.py`:
 
-- `vein-mark.svg`: **100/100** — 2 colours, 88 anchors, margins balanced.
-- `vein-logo-horizontal-light.svg`: **91/100** — 3 colours, 172 anchors; remaining advice is
-  near-miss angles on rounded wordmark strokes, expected for curved type.
-- `favicon.svg`: **100/100** — 2 colours, 83 anchors, no issues.
+- `vein-mark.svg`: **100/100** (2 colours, 88 anchors, margins balanced).
+- `vein-logo-horizontal-light.svg`: **91/100** (3 colours, 172 anchors; the remaining advice
+  points at near-miss angles on rounded wordmark strokes, which is expected for curved type).
+- `favicon.svg`: **100/100** (2 colours, 83 anchors, no issues).
 - `favicon.svg` was checked at 16/32/48 px; the red V remains legible on the dark tile.
 
 ## Where it is used

@@ -1,0 +1,129 @@
+---
+name: vein
+description: Build, extend, debug or review Blood HTTP services that use the Vein web framework. Use when a task mentions vein, an Engine with routes and handlers in .blood files, vein.Context, Blood package.blood dependencies on vein, or files under a vein project.
+---
+
+# Vein web framework skill
+
+Vein is a Gin-style HTTP framework for Blood, built on `pkg/http`. This skill gives an agent
+the working knowledge needed to write or change Vein code without reading every guide first.
+
+## First steps in a Vein project
+
+1. Find the package manifest (`package.blood`). Confirm `vein` is in `deps` and the workspace
+   grants cover `http`, `schedule`, `tls` and `tls.io`.
+2. Read one existing route handler to match local style. Handlers are plain functions:
+   `fn name(mut c: vein.Context)`.
+3. Before finishing, run:
+   ```sh
+   blood check
+   blood test
+   blood lint
+   ```
+   Use `blood test <file> --timeout 30` while iterating.
+
+## Rules that prevent most mistakes
+
+- Handlers and middleware return `()` and write with `c.json`, `c.string`, `c.html`, `c.data`,
+  `c.redirect`, `c.file`, etc. There is no response return value.
+- Middleware calls `c.next()` to continue. Abort with `c.abort_with_status`, `c.abort_with_json`
+  or `c.abort_with_error`.
+- Blood has no `let mut`. Declare `let x = ...`; pass `mut x` at call sites that mutate.
+- `Engine` is linear. Consume it with `run*`, `VeinApp` / `VeinExchange` layers, or `e.close()`. Do not store
+  it in a struct or capture it in a closure unless that closure is passed straight into
+  `run*`/`live_serve`.
+- Stored handlers are `fn` values: they cannot capture locals and cannot declare `needs`. Keep
+  handler bodies in memory. Put DB/HTTP-client/file/random work in `main`, a tick hook, or a
+  `fork` task in `main`.
+- `Shutdown` handles are linear. Release them with `Shutdown.release(move h)`.
+- Validation is opt-in: derive `vein.Validate` and use `c.bind_validated<T>()`,
+  `c.validate(value)` or `vein.Validated<T>`.
+- For `@derive(vein.Form)`, struct fields are scalars by default. Mark nested structs with
+  `@vein.Form(nested)` or `@vein.Form(flat)`.
+
+## Quick reference
+
+```blood
+let e = vein.new()                 // no middleware
+let e = vein.default()             // logger installed
+
+e.get("/users/:id", handler)
+e.post("/users", handler)
+e.group("/api") { mut g =>
+    g.use(vein.logger)
+    g.get("/items", list_items)
+}
+e.mount("/admin", admin_engine)
+e.no_route(not_found)
+e.use(middleware_fn)
+```
+
+```blood
+// Request
+c.param("id")                  c.query("page")              c.query_or("page", "1")
+c.get_header("Authorization")  c.header("Accept")           c.cookie("sid")
+c.raw_data()                   c.body_str()                  c.method_name()
+c.full_path()                  c.route_pattern()             c.client_ip()
+
+// Response
+c.json(200u16, value)          c.json_ok(value)              c.json_pretty(200u16, value)
+c.string(200u16, "ok")         c.html(200u16, "<h1>hi</h1>")
+c.data(200u16, "application/octet-stream", bytes)
+c.redirect(302u16, "/login")   c.no_content()
+c.file("public/a.txt")         c.file_attachment("report.pdf", "report.pdf")
+c.set_cookie("sid", value, 3600u64)
+```
+
+```blood
+// Binding
+let .Some(v) = c.bind_json<Body>() else { return }
+let .Some(v) = c.bind_query<Query>() else { return }
+let .Some(v) = c.bind_form<Form>() else { return }
+let .Some(v) = c.bind_validated<Input>() else { return }    // content-type dispatch + validate
+let .Some(v) = c.extract_body<vein.Json<Input>>() else { return }
+let .Some(v) = c.extract::<vein.BearerToken>() else { return }
+```
+
+```blood
+// State
+c.store_set("key", value)          // JSON slot on the engine
+let v = c.store_get<Value>("key")
+c.managed<Value>("key")            // typed managed value
+c.set("request_id", id)            // per-request key
+```
+
+```blood
+// Testing in memory
+test "ping" {
+    let e = vein.new()
+    e.get("/ping", ping)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/ping")
+        assert r.is(200u16)
+    }
+}
+```
+
+For SSE, WebSockets, chunked responses or real sockets, use the live testkit (`vein.live_serve`,
+`vein.live_serve_exchange`, `vein.ws_dial`, `vein.sse_open`) and see
+`references/quick-reference.md`.
+
+## Serving cheat sheet
+
+| Need | Call |
+|---|---|
+| Plain HTTP | `vein.run(move e, ":8080")` |
+| Drain on SIGINT/SIGTERM | `vein.run_on_signals(move e, ":8080")` |
+| Periodic work / stop hook | `vein.run_with(move e, ":8080", tick_fn)` |
+| SSE + WebSocket | `vein.run_exchange*` with an `http.SseHub` |
+| Graceful stop from a route | `c.request_shutdown()` |
+| External stop | `let stop = e.shutdown_handle(); Shutdown.request(stop)` |
+| Timeouts, conn limits | `e.set_server_config(vein.ServerConfig { ... })` |
+| HTTPS / Unix / HTTP/2 | `e.run_tls`, `e.run_unix`, `e.run_h2`, `e.run_h2_tls` |
+
+## Reference files
+
+- `references/quick-reference.md`: fuller API list for routing, binding, extractors,
+  middleware, cookies/sessions, templates, streaming and serving.
+- `references/troubleshooting.md`: common Blood and Vein compile/runtime errors and fixes.
+- Full guides live in `docs/` (start at `docs/llm-guide.md`).

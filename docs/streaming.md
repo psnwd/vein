@@ -2,7 +2,7 @@
 
 `VeinApp` wraps `pkg/http`'s buffered `http.App` layer. Chunked responses, live Server-Sent
 Events and WebSocket upgrades need the streaming-capable `http.Exchange` layer, so vein ships a
-second layer — `VeinExchange` — over the same `Engine`/`Context` pipeline, served by
+second layer, `VeinExchange`, over the same `Engine`/`Context` pipeline, served by
 `Engine.run_exchange`:
 
 ```blood
@@ -161,7 +161,7 @@ let delivered: u64 = vein.publish("room/demo", "tick", "42")
   greater than `n`, in order. `vein.publish` keeps sending id-less frames and leaves the replay
   log untouched.
 - Because SseHub is mutex-guarded and wakes the poll loop, a background task can publish on a
-  timer while the server runs — see `examples/stream/main.blood`:
+  timer while the server runs; see `examples/stream/main.blood`:
 
 ```blood
 let feed = fork {
@@ -261,8 +261,8 @@ fn ws_echo(mut ws: vein.WsConn) {
   Many WebSocket sessions, SSE streams and ordinary HTTP requests therefore run concurrently on
   one `run_exchange` server. While any WebSocket session is open, the reactor wait is capped at a
   few milliseconds so the socket poller is serviced promptly; normal reactor events (HTTP, SSE
-  publishes) still wake it immediately. As with HTTP handlers, a WebSocket handler must not block
-  — it is called on the reactor thread and returns quickly after queueing its replies.
+  publishes) still wake it immediately. As with HTTP handlers, a WebSocket handler must not block:
+  it is called on the reactor thread and returns quickly after queueing its replies.
 
 ## Testing Exchange routes in memory
 

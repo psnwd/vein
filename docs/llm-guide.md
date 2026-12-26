@@ -1,0 +1,278 @@
+# Vein for LLMs and coding agents
+
+This page is a practical guide for AI assistants working on a codebase that uses Vein. It is
+short on purpose: read this first, then open the specific guide you need from
+[`docs/README.md`](README.md). For an installable agent skill, see
+[`skills/vein/SKILL.md`](../skills/vein/SKILL.md). For a compact link index, see
+[`llms.txt`](../llms.txt).
+
+## The 60 second version
+
+Vein is a Gin-style HTTP framework for Blood, built on `pkg/http`. One package, namespace `vein`.
+You build an `Engine`, register routes and middleware, and serve it.
+
+```blood
+namespace hello
+
+@derive(std.Json)
+pub struct Pong { pub message: str }
+
+pub fn ping(mut c: vein.Context) {
+    c.json(200u16, Pong { message: "pong" })
+}
+
+pub fn main() -> u8 {
+    let e = vein.default()
+    e.get("/ping", ping)
+    provide { std.sys.Host } {
+        let result: Result<(), vein.Error> = try vein.run(move e, ":8080")
+        match result {
+            .Ok(_) => 0,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("vein: $err")
+                1
+            },
+        }
+    }
+}
+```
+
+Things worth knowing before you write code:
+
+- Handlers are plain functions: `fn name(mut c: vein.Context)`. They return nothing. Write the
+  response with `c.json`, `c.string`, `c.html`, `c.data`, or one of the other helpers.
+- Middleware is the same signature. It calls `c.next()` to continue the chain, or aborts with
+  `c.abort...` helpers.
+- `@derive(std.Json)` gives you typed request and response bodies. `@derive(http.Query)` gives
+  you query, form, uri and header structs. `@derive(vein.Form)` adds files, durations, custom
+  converters and nested structs. `@derive(vein.Validate)` adds validation rules.
+- Engine state is JSON. Use `c.store_set` / `c.store_get` for the shared store,
+  `e.manage` / `c.managed` for typed values, and `c.set` / `c.get` for per-request keys.
+- There is no `async`/`await` in Blood 0.0.23, and stored handlers cannot declare `needs`. Keep
+  handlers synchronous and in-memory. Work that needs host services belongs in `main`, a
+  middleware layer configured at startup, a tick hook, or a `fork` task in `main`.
+- Serving ends gracefully on `c.request_shutdown()`, a `Shutdown` handle, a tick hook returning
+  `http.TickAction.Stop`, or SIGINT/SIGTERM with `run_on_signals`.
+
+## Adding Vein to a project
+
+`vein` is a Blood package. Depend on it from a workspace, and grant what `pkg/http` needs:
+
+```blood
+Package {
+    name: "my_app"
+    deps: [
+        Dep { name: "vein", source: .Path { path: "../vein" },
+              caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["vein", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["vein", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["vein", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["vein", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+`vein` already depends on `http`, `toml`, `msgpack`, `regex`, `jwt`, `ratelimit`, `metrics`,
+`log` and `otel`; you usually do not need to list those yourself unless your own code names
+their types directly.
+
+## Core pieces
+
+| Piece | What it does | Start here |
+|---|---|---|
+| `Engine` | Routes, groups, middleware, catchers, config, state, lifecycle | `e.get`, `e.post`, `e.group`, `e.use`, `e.mount` |
+| `Context` | Request data and response writing | `c.param`, `c.query`, `c.bind*`, `c.json` |
+| Binding | JSON, form, multipart, XML, YAML, TOML, MessagePack, BSON, protobuf, plain | [binding.md](binding.md) |
+| Extractors | Typed guards with rejections (`Json<T>`, `Query<T>`, `Validated<T>`, custom) | [extractors.md](extractors.md) |
+| Middleware | Logger, CORS, auth, JWT, API keys, CSRF, limits, rate limit, metrics, tracing | [middleware.md](middleware.md) |
+| State | Shared JSON store, managed state, extensions, jobs, persistence | [context.md](context.md) |
+| Errors and lifecycle | Catchers, startup/shutdown hooks, TOML config, `VEIN_*` env | [errors-lifecycle-config.md](errors-lifecycle-config.md) |
+| Serving | `run*`, TLS, Unix sockets, HTTP/2, `ServerConfig`, shutdown | [serving.md](serving.md) |
+| Streaming | Chunked responses, SSE with replay, WebSockets, reverse proxy | [streaming.md](streaming.md) |
+| Renderers | JSON variants, HTML, XML, YAML, TOML, CSV, MessagePack, templates | [templates-and-renderers.md](templates-and-renderers.md) |
+| Sessions and cookies | Signed, encrypted and key-ring cookies, server-side sessions | [cookies-and-sessions.md](cookies-and-sessions.md) |
+| Testing | In-memory requests and live loopback test helpers | [testing.md](testing.md) |
+
+## Common tasks
+
+### JSON endpoint with validation
+
+```blood
+@derive(std.Json, std.Eq, std.Show, http.Query, vein.Validate)
+pub struct NewUser {
+    @vein.Validate(required, min_len: 2, max_len: 40) pub name: str,
+    @vein.Validate(required, min: 1, max: 120) pub age: u64 = 18u64,
+}
+
+fn create_user(mut c: vein.Context) {
+    let .Some(user) = c.bind_validated<NewUser>() else { return }
+    c.json(201u16, user)
+}
+```
+
+`bind_validated` writes a `400` response and aborts when binding or validation fails.
+
+### Reading a body in a custom handler
+
+```blood
+fn create(mut c: vein.Context) {
+    let .Some(input) = c.extract_body<vein.Json<NewUser>>() else { return }
+    // ... store input ...
+    c.json(201u16, input.value)
+}
+```
+
+`extract_body` rejects with `422` for validation failures (`Validated<T>`) and `400` for decode
+failures. `c.try_extract` and `c.try_extract_body` return a `Result` if you want to handle the
+rejection yourself.
+
+### Auth middleware
+
+```blood
+let e = vein.default()
+e.api_keys(["secret-one", "secret-two"])
+e.jwt_hs256("my-secret", "issuer", "audience")
+```
+
+Available built-ins include `basic_auth`, `basic_accounts`, `api_keys`, `jwt_auth`/`jwt_hs256`,
+`csrf`, `cors`/`cors_with`, `gzip`, `body_limit`, `timeout_ms`, `rate_limit`, `request_id`,
+`secure_headers`, `structured_logger`, `metrics` and `tracing`. Routes can also use the
+`BearerToken` and `BasicCredentials` extractors directly.
+
+### File upload
+
+```blood
+fn upload(mut c: vein.Context) {
+    let .Some(file) = c.form_file("avatar") else {
+        c.string(400u16, "avatar is required")
+        return
+    }
+    c.save_uploaded_file(move file, "uploads/avatar.png")
+    c.string(201u16, "saved")
+}
+```
+
+For larger or multi-file uploads, `c.save_uploads(config)` streams parts to a directory in
+chunks. See [uploads-and-files.md](uploads-and-files.md).
+
+### Server-sent events and WebSockets
+
+Use the exchange server for SSE and WebSocket routes:
+
+```blood
+let e = vein.new()
+e.sse("/events/:room", sse_handler)         // handler calls c.sse_topic("room/<name>")
+e.websocket("/ws/:room", ws_handler)        // ws_handler is fn(mut ws: vein.WsConn)
+
+provide {
+    std.sys.Host,
+    http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([4u8; 16]), http.SseHubConfig {}),
+} {
+    vein.run_exchange_on_signals(move e, ":8080")?
+}
+```
+
+Publish to SSE from anywhere with `vein.publish(topic, event, data)`. Inside a WebSocket
+handler, check `ws.kind()` for `.Open`, `.Text`, `.Binary` or `.Close`. See
+[streaming.md](streaming.md).
+
+### Graceful shutdown and tick hooks
+
+```blood
+fn shutdown(mut c: vein.Context) {
+    c.request_shutdown()
+    c.string(200u16, "bye")
+}
+
+fn setup() -> vein.Engine {
+    let e = vein.new()
+    e.get("/shutdown", shutdown)
+    e.set_server_config(vein.ServerConfig { tick_ms: Option.Some(1000u64), drain_ms: 2_000u64 })
+    e
+}
+```
+
+Then serve with `vein.run_on_signals_with(move e, port, tick_fn)`. The tick hook has type
+`|u64| -> http.TickAction` and returns `http.TickAction.Stop` when it wants the server to
+drain.
+
+### Testing
+
+In-memory tests drive the real router without sockets:
+
+```blood
+test "ping" {
+    let e = vein.new()
+    e.get("/ping", ping)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/ping")
+        assert r.status == 200u16
+        assert r.text() == "pong"
+    }
+}
+```
+
+For SSE, WebSockets, chunked bodies or anything that needs real sockets, use the live testkit:
+`vein.live_serve`, `vein.live_serve_exchange`, `vein.live_get`, `vein.sse_open`, `vein.ws_dial`.
+See [testing.md](testing.md) and `server/testkit.blood`.
+
+## Gotchas
+
+- **`Engine` is linear.** It must be consumed by `run*`, `VeinApp`, `VeinExchange`, or
+  `e.close()`. Do not copy it around.
+- **No `let mut`.** Blood locals are mutable by default. Write `let x = ...`, and pass `mut x`
+  at call sites that need mutable borrows.
+- **No closures in stored handlers.** Handlers and middleware are `fn` values, so they cannot
+  capture locals. Inline closures passed to `run_with`, `live_serve`, etc. can capture.
+- **`Shutdown` handles are linear.** Call `Shutdown.release(move handle)` when done. Use
+  `Shutdown.share(handle)` to make another handle.
+- **Handler code cannot call services.** A handler has no `needs` row, so it cannot call
+  `sql.Db`, `http.Client`, filesystem APIs or randomness services directly. Vein provides
+  bridges for common cases: `c.random_bytes`, `c.publish_event`, `c.enqueue_job`, `c.now_unix`,
+  the shared store, and `Lifecycle`. Put other effectful work in `main`, a tick hook, or a
+  worker task that drains `Engine.job_queue()`.
+- **Validation is a separate derive.** Plain binding does not validate. Use
+  `c.bind_validated<T>()`, `c.validate(value)`, or `vein.Validated<T>`.
+- **`@derive(vein.Form)` nested structs need `@vein.Form(nested)`** (or `flat`). Other
+  struct-typed fields are treated as scalar `FormValue` types. `@vein.Form(name: "...")` renames
+  a field and `@vein.Form(skip)` skips a defaulted field.
+- **No async handlers.** Keep handlers short and synchronous. For streaming, return chunks with
+  `c.stream_from`, SSE, or a WebSocket.
+- **`client_ip` is derived from headers.** Peer address (`ConnectInfo`) and mTLS identity are
+  not exposed by the buffered `pkg/http` requests.
+- **Blocked features are listed in `TODO_LATER.md`.** That covers async resumable handlers,
+  socket-level request streaming, generic Tower-style layers, HTTP/3, mTLS peer info and route
+  ranking/forwarding.
+
+## Where to look in the code
+
+- `core/engine.blood`: routes, groups, hooks, config on `Engine`.
+- `core/context.blood`: request accessors, response helpers, store, keys.
+- `core/extract.blood`: `FromRequestParts`, `FromRequest`, built-in extractors, `Rejection`.
+- `core/catcher.blood`, `core/lifecycle.blood`, `core/session.blood`, `core/cookies.blood`,
+  `core/cron.blood`, `core/runtime.blood`, `core/telemetry.blood`, `core/http_extra.blood`,
+  `core/negotiate.blood`, `core/streaming.blood`, `core/routing.blood`.
+- `binding/`: every decoder plus `form_mapping.blood` and `validate.blood`.
+- `middleware/`: each built-in has its own file.
+- `render/`: renderers, formats and the template engine.
+- `server/`: `app.blood` (`VeinApp`), `exchange.blood` (`VeinExchange`), `config.blood`
+  (`ServerConfig`, `Shutdown`), `transport.blood` (TLS, Unix, HTTP/2), `proxy.blood`,
+  `testkit.blood`.
+- `websocket/`: connection handler API and the non-blocking driver.
+- `examples/`: runnable apps. `examples/notes_api/` is the best reference for a
+  production-shaped service.
+
+## Checking your work
+
+Run these from the `vein/` directory after changes:
+
+```sh
+blood check
+blood test
+blood lint
+```
+
+For a single file, `blood test tests/binding_codecs_tests.blood --timeout 30` is faster. Live
+server tests use `@timeout(ms: 5000)` so a hang fails instead of blocking forever.

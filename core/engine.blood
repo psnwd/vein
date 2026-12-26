@@ -205,7 +205,7 @@ priv fn ws_noop(mut _c: Context) {
 /// (`Engine.run_exchange`). On each connection the current middleware stack and `h` run once;
 /// if the chain is aborted or answers a non-`200` status that response is returned as usual.
 /// Otherwise the connection becomes a live `text/event-stream` subscribed to the topic chosen
-/// with `Context.sse_topic` (default: the route pattern, e.g. `"/events/:room"` — usually you
+/// with `Context.sse_topic` (default: the route pattern, e.g. `"/events/:room"`, usually you
 /// want `c.sse_topic("room/$room")`). Publish events with `vein.publish(topic, event, data)`.
 /// Headers set on `c` (for example `Set-Cookie` or `X-Stream`) are copied onto the stream head.
 ///

@@ -1,7 +1,7 @@
 /// Typed request extractors, rejections, and typed request/engine state.
 ///
 /// Extractors are user-extensible: implement [`FromRequestParts`] (request metadata, headers,
-/// cookies, auth, path/query params — never the body) or [`FromRequest`] (uses the body) for
+/// cookies, auth, path/query params, never the body) or [`FromRequest`] (uses the body) for
 /// your own guard type, then read it with `c.extract::<MyGuard>()` /
 /// `c.extract_body::<MyType>()`. On rejection the framework writes a typed JSON rejection (status,
 /// `error`, optional `fields`, extra headers), aborts the chain, and error catchers still run.

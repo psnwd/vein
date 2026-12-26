@@ -23,7 +23,7 @@
 | `c.File` / `c.FileAttachment` | `c.file(path)` / `c.file_attachment(path, filename)` |
 | `c.IndentedJSON` / `c.AsciiJSON` / `c.SecureJSON` / `c.JSONP` | `c.json_pretty` / `c.json_ascii` / `c.json_secure` / `c.jsonp` |
 | `c.Stream` / `c.SSEvent` (streaming) | `c.stream_begin` + `c.stream_write` (`Outcome.Pull` on `VeinExchange`); SSE via `e.sse(path, h)` + `c.sse_topic(topic)` + `vein.publish(topic, event, data)` |
-| WebSocket handlers (gorilla/gin-contrib) | `e.websocket(path, fn(mut ws: WsConn))` — `ws.kind()` (`Open`/`Text`/`Binary`), `ws.text()`, `ws.data()`, `ws.send_text`, `ws.send_binary`, `ws.ping`, `ws.close` |
+| WebSocket handlers (gorilla/gin-contrib) | `e.websocket(path, fn(mut ws: WsConn))`, `ws.kind()` (`Open`/`Text`/`Binary`), `ws.text()`, `ws.data()`, `ws.send_text`, `ws.send_binary`, `ws.ping`, `ws.close` |
 | `e.Run(":8080")` for streaming routes | `vein.run_exchange(move e, ":8080")` with a provided `http.SseHub` (plus `run_exchange_with`, `run_exchange_on_signals`, `run_exchange_on_signals_with`) |
 | `srv.Shutdown(ctx)` + `signal.Notify` | `e.set_server_config(...)`, `e.shutdown_handle()` / `c.request_shutdown()` / `run_on_signals` / tick `Stop`, draining within `ServerConfig.drain_ms` (`http.Server` timeouts map to `ServerConfig` fields) |
 | `c.XML` / `c.YAML` (rendering) | `c.xml(code, text)` / `c.yaml(code, text)` (raw text; no struct serializer in std) |
@@ -62,7 +62,7 @@ Tower-style layers, trap recovery/load shedding, and others):
   common subset described above (XML attributes/elements/repeated tags; YAML block + flow
   collections, comments, quoted scalars); `bind_toml` / `bind_msgpack` / `bind_bson` /
   `bind_protobuf` and the codec bundle live in `binding/` (see the Binding section).
-- **Gin middleware that needs captured state** — stored closures in Blood cannot capture values,
+- **Gin middleware that needs captured state**: stored closures in Blood cannot capture values,
   so parameterized middleware is configured through engine config or methods like `basic_auth`,
   `cors`; `Recovery` has no counterpart because Blood traps are fatal and uncatchable.
 - **`http.serve_exchange` on this compiler:** Blood 0.0.23 fails to lower `pkg/http`'s Linux

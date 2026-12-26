@@ -200,8 +200,8 @@ pub struct Job {
 }
 
 /// Handle to the engine job queue (`Engine.job_queue`). Handlers enqueue with
-/// `Context.enqueue_job`; a worker — typically the tick hook or a forked task in `main`, where
-/// host services like `std.sys.Fs`, `sql.Db` or `http.Client` can be held — drains with `pop` and
+/// `Context.enqueue_job`; a worker, typically the tick hook or a forked task in `main`, where
+/// host services like `std.sys.Fs`, `sql.Db` or `http.Client` can be held, drains with `pop` and
 /// optionally puts failed jobs back with `retry`. Jobs live in the engine store, so they persist
 /// with `Engine.set_store_file` and are visible to handlers via `Context.job_count`.
 ///

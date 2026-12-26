@@ -1,0 +1,39 @@
+# Vein
+
+> Vein is a Gin-style HTTP web framework for Blood, built on pkg/http. It gives Blood projects routing, middleware, typed extraction and binding, validation, sessions, templates, streaming, SSE, WebSockets, graceful shutdown, TLS and HTTP/2, plus in-memory and live test helpers.
+
+Use this file as a compact map of the repository. For a single starting point suited to LLMs, read `docs/llm-guide.md`. For an installable agent skill, read `skills/vein/SKILL.md`.
+
+## Start here
+
+- [LLM guide](docs/llm-guide.md): practical guide for AI assistants, with core concepts, recipes, gotchas and file map
+- [Agent skill](skills/vein/SKILL.md): skill instructions, quick API map and troubleshooting links
+- [README](README.md): overview, install manifest, feature list and docs index
+- [Getting started](docs/getting-started.md): project layout, dependencies, capabilities, first server
+- [Cookbook](docs/cookbook.md): short copy-paste recipes for common tasks
+- [Deferred work](TODO_LATER.md): features blocked by Blood, pkg/http or the runtime
+
+## Guides
+
+- [Routing](docs/routing.md): methods, params, constraints, groups, hosts, named routes, mounting
+- [Context, state and binding basics](docs/context.md): request and response API, middleware flow, state
+- [Request binding](docs/binding.md): content-type binding, @derive(vein.Form) mapping, validation
+- [Extractors and rejections](docs/extractors.md): FromRequestParts, FromRequest, built-in extractors, negotiation
+- [Errors, lifecycle and config](docs/errors-lifecycle-config.md): catchers, startup and shutdown hooks, TOML profiles, env
+- [Uploads and files](docs/uploads-and-files.md): multipart parts, streamed uploads, file responses
+- [Cookies and sessions](docs/cookies-and-sessions.md): cookie attributes, signed and encrypted cookies, sessions
+- [Templates and renderers](docs/templates-and-renderers.md): templates, layouts, loops, structured formats
+- [Middleware](docs/middleware.md): every built-in middleware and how to write your own
+- [Serving and transports](docs/serving.md): run variants, ServerConfig, shutdown, TLS, Unix sockets, HTTP/2
+- [Streaming, SSE and WebSockets](docs/streaming.md): chunked responses, lazy streams, SSE, WebSockets, proxy
+- [Testing](docs/testing.md): in-memory clients, exchange helpers, live server test helpers
+
+## Reference and project files
+
+- [Quick reference](skills/vein/references/quick-reference.md): public API grouped by area
+- [Troubleshooting](skills/vein/references/troubleshooting.md): common compiler and runtime problems
+- [Examples](examples/README.md): runnable Blood programs and walkthroughs
+- [Differences from Gin](docs/differences-from-gin.md): API mapping and intentional differences
+- [Brand and logo](docs/brand.md): logo files, palette and usage
+- [Documentation index](docs/README.md): all guides in reading order
+- [Agent notes](AGENTS.md): short instructions for coding agents working in this repository

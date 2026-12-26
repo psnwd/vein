@@ -1,4 +1,4 @@
-# TODO later — blocked outside vein
+# TODO later: blocked outside vein
 
 These capabilities need changes in `pkg/http`, `pkg/tls`/`pkg/quic`, the Blood compiler/runtime,
 or a language feature that vein cannot supply from inside the package.

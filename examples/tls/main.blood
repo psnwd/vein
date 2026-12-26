@@ -1,7 +1,7 @@
 namespace vein.examples.tls
 
 // TLS 1.3 example: serves a Vein engine over HTTPS with `pkg/http`'s `BoundServer.run_tls` and
-// `pkg/tls` (TLS 1.3 only; Blood's TLS stack is early pre-alpha and unaudited — do not use it in
+// `pkg/tls` (TLS 1.3 only; Blood's TLS stack is early pre-alpha and unaudited, do not use it in
 // production).
 //
 // Generate a test CA and a localhost leaf certificate (pkg/tls rejects a self-signed CA

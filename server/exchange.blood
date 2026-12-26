@@ -20,7 +20,7 @@ priv struct ExchangeState {
 
 /// Control plane implemented by `VeinExchange` for its poll loop (`serve_exchange_poll`): the
 /// loop drives upgraded WebSocket sockets non-blockingly and calls back into the layer to run
-/// the session handler (on the reactor thread — the handler stays synchronous and in-memory).
+/// the session handler (on the reactor thread, the handler stays synchronous and in-memory).
 pub service WsControl {
     /// Upgraded sockets ready to be driven (drains the queue).
     fn take_ready() -> Vec<WsJob>
@@ -610,7 +610,7 @@ priv fn snapshot_ws_info(c: Context) -> WsOpenInfo {
 }
 
 /// Publishes one Server-Sent Event to every SSE connection subscribed to `topic` (see
-/// `Engine.sse`). Needs a provided `http.SseHub` — for example
+/// `Engine.sse`). Needs a provided `http.SseHub`, for example
 /// `provide { http.SseHub.Memory(http.SseHubConfig {}) }` in `main` (the memory hub also needs
 /// `std.sys.Random`, which `std.sys.Host` provides). Returns how many subscribers accepted it.
 pub fn publish(topic: str, event: str, data: str) -> u64 needs { http.SseHub } {

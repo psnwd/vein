@@ -23,7 +23,7 @@ pub fn app(public_dir: str) -> vein.Engine {
     base_html.push("<link rel=\"stylesheet\" href=\"/assets/style.css\"></head><body>{{{ body }}}</body></html>")
     e.template("base", base_html)
     let home_html: str = ""
-    home_html.push("<h1>{{ title }}</h1>{{> nav}}<p>Hello {{ user }} — {{ count }} items.</p>")
+    home_html.push("<h1>{{ title }}</h1>{{> nav}}<p>Hello {{ user }}, {{ count }} items.</p>")
     home_html.push("{{#if notes}}<ul>{{#each notes}}<li>{{ title }} (done: {{ done }})</li>{{/each}}</ul>")
     home_html.push("{{else}}<p>No notes yet.</p>{{/if}}")
     e.template("home", home_html)

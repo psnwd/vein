@@ -13,7 +13,7 @@ test "templates example: layout, partial, escaping, list and static asset" {
         assert html.starts_with("<!doctype html>")
         assert html.contains("<title>Vein Templates</title>")
         assert html.contains("<nav><a href=\"/\">Home</a>")
-        assert html.contains("Hello &lt;b&gt;Grace&lt;/b&gt; — 2 items.")
+        assert html.contains("Hello &lt;b&gt;Grace&lt;/b&gt;, 2 items.")
         assert html.contains("<li>Write handlers (done: yes)</li>")
         assert html.contains("<li>Add a layout (done: no)</li>")
 

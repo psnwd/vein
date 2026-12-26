@@ -1,6 +1,6 @@
 # Context, state and binding basics
 
-Handlers and middleware have the type `fn(mut Context) -> ()` — top-level functions taking the
+Handlers and middleware have the type `fn(mut Context) -> ()`, top-level functions taking the
 context by `mut` borrow:
 
 ```blood
@@ -82,7 +82,7 @@ fn me(mut c: vein.Context) {
 
 - `c.next()` runs the remaining handlers; code after it runs when they finish.
 - `c.abort()` stops the chain; `c.is_aborted()` reports it. `abort` does not return from the
-  current handler — return (or branch) as usual so the handler does not overwrite its response.
+  current handler, so return (or branch) as usual and avoid overwriting your response.
 - `c.set(key, value)` / `c.get(key)` / `c.must_get(key)` store per-request string keys;
   `c.set_u64(key, n)` / `c.get_u64(key)` are decimal-text convenience wrappers.
 - `c.log(line)` queues a line that the layer writes to stderr after the chain finishes.

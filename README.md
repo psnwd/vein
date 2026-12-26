@@ -11,10 +11,11 @@
 A Gin-style HTTP framework for [Blood](https://github.com/anomalyco/blood), built on Blood's
 `pkg/http`.
 
-Vein pairs Gin's small, direct API — a router with `:params` and `*wildcards`, groups, middleware
-chains, and a request/response `Context` — with typed extractors and rejections, JSON-backed state,
-lifecycle hooks, error catchers, observability, streaming/SSE/WebSockets, TLS/Unix/HTTP/2
-transports, and in-memory plus live test helpers, all in idiomatic Blood.
+Vein keeps Gin's small, direct API: a router with `:params` and `*wildcards`, groups, middleware
+chains, and a `Context` holding request data and response helpers. On top of that it adds typed
+extractors and rejections, JSON-backed state, lifecycle hooks, error catchers, observability,
+streaming, SSE and WebSockets, TLS/Unix/HTTP/2 transports, and both in-memory and live test
+helpers. It is written in idiomatic Blood.
 
 ```blood
 namespace hello
@@ -43,28 +44,33 @@ blood test                             # 179 framework + example tests
 
 ## Features
 
-- **Routing** — methods (`get`/`post`/`put`/`patch`/`delete`/`options`/`head`/`any`), `:param` and
-  `*wildcard` segments, typed/regex constraints (`:id<u64>`, `:slug<re:[a-z0-9-]+>`), groups, host
-  scoping, named routes with `url`/`url_with` builders, route metadata and `mount`.
-- **Requests** — JSON/query/form/uri/header/XML/YAML/TOML/MessagePack/BSON/protobuf/plain
-  binding; rich `@derive(vein.Form)` multipart+file mapping; `@derive(vein.Validate)` rules;
-  custom `FromRequestParts` / `FromRequest` extractors; typed `Rejection`s; content negotiation.
-- **Responses** — JSON (pretty/ASCII/secure/JSONP), text, HTML, raw data, XML/YAML/TOML/CSV/
-  MessagePack/protobuf renderers, redirects, files and attachments, cookies (signed, encrypted,
-  key rotation), sessions, templates (layouts, partials, loops, conditionals, disk loading/reload).
-- **State & lifecycle** — shared JSON store, typed `Engine.manage` / `Context.managed`, typed
-  request extensions, `on_startup` / `on_shutdown` hooks, TOML config files + profiles + `VEIN_*`
-  environment overlays, status/error catchers.
-- **Middleware** — access and structured logs, Basic/multi-account auth, API keys, JWT, CORS,
-  gzip, body limits, timeouts, rate limits, CSRF, trusted proxies/real IP, request IDs, secure
-  headers, Prometheus metrics, OpenTelemetry tracing — plus plain `fn(mut Context)` middleware.
-- **Serving & transports** — graceful drain via `Shutdown`, signals and tick hooks; `ServerConfig`
-  tuning; TLS 1.3 HTTP/1.1 (`run_tls*`), Unix sockets (`run_unix*`), cleartext HTTP/2 (`run_h2`)
-  and TLS ALPN `h2` (`run_h2_tls`), reverse proxy piping; Exchange layer for chunked streams,
-  SSE with replay/heartbeats and RFC 6455 WebSockets with permessage-deflate.
-- **Testing** — in-memory `vein.get`/`post_json`/`request` through the real router and pipeline,
-  `VeinExchange` helpers (`xget`, `xrequest`), plus live loopback servers with raw HTTP, SSE and
-  WebSocket clients (`live_serve*`).
+- **Routing.** Methods (`get`, `post`, `put`, `patch`, `delete`, `options`, `head`, `any`),
+  `:param` and `*wildcard` segments, typed and regex constraints (`:id<u64>`,
+  `:slug<re:[a-z0-9-]+>`), groups, host scoping, named routes with `url` / `url_with` builders,
+  route metadata, and `mount` for sub-engines.
+- **Requests.** JSON, query, form, uri, header, XML, YAML, TOML, MessagePack, BSON, protobuf and
+  plain text binding. Rich `@derive(vein.Form)` mapping for forms, files and nested structs.
+  `@derive(vein.Validate)` rules. Custom `FromRequestParts` / `FromRequest` extractors, typed
+  `Rejection`s and `Accept` content negotiation.
+- **Responses.** JSON (pretty, ASCII, secure, JSONP), text, HTML, raw data, XML/YAML/TOML/CSV/
+  MessagePack/protobuf renderers, redirects, files and attachments. Signed, encrypted and
+  key-ring cookies, server-side sessions, and templates with layouts, partials, loops,
+  conditionals, and loading or reloading from disk.
+- **State and lifecycle.** Shared JSON store, typed `Engine.manage` / `Context.managed` values,
+  typed request extensions, `on_startup` / `on_shutdown` hooks, TOML config files with profiles
+  and `VEIN_*` environment overlays, plus status and default error catchers.
+- **Middleware.** Access and structured logs, Basic and multi-account auth, API keys, JWT,
+  CORS, gzip, body limits, timeouts, rate limits, CSRF, trusted proxies and real IP, request IDs,
+  secure headers, Prometheus metrics and OpenTelemetry tracing. You can also write your own as
+  a plain `fn(mut Context)`.
+- **Serving and transports.** Graceful drain through `Shutdown`, signals and tick hooks, with
+  `ServerConfig` for connection limits and timeouts. TLS 1.3 over HTTP/1.1 (`run_tls*`), Unix
+  sockets (`run_unix*`), cleartext HTTP/2 (`run_h2`) and TLS ALPN `h2` (`run_h2_tls`), plus
+  reverse proxy piping. The exchange layer adds chunked streams, SSE with replay and heartbeats,
+  and RFC 6455 WebSockets with permessage-deflate.
+- **Testing.** In-memory `vein.get` / `post_json` / `request` calls run through the real router
+  and pipeline. Exchange helpers (`xget`, `xrequest`) cover streaming routes, and the live
+  testkit (`live_serve*`) spins up real loopback servers with HTTP, SSE and WebSocket clients.
 
 ## Install
 
@@ -101,7 +107,7 @@ Full guides live in [`docs/`](docs/README.md):
 | [Errors, lifecycle & config](docs/errors-lifecycle-config.md) | Catchers, startup/shutdown hooks, TOML profiles, `VEIN_*` env |
 | [Uploads & files](docs/uploads-and-files.md) | Multipart parts, streaming uploads to disk, `c.file` / attachments |
 | [Cookies & sessions](docs/cookies-and-sessions.md) | Cookie attributes, signed/encrypted/ring cookies, sessions |
-| [Templates & renderers](docs/templates-and-renderers.md) | Template layouts/partials/loops, formats (XML/YAML/TOML/CSV/MessagePack/…), file templates |
+| [Templates & renderers](docs/templates-and-renderers.md) | Template layouts/partials/loops, formats (XML/YAML/TOML/CSV/MessagePack/...), file templates |
 | [Middleware](docs/middleware.md) | Every built-in middleware and how to write your own |
 | [Serving & transports](docs/serving.md) | `run*`, `run_exchange*`, `ServerConfig`, shutdown, TLS, Unix sockets, HTTP/2 |
 | [Streaming, SSE & WebSockets](docs/streaming.md) | Chunked streams, SSE rooms/replay, WebSocket routes, proxying, Exchange testing |
@@ -110,6 +116,13 @@ Full guides live in [`docs/`](docs/README.md):
 | [Brand and logo](docs/brand.md) | Master SVGs/PNGs, palette, clear space, favicons and app icons |
 | [Cookbook](docs/cookbook.md) | Copy-paste recipes for common API tasks |
 | [Differences from Gin](docs/differences-from-gin.md) | API mapping and intentional divergences |
+| [LLM guide](docs/llm-guide.md) | Practical guide for AI assistants, with recipes, gotchas and a source map |
+| [Agent skill](skills/vein/SKILL.md) | Installable skill for coding agents working with Vein |
+| [Agent notes](AGENTS.md) | Repository rules and verification steps for coding agents |
+
+If you are an AI assistant, start with [docs/llm-guide.md](docs/llm-guide.md). The repository
+also ships [llms.txt](llms.txt) for tool indexes and a self-contained skill under
+[`skills/vein/`](skills/vein/SKILL.md) with a quick reference and troubleshooting notes.
 
 ## Examples
 
@@ -139,5 +152,5 @@ blood bench -k context   # micro-benchmarks in bench/benchmarks.blood
 ```
 
 Deferred or externally blocked work (async handlers, socket-level request streaming,
-Tower-style layers, HTTP/3, …) is tracked in [`TODO_LATER.md`](TODO_LATER.md).
+Tower-style layers, HTTP/3, ...) is tracked in [`TODO_LATER.md`](TODO_LATER.md).
 Blood's TLS/crypto packages used by `pkg/http` and `pkg/tls` are early pre-alpha and unaudited.

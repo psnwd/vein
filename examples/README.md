@@ -24,16 +24,16 @@ Most servers listen on `:8080`; set `PORT=:9000` (or `127.0.0.1:9000`) to overri
 | `sessions/` | `vein.examples.sessions.main` | `tests.blood` | Cookie sessions over the shared store: login, guarded group, logout |
 | `uploads/` | `vein.examples.uploads.main` | `tests.blood` | Multipart uploads to disk, listing, inline vs attachment download |
 | `stream/` | `vein.examples.stream.main` | `tests.blood` | Exchange server: SSE room, WebSocket echo, chunked stream, `/shutdown`, tick hook |
-| `tls/` | `vein.examples.tls.main` | — | HTTPS via `vein.run_tls_on_signals` (TLS 1.3; `pkg/tls` is pre-alpha/unaudited) |
+| `tls/` | `vein.examples.tls.main` | n/a | HTTPS via `vein.run_tls_on_signals` (TLS 1.3; `pkg/tls` is pre-alpha/unaudited) |
 
 ## `notes_api/` walkthrough (the reference example)
 
 `notes_api` is the one to copy for a real JSON service. It wires:
 
-- **Middleware stack** — `request_id()`, `structured_logger()`, `secure_headers()`, `cors("*")`,
+- **Middleware stack**: `request_id()`, `structured_logger()`, `secure_headers()`, `cors("*")`,
   `gzip()`, `body_limit(128 KiB)`, `rate_limit(200/s, burst 400)`, `metrics("/metrics")`,
   `tracing("notes-api")`, in registration order so every route inherits them.
-- **Startup hook + typed state** — `e.on_startup(seed_notes)` stores a `NotesState` via
+- **Startup hook + typed state**: `e.on_startup(seed_notes)` stores a `NotesState` via
   `Lifecycle.set`; handlers read/write it with `c.managed<NotesState>` / `c.set_managed`.
 - **Extractors and rejections**:
   - `c.extract<vein.BearerToken>()` in `require_auth` middleware; wrong token ->
@@ -43,9 +43,9 @@ Most servers listen on `:8080`; set `PORT=:9000` (or `127.0.0.1:9000`) to overri
   - `c.extract<vein.Query<PageQuery>>()` / `c.extract<vein.Uri<NoteId>>()` -> `400` with
     `{"error":"invalid query"}` / `{"error":"invalid uri"}`.
   - `c.extract_body<vein.Validated<UpdateNote>>()` for partial PATCH updates.
-- **Catcher** — `e.catcher(404, catcher_not_found)` renders one JSON 404 shape for unmatched
+- **Catcher**: `e.catcher(404, catcher_not_found)` renders one JSON 404 shape for unmatched
   routes and missing notes.
-- **Content negotiation** — `list_notes` serves JSON by default and TSV lines when
+- **Content negotiation**: `list_notes` serves JSON by default and TSV lines when
   `Accept: text/plain` is negotiated.
 
 Try it:
@@ -84,21 +84,21 @@ Expected request-id / security headers on every response include `X-Request-Id`,
 
 ## Other examples at a glance
 
-- **`hello/`** — `GET /ping` (JSON), `GET /hello/:name`, `GET /missing` (custom 404
+- **`hello/`**: `GET /ping` (JSON), `GET /hello/:name`, `GET /missing` (custom 404
   `{"message":"no such route"}`).
-- **`todo/`** — `GET/POST /todos`, `GET/PATCH/DELETE /todos/:id`; create with `{"title":"x"}`,
+- **`todo/`**: `GET/POST /todos`, `GET/PATCH/DELETE /todos/:id`; create with `{"title":"x"}`,
   patch with `{"done":true}`; blank title -> 422, non-numeric id -> 400.
-- **`templates/`** — `GET /`, `GET /?name=Grace`, `GET /about`, `GET /assets/style.css`.
-- **`auth/`** — `curl -u admin:s3cret /admin/stats`; `POST /login` trades credentials for a
+- **`templates/`**: `GET /`, `GET /?name=Grace`, `GET /about`, `GET /assets/style.css`.
+- **`auth/`**: `curl -u admin:s3cret /admin/stats`; `POST /login` trades credentials for a
   demo Bearer token; `/me` needs Bearer; `/secret` needs `X-Api-Key: key-42`.
-- **`sessions/`** — `curl -c cookies.txt -X POST /login -H 'Content-Type: application/json'
+- **`sessions/`**: `curl -c cookies.txt -X POST /login -H 'Content-Type: application/json'
   -d '{"username":"ada","password":"lovelace"}'`, then `curl -b cookies.txt /account/me`,
   `curl -b cookies.txt -X POST /account/logout`.
-- **`uploads/`** — `curl -F 'file=@README.md' -F 'note=demo' $BASE/files`; `GET /files`,
+- **`uploads/`**: `curl -F 'file=@README.md' -F 'note=demo' $BASE/files`; `GET /files`,
   `GET /files/<name>`, `?download=1` for attachment. `UPLOAD_DIR` overrides `uploads`.
-- **`stream/`** — `curl -N $BASE/events/demo` (SSE tick), `curl -N $BASE/stream` (chunked),
+- **`stream/`**: `curl -N $BASE/events/demo` (SSE tick), `curl -N $BASE/stream` (chunked),
   `ws://localhost:8080/ws/demo` (echo), `curl $BASE/shutdown` (graceful stop).
-- **`tls/`** — build a test CA + `localhost` leaf (commands in `tls/main.blood`), then
+- **`tls/`**: build a test CA + `localhost` leaf (commands in `tls/main.blood`), then
   `TLS_CERT=cert.pem TLS_KEY=key.pem PORT=8443 blood run examples/tls/main.blood` and
   `curl --cacert ca.pem https://localhost:8443/ping`.
 

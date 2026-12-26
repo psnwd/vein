@@ -45,7 +45,7 @@ e.group("/api") { mut g =>
   matches with the trailing slash toggled redirect (`301` for `GET`, `307` otherwise, query kept).
   Off by default.
 - **Fixed-path redirects:** `e.set_redirect_fixed_path(true)` (Gin's `RedirectFixedPath`) also
-  tries the cleaned path — repeated slashes collapsed, `.`/`..` segments resolved — and its
+  tries the cleaned path (repeated slashes collapsed, `.`/`..` segments resolved) and its
   trailing-slash toggle, e.g. `//users//42` -> `/users/42`, `/a/../users/42` -> `/users/42`.
 - **Static files:** `e.static_dir("/assets", "./public")` serves a directory under a URL prefix
   (`GET /assets/*filepath`, plus the bare `/assets` path for the index), and

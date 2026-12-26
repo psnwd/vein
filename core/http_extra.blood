@@ -52,7 +52,7 @@ pub fn Context.send_not_modified(mut c: Context, etag: str) {
 }
 
 /// Writes status `code` with `Content-Type: application/json; charset=utf-8` and the
-/// already-encoded JSON text `json` as the body (no re-encoding — useful to store/replay bodies
+/// already-encoded JSON text `json` as the body (no re-encoding, useful to store/replay bodies
 /// verbatim).
 pub fn Context.json_text(mut c: Context, code: u16, json: str) {
     c.status = code
@@ -103,8 +103,8 @@ pub fn Context.idempotency_key(c: Context) -> Option<str> {
 
 /// Looks up a stored idempotency record under `key` (stored as `"v.idem.$key"`; include the caller
 /// identity in `key` when keys are client-chosen). When a record exists and is at most `ttl_secs`
-/// old (`0` disables expiry), writes it back as the response — header `Idempotent-Replayed: true`,
-/// stored status and JSON body — aborts the chain, and returns `true`. Returns `false` (and
+/// old (`0` disables expiry), writes it back as the response, header `Idempotent-Replayed: true`,
+/// stored status and JSON body, aborts the chain, and returns `true`. Returns `false` (and
 /// changes nothing) when there is no fresh record.
 pub fn Context.idempotency_replay(mut c: Context, key: str, ttl_secs: u64) -> bool {
     let slot: str = "$IDEM_PREFIX$key"
