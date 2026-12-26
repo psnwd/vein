@@ -65,8 +65,6 @@ find things in the source. The short versions are:
     icons.
 17. [LLM guide](llm-guide.md): practical guide for AI assistants, with recipes, gotchas and a
     source file map.
-18. [Deferred work (TODO_LATER.md)](../TODO_LATER.md): items blocked outside this package
-    (async handlers, socket-level request streaming, generic layers, HTTP/3, and similar).
 
 ## Runnable examples
 

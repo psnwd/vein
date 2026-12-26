@@ -242,7 +242,7 @@ See [testing.md](testing.md) and `server/testkit.blood`.
   `c.stream_from`, SSE, or a WebSocket.
 - **`client_ip` is derived from headers.** Peer address (`ConnectInfo`) and mTLS identity are
   not exposed by the buffered `pkg/http` requests.
-- **Blocked features are listed in `TODO_LATER.md`.** That covers async resumable handlers,
+- **Some features are blocked outside this package.** That covers async resumable handlers,
   socket-level request streaming, generic composable layers, HTTP/3, mTLS peer info and route
   ranking/forwarding.
 

@@ -198,6 +198,6 @@ blood lint               # style and lint advice
 blood bench -k context   # micro-benchmarks in bench/benchmarks.blood
 ```
 
-Deferred or externally blocked work (async handlers, socket-level request streaming, generic composable
-layers, HTTP/3, and similar) is tracked in [`TODO_LATER.md`](TODO_LATER.md). Blood's TLS and
-crypto packages used by `pkg/http` and `pkg/tls` are early pre-alpha and unaudited.
+Some work is deferred or blocked outside this package (async handlers, socket-level request
+streaming, generic composable layers, HTTP/3, and similar). Blood's TLS and crypto packages used by
+`pkg/http` and `pkg/tls` are early pre-alpha and unaudited.

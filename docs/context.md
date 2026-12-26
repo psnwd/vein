@@ -182,7 +182,7 @@ fn create_order(mut c: vein.Context) {
 }
 ```
 
-**Handler randomness:** handlers cannot call `std.sys.Random` directly (see `TODO_LATER.md`), so
+**Handler randomness:** handlers cannot call `std.sys.Random` directly, so
 vein exposes an engine-wide generator seeded from it. Call `e.seed_entropy()` once in `main`
 inside the `provide { std.sys.Host }` block (it draws 32 bytes from `std.sys.Random`), then
 `c.random_bytes(n)` / `c.random_hex(bytes)` / `c.random_u64()` work from any plain handler. The
