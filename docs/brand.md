@@ -13,22 +13,23 @@ audit; the source gradient is intentionally not reproduced.
 
 | File | Use |
 |---|---|
-| `vein-logo-horizontal-light.svg` / `.png` | Full colour lockup on light backgrounds (ink wordmark) |
-| `vein-logo-horizontal-dark.svg` / `.png` | Full colour lockup on dark backgrounds (paper-white wordmark) |
-| `vein-logo-stacked-light.svg` / `.png` | Centred stacked lockup for square/vertical spaces |
-| `vein-logo-stacked-dark.svg` / `.png` | Stacked lockup on dark backgrounds |
-| `vein-mark.svg` / `.png` | Symbol only (red + deep crimson fold) |
-| `vein-mark-mono-black.svg` / `.png`, `vein-mark-mono-white.svg` / `.png` | One-colour symbol for stamps, engraving, watermarks |
-| `vein-logo-mono-black.svg` / `.png`, `vein-logo-mono-white.svg` / `.png` | Single-colour horizontal lockup |
-| `vein-wordmark-light.svg` / `.png`, `vein-wordmark-dark.svg` / `.png` | Wordmark without the symbol (with red drop) |
-| `favicon.svg`, `favicon-mark.svg`, `favicon-v-tile.svg`, `favicon.ico`, `site.webmanifest` | Browser favicon: simplified wordmark **V** in Signal Red on a rounded `#0C0C10` tile (`favicon.svg`, 16/32/48/256 PNGs + multi-size `.ico`); `favicon-mark.svg` is the full branching mark on the tile; `favicon-v-tile.svg` is the white-V-on-red alt tile; manifest wires 32/192/512 + maskable icons |
-| `favicon-16.png`, `favicon-32.png`, `favicon-48.png`, `favicon-256.png`, `apple-touch-icon.png` (180), `icon-192.png`, `icon-512.png` | Web/app icon sizes (`apple-touch` + 192/512 use the rich full-mark tile `favicon-fold.svg`) |
-| `icon-maskable.svg`, `icon-maskable-512.png` | Maskable PWA icon (full-bleed dark tile, mark in the safe zone) |
+| `vein-logo-horizontal-light.svg` | Full colour lockup on light backgrounds (ink wordmark) |
+| `vein-logo-horizontal-dark.svg` | Full colour lockup on dark backgrounds (paper-white wordmark) |
+| `vein-logo-stacked-light.svg` | Centred stacked lockup for square/vertical spaces |
+| `vein-logo-stacked-dark.svg` | Stacked lockup on dark backgrounds |
+| `vein-mark.svg` | Symbol only (red + deep crimson fold) |
+| `vein-mark-mono-black.svg`, `vein-mark-mono-white.svg` | One-colour symbol for stamps, engraving, watermarks |
+| `vein-logo-mono-black.svg`, `vein-logo-mono-white.svg` | Single-colour horizontal lockup |
+| `vein-wordmark-light.svg`, `vein-wordmark-dark.svg` | Wordmark without the symbol (with red drop) |
+| `favicon.svg`, `favicon-mark.svg`, `favicon-v-tile.svg`, `favicon-fold.svg`, `favicon.ico`, `site.webmanifest` | Browser favicon: simplified wordmark **V** in Signal Red on a rounded `#0C0C10` tile (`favicon.svg`; `favicon.ico` packs 16/32/48 sizes); `favicon-mark.svg` and `favicon-fold.svg` are the full branching mark on the tile; `favicon-v-tile.svg` is the white-V-on-red alt tile; manifest wires 32/192/512 + maskable icons |
+| `icon-maskable.svg` | Maskable PWA icon source (full-bleed dark tile, mark in the safe zone) |
 
-SVG masters are plain geometric paths (no live `<text>`, raster or filters); PNG exports are
-high-resolution transparent renders. The browser favicon (`favicon.svg`) is a small-size cut
-using the rounded wordmark **V** on the dark tile so it stays crisp at 16 px; `favicon-fold.svg`
-and `favicon-mark.svg` keep the full branching-vein mark on the tile for 180–512 px app icons.
+SVG masters are plain geometric paths (no live `<text>`, raster or filters). Raster PNG exports
+(logo lockups, 16/32/48/256 favicons, 180 Apple touch icon, 192/512 and maskable app icons) are
+generated from these masters when needed and are not tracked here, so cloning `vein` stays small.
+The browser favicon (`favicon.svg`) is a small-size cut using the rounded wordmark **V** on the
+dark tile so it stays crisp at 16 px; `favicon-fold.svg` and `favicon-mark.svg` keep the full
+branching-vein mark on the tile for 180-512 px app icons.
 
 ## Palette
 
@@ -64,7 +65,8 @@ Audited with the logo-design skill's `svg_audit.py`:
 - `vein-mark.svg`: **100/100** (2 colours, 88 anchors, margins balanced).
 - `vein-logo-horizontal-light.svg`: **91/100** (3 colours, 172 anchors; the remaining advice
   points at near-miss angles on rounded wordmark strokes, which is expected for curved type).
-- `favicon.svg`: **100/100** (2 colours, 83 anchors, no issues).
+- `favicon.svg`: **99/100** (2 colours, 64 anchors).
+- `favicon-mark.svg`: **100/100** (2 colours, full branching mark on tile).
 - `favicon.svg` was checked at 16/32/48 px; the red V remains legible on the dark tile.
 
 ## Where it is used
@@ -72,5 +74,5 @@ Audited with the logo-design skill's `svg_audit.py`:
 - Repository README header (light/dark `<picture>` via `assets/brand/vein-logo-horizontal-*.svg`).
 - Docs index and this guide.
 - Website `blood-vein-website`: hero/footer logo (`public/vein-logo.png` / `.webp`),
-  docs logos (`public/logo/dark.png`, `light.png`), mark (`public/vein-mark.png`), favicon,
+  docs logos (`docs/logo/dark.png`, `light.png`), mark (`public/vein-mark.png`), favicon,
   Apple touch icon and maskable app icons are rendered from these masters.
