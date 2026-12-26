@@ -157,3 +157,220 @@ pub fn etag_guard(mut c: Context) {
         let _ = c.headers.remove("Content-Length")
     }
 }
+
+/// Formats `unix_secs` as an HTTP-date `Last-Modified` header and stores the timestamp for
+/// conditional request handling by `Engine.last_modified()`.
+pub fn Context.set_last_modified(mut c: Context, unix_secs: u64) {
+    let ns: i64 = unix_secs.to_i64() * 1_000_000_000i64
+    c.set_last_modified_ns(ns)
+}
+
+/// Like `Context.set_last_modified`, with nanosecond precision since the Unix epoch.
+pub fn Context.set_last_modified_ns(mut c: Context, ns: i64) {
+    let stored: str = ""
+    stored.push_i64(ns)
+    c.set("last_modified_ns", stored)
+    c.header_set("Last-Modified", http.format_date(std.time.Timestamp { ns }))
+}
+
+priv fn lm_month_number(raw: str) -> i64 {
+    let m: str = std.text.ascii_lower_str(raw.trim().clone())
+    if m == "jan" { return 1i64 }
+    if m == "feb" { return 2i64 }
+    if m == "mar" { return 3i64 }
+    if m == "apr" { return 4i64 }
+    if m == "may" { return 5i64 }
+    if m == "jun" { return 6i64 }
+    if m == "jul" { return 7i64 }
+    if m == "aug" { return 8i64 }
+    if m == "sep" { return 9i64 }
+    if m == "oct" { return 10i64 }
+    if m == "nov" { return 11i64 }
+    if m == "dec" { return 12i64 }
+    0i64
+}
+
+priv fn lm_parse_u64(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Parses an IMF-fixdate header (`Sun, 06 Nov 1994 08:49:37 GMT`) to Unix nanoseconds.
+pub fn parse_http_date_ns(raw: str) -> Option<i64> {
+    let parts: Vec<str> = []
+    for p in raw.trim().clone().split(" ") {
+        let t: str = p.trim().clone()
+        if t.len() > 0u64 { parts.push(t) }
+    }
+    let off: u64 = if parts.len() == 6u64 {
+        1u64
+    } else if parts.len() == 5u64 {
+        0u64
+    } else {
+        return .None
+    }
+    let .Some(day) = lm_parse_u64(parts[off].clone()) else { return .None }
+    let month: i64 = lm_month_number(parts[off + 1u64].clone())
+    let .Some(year) = lm_parse_u64(parts[off + 2u64].clone()) else { return .None }
+    if month < 1i64 || month > 12i64 || day < 1u64 || day > 31u64 { return .None }
+    let iso: str = "${parts[off + 2u64]}-"
+    if month < 10i64 { iso.push("0") }
+    iso.push_i64(month)
+    iso.push("-")
+    if day < 10u64 { iso.push("0") }
+    iso.push_u64(day)
+    iso.push("T")
+    iso.push(parts[off + 3u64])
+    iso.push("Z")
+    let ts_opt: Option<std.time.Timestamp> = try { .Some(std.time.parse_rfc3339(iso)?) } catch { std.Malformed { .. } => .None }
+    let _ = year
+    match ts_opt {
+        .Some(ts) => .Some(ts.ns),
+        .None => .None,
+    }
+}
+
+/// Checks `If-Match` against `etag` and answers `412 Precondition Failed` with
+/// `{"error":"precondition failed"}` and an aborted chain when it does not match. Returns `true`
+/// when the request may proceed (header absent, `*`, or the tag matches strongly). Use before
+/// mutating a resource: `if !c.enforce_if_match(current_etag) { return }`.
+pub fn Context.enforce_if_match(mut c: Context, etag: str) -> bool {
+    if c.if_match(etag) { return true }
+    c.abort_with_json<BindError>(412u16, BindError { error: "precondition failed" })
+    false
+}
+
+/// Adds Last-Modified handling: when a handler calls `c.set_last_modified(...)` /
+/// `c.set_last_modified_ns(...)`, a matching `If-Modified-Since` turns a `200` GET/HEAD response
+/// into `304 Not Modified` with an empty body (unless `If-None-Match` is present, which takes
+/// precedence). The `Last-Modified` header itself is set by the handler helper.
+pub fn Engine.last_modified(mut e: Engine) {
+    e.use(last_modified_guard)
+}
+
+/// Last-Modified middleware; see `Engine.last_modified`.
+pub fn last_modified_guard(mut c: Context) {
+    c.next()
+    let method: str = c.method_name()
+    if method != "GET" && method != "HEAD" { return }
+    if c.status != 200u16 || c.stream_mode || c.send_file_path.len() > 0u64 { return }
+    if c.header("If-None-Match") is .Some(_) { return }
+    let stored_opt: Option<str> = c.get("last_modified_ns")
+    let .Some(stored) = stored_opt else { return }
+    let parsed: Option<i64> = try { .Some(std.num.parse_i64(stored.trim())?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(lm_ns) = parsed else { return }
+    if c.headers.get("Last-Modified") is .None {
+        c.header_set("Last-Modified", http.format_date(std.time.Timestamp { ns: lm_ns }))
+    }
+    let ims_opt: Option<str> = c.header("If-Modified-Since")
+    let .Some(ims_text) = ims_opt else { return }
+    let ims_opt_ns: Option<i64> = parse_http_date_ns(ims_text)
+    let .Some(ims_ns) = ims_opt_ns else { return }
+    // Compare at one-second resolution (HTTP-date has second precision).
+    if ims_ns / 1_000_000_000i64 >= lm_ns / 1_000_000_000i64 {
+        c.status = 304u16
+        c.body.clear()
+        let _ = c.headers.remove("Content-Type")
+        let _ = c.headers.remove("Content-Length")
+    }
+}
+
+/// Config key holding the response-cache lifetime in seconds (`0` means no expiry).
+pub const RESPONSE_CACHE_TTL_CONFIG: str = "vein.response_cache.ttl"
+priv const RESPONSE_CACHE_PREFIX: str = "vein.response_cache.entry."
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CachedResponse {
+    pub status: u16,
+    pub content_type: str,
+    pub body_hex: str,
+    pub stored_at: i64,
+    pub etag: str = "",
+    pub cache_control: str = "",
+}
+
+/// Adds a shared in-process response cache for anonymous `GET` `200` responses, stored in the
+/// engine's shared store (so it is shared by `Engine.share` listeners and can persist with
+/// `Engine.set_store_file`). Requests carrying `Cookie` or `Authorization` bypass the cache;
+/// responses with `Set-Cookie` or `Cache-Control: no-store` / `private` are not stored. Served
+/// hits carry `X-Cache: HIT`, misses `X-Cache: MISS`. `ttl_secs = 0` keeps entries until evicted
+/// or cleared from the store.
+pub fn Engine.response_cache(mut e: Engine, ttl_secs: u64) {
+    let ttl: str = ""
+    ttl.push_u64(ttl_secs)
+    e.set_config(RESPONSE_CACHE_TTL_CONFIG, ttl)
+    e.use(response_cache_guard)
+}
+
+priv fn rc_is_private(cc_lower: str) -> bool {
+    cc_lower.contains("no-store") || cc_lower.contains("private")
+}
+
+/// Response-cache middleware; see `Engine.response_cache`.
+pub fn response_cache_guard(mut c: Context) {
+    let ttl_text: Option<str> = c.config(RESPONSE_CACHE_TTL_CONFIG)
+    let .Some(ttl_raw) = ttl_text else {
+        c.next()
+        return
+    }
+    if c.method_name() != "GET" {
+        c.next()
+        return
+    }
+    if c.get_header("Authorization").len() > 0u64 || c.get_header("Cookie").len() > 0u64 {
+        c.header_set("X-Cache", "BYPASS")
+        c.next()
+        return
+    }
+    let ttl: u64 = std.num.parse_u64(ttl_raw.trim()) ?? 60u64
+    let query: str = std.bytes.to_str(c.req.query()) ?? ""
+    let key: str = "${c.get_header("Host")}|${c.full_path()}?${query}"
+    let slot: str = "${RESPONSE_CACHE_PREFIX}${key}"
+    let now: i64 = c.now_unix()
+    let hit: Option<CachedResponse> = c.store_get<CachedResponse>(slot.clone())
+    match hit {
+        .Some(rec) => {
+            let fresh: bool = ttl == 0u64 || now - rec.stored_at <= ttl.to_i64()
+            if fresh {
+                c.status = rec.status
+                if rec.content_type.len() > 0u64 { c.header_set("Content-Type", rec.content_type.clone()) }
+                if rec.etag.len() > 0u64 { c.header_set("ETag", rec.etag.clone()) }
+                if rec.cache_control.len() > 0u64 { c.header_set("Cache-Control", rec.cache_control.clone()) }
+                let body: Vec<u8> = hex_decode(rec.body_hex) ?? []
+                c.body.clear()
+                c.body.push_bytes(body.view_of())
+                c.header_set("X-Cache", "HIT")
+                c.abort()
+                return
+            }
+            c.store_delete(slot.clone())
+        },
+        .None => {},
+    }
+    c.next()
+    if c.status != 200u16 || c.stream_mode || c.send_file_path.len() > 0u64 { return }
+    if c.headers.get("Set-Cookie") is .Some(_) { return }
+    let cc_hdr: str = match c.headers.get("Cache-Control") { .Some(v) => v.to_owned(), .None => "" }
+    let cc_lower: str = std.text.ascii_lower_str(cc_hdr).clone()
+    if rc_is_private(cc_lower) { return }
+    let ct: str = match c.headers.content_type() {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+    let cc: str = cc_hdr.clone()
+    let etag: str = match c.headers.get("ETag") { .Some(v) => v.to_owned(), .None => "" }
+    c.store_set(slot.clone(), CachedResponse {
+        status: c.status,
+        content_type: ct,
+        body_hex: hex_encode(c.body.view_of()),
+        stored_at: now,
+        etag,
+        cache_control: cc,
+    })
+    c.header_set("X-Cache", "MISS")
+}

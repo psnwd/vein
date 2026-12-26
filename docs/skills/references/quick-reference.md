@@ -20,9 +20,11 @@ named in each section.
 - Redirects: `set_redirect_trailing_slash(true)`, `set_redirect_fixed_path(true)`.
 - Static files: `e.static_dir("/assets", "public")`, `e.static_file("/favicon.ico", "favicon.ico")`,
   `e.static_dir_with(prefix, dir, vein.StaticOptions { directory_listing, listing_sort,
-  listing_include_hidden, spa_fallback, precompressed, dynamic_compression, compression_level,
-  compression_min_size, index, cache_control, symlinks, redirect_trailing_slash,
-  max_buffered_bytes, nosniff, sniff_content_type })`.
+  listing_include_hidden, listing_filter, spa_fallback, not_found, precompressed,
+  dynamic_compression, compression_level, compression_min_size, index, cache_control,
+  cache_policy_preset, symlinks, redirect_trailing_slash, max_buffered_bytes, nosniff,
+  sniff_content_type })`; `vein.static_cache_header(options)` returns the effective
+  `Cache-Control` value.
 - Automatic `OPTIONS`: `e.auto_options()` / `e.set_auto_options(on)`, `e.auto_options_enabled()`.
 
 ## Context
@@ -38,7 +40,8 @@ Response: `status`, `header_set`, `header_add`, `json`, `json_ok`, `json_pretty`
 `sse_topic`, `sse_heartbeat`, `sse_queue_limit`, `no_content`, `set_cookie`, `set_cookie_secure`,
 `set_cookie_with`, `delete_cookie`, `set_cookie_signed`, `set_cookie_private`,
 `set_cookie_signed_ring`, `set_cookie_private_ring`, `render_html`, `render_template`,
-`set_etag`, `send_not_modified`, `cache_control`, `csp_nonce`, `csp_nonce_attr`,
+`set_etag`, `send_not_modified`, `cache_control`, `set_last_modified`,
+`set_last_modified_ns`, `enforce_if_match`, `csp_nonce`, `csp_nonce_attr`,
 `accepts_language`, `negotiate_language`, `accepts_charset`, `negotiate_charset`,
 `xml_value`, `yaml_value`, `toml`, `csv`, `msgpack`,
 `protobuf`, `bson`, `ndjson`.
@@ -78,15 +81,21 @@ Per format (each has a `should_bind_*` twin that returns `None` instead of abort
   `bind_multipart_mapped<F>`, `bind_query_mapped<F>`, `bind_uri_mapped<F>`,
   `bind_header_mapped<F>` for `@derive(vein.Form)` structs.
 - Validation: `c.validate(value) -> bool`, `c.bind_validated<T>() -> Option<T>`, `value.validate()`
-  returns `Vec<FieldError>`. JSON Schema: `json_schema_of<T>()`, `Validate.json_schema()`. Format
-  helpers: `is_valid_email`, `is_valid_uuid`, `is_valid_uuid_version`, `is_valid_guid`,
-  `is_valid_hostname`, `is_valid_http_url`, `is_valid_ipv4`, `is_valid_ipv6`, `is_valid_ip`,
-  `is_valid_cidrv4`, `is_valid_cidrv6`, `is_valid_cidr`, `is_valid_mac`, `is_valid_mac_with`,
-  `is_valid_base64`, `is_valid_base64url`, `is_valid_hex`, `is_valid_e164`, `is_valid_iso_date`,
-  `is_valid_iso_time`, `is_valid_iso_time_precision`, `is_valid_iso_datetime`,
-  `is_valid_iso_datetime_opts`, `is_valid_credit_card`, `is_valid_iban`, `is_valid_jwt`,
-  `is_valid_hash`, `is_valid_emoji`, `is_valid_nanoid`, `is_valid_cuid`, `is_valid_cuid2`,
-  `is_valid_ulid`, `is_valid_currency_code`, `is_uppercase_text`, `is_lowercase_text`.
+  returns `Vec<FieldError>` (`field`, `message`, plus optional `code`, `expected`, `rule` emitted
+  when the struct uses `@vein.Validate(detailed)`). Localized messages:
+  `vein.ValidationMessages.locale("en" | "fr" | "es" | "de")`, `messages.set(code, text)`,
+  `c.validate_with_messages(value, messages)`, `c.bind_validated_with_messages<T>(messages)`,
+  `c.bind_form_mapped_validated_with_messages<F>(messages)`. JSON Schema:
+  `json_schema_of<T>()`, `Validate.json_schema()`. Format helpers: `is_valid_email`,
+  `is_valid_uuid`, `is_valid_uuid_version`, `is_valid_guid`, `is_valid_hostname`,
+  `is_valid_http_url`, `is_valid_ipv4`, `is_valid_ipv6`, `is_valid_ip`, `is_valid_cidrv4`,
+  `is_valid_cidrv6`, `is_valid_cidr`, `is_valid_mac`, `is_valid_mac_with`, `is_valid_base64`,
+  `is_valid_base64url`, `is_valid_hex`, `is_valid_e164`, `is_valid_iso_date`, `is_valid_iso_time`,
+  `is_valid_iso_time_precision`, `is_valid_iso_datetime`, `is_valid_iso_datetime_opts`,
+  `is_valid_credit_card`, `is_valid_iban`, `is_valid_jwt`, `is_valid_hash`, `is_valid_emoji`,
+  `is_valid_nanoid`, `is_valid_cuid`, `is_valid_cuid2`, `is_valid_ulid`, `is_valid_xid`,
+  `is_valid_ksuid`, `is_valid_iso_duration`, `is_valid_currency_code`, `is_uppercase_text`,
+  `is_lowercase_text`.
 
 Derives:
 
@@ -105,10 +114,12 @@ Derives:
   oneof, email, url, http_url, regex, prefix, suffix, contains, uuid, uuid_version, guid,
   hostname, ipv4, ipv6, ip, cidrv4, cidrv6, cidr, mac, mac_delimiter, base64, base64url, hex,
   e164, iso_date, iso_time, iso_datetime, iso_precision, iso_datetime_local, credit_card, iban,
-  jwt, hash, emoji, nanoid, cuid, cuid2, ulid, currency_code, uppercase, lowercase, multiple_of,
+  jwt, hash, emoji, nanoid, cuid, cuid2, ulid, xid, ksuid, iso_duration, currency_code,
+  uppercase, lowercase, multiple_of,
   min_f, max_f, multiple_of_f, positive, nonnegative, negative, nonpositive, unique, eq_field,
-  ne_field, nested, custom, message)` on fields. Traits: `FieldCheck`, `FieldText`,
-  `FieldNumber`, `FieldFloatRule`, `FieldUnique`, `FieldRule`.
+  ne_field, nested, custom, message)` on fields; the struct header `@vein.Validate(detailed)`
+  adds `code`, `expected` and `rule` to serialized `FieldError` values. Traits: `FieldCheck`,
+  `FieldText`, `FieldNumber`, `FieldFloatRule`, `FieldUnique`, `FieldRule`.
 
 ## Extractors
 
@@ -128,17 +139,19 @@ Rejections: `c.reject(vein.Rejection.bad_request("..."))` and friends; statuses 
 
 ## Middleware
 
-`logger`, `structured_logger`, `structured_logger_with` (`AccessLogConfig` sampling/redaction),
+`logger`, `structured_logger`, `structured_logger_with` (`AccessLogConfig` sampling and
+`redact_user` / `redact_client_ip` / `redact_user_agent` / `redact_path` / `redact_request_id`),
 `basic_auth`, `basic_accounts`, `api_keys`, `api_keys_header`, `jwt_hs256`, `jwt_auth`, `cors`,
 `cors_with`, `gzip`, `gzip_with`, `compress`, `compress_with`, `request_decompression`,
 `request_decompression_with`, `body_limit`, `timeout_ms`, `rate_limit`, `rate_limit_global`,
-`rate_limit_with` (`ip`, `global`, `api_key`, `user`, `session`, `route`, `header:<Name>`),
-`csrf`, `csrf_with`, `set_trusted_proxies`, `request_id`, `secure_headers`,
-`secure_headers_with` (`SecurityPolicy`; CSP `{nonce}`), `allowed_hosts`, `maintenance`,
-`maintenance_with`, `etag`, `etag_with`, `cache_control`, `cache_policy` (`CachePolicy`),
-`flash`, `metrics`, `tracing`. A custom middleware is `fn(mut c: vein.Context)` that calls
-`c.next()`. `vein.chosen_encoding(accept)`, `vein.encoding_quality(accept, coding)`,
-`vein.cache_control_header(policy)`, `vein.host_without_port(host)` and
+`rate_limit_with`, `rate_limit_fixed`, `rate_limit_sliding` (`ip`, `global`, `api_key`, `user`,
+`session`, `route`, `header:<Name>`), `csrf`, `csrf_with`, `set_trusted_proxies`, `request_id`,
+`secure_headers`, `secure_headers_with` (`SecurityPolicy`; CSP `{nonce}`), `allowed_hosts`,
+`maintenance`, `maintenance_with`, `etag`, `etag_with`, `last_modified`, `cache_control`,
+`cache_policy` (`CachePolicy`), `response_cache`, `flash`, `metrics`, `tracing`. A custom
+middleware is `fn(mut c: vein.Context)` that calls `c.next()`. `vein.chosen_encoding(accept)`,
+`vein.encoding_quality(accept, coding)`, `vein.cache_control_header(policy)`,
+`vein.parse_http_date_ns(text)`, `vein.host_without_port(host)` and
 `vein.host_matches_patterns(host, patterns)` are public helpers.
 
 ## Cookies, sessions, state
@@ -190,7 +203,13 @@ Multiple listeners: `vein.Engine.share(e)` clones routes/hooks/config and shares
 shutdown, telemetry and cron state; each linear handle needs its own `run*` call or `close`.
 Automatic `OPTIONS`: `e.auto_options()` / `e.set_auto_options(on)`.
 OpenAPI / JSON Schema: `e.schema<T>("Name")`, `e.schema_json("Name")`, `e.openapi()`,
-`e.openapi_with(title, version)`, `vein.openapi_path(pattern)`, `vein.json_schema_of<T>()`.
+`e.openapi_with(title, version)`, `e.route_request_schema(name, schema)`,
+`e.route_response_schema(name, schema)`, `e.route_tags(name, tags)`,
+`e.route_security(name, schemes)`, `e.route_query_param(name, OpenApiParam)`,
+`e.route_header_param(name, OpenApiParam)`, `e.openapi_security(name, OpenApiSecurityScheme)`,
+`e.openapi_security_json(name, json)`, `e.openapi_server(url, description = "")`,
+`e.openapi_tag(name, description = "")`, `vein.openapi_path(pattern)`,
+`vein.json_schema_of<T>()`.
 
 `ServerConfig`: `max_conns`, `drain_ms`, `tick_ms`, `max_body`, `max_chunked_wire`, `idle_ms`,
 `read_progress_ms`, `write_ms`, `linger_ms`, `linger_max_bytes`, `max_requests`,
@@ -199,6 +218,20 @@ OpenAPI / JSON Schema: `e.schema<T>("Name")`, `e.schema_json("Name")`, `e.openap
 Shutdown: `e.shutdown_handle()`, `Shutdown.request(h)`, `Shutdown.is_requested(h)`,
 `Shutdown.share(h)`, `Shutdown.release(move h)`, `e.request_shutdown()`,
 `c.request_shutdown()`.
+
+## Templates
+
+- Register: `e.template(name, html)`, `e.template_layout(name, layout)`, `e.load_templates(dir)`,
+  `e.load_template_glob(pattern)`, `e.reload_templates()`, `e.enable_template_reload(on)`.
+- Render: `c.render_html(code, name, vars)`, `c.render_template(code, name, data)`;
+  `TemplateData` / `TemplateValue` for typed data.
+- Tags: `{{ key }}`, `{{{ key }}}`, `{{#if}}` / `{{else}}` / `{{/if}}`, `{{#unless}}` /
+  `{{/unless}}`, `{{#each}}` / `{{/each}}` (`{{@index}}`, `{{@first}}`, `{{@last}}`, `{{this}}`),
+  `{{#with}}` / `{{/with}}`, `{{> partial}}`, `{{! comment }}`,
+  `{{#macro name}}...{{/macro}}` and `{{@name key=value ...}}`.
+- Filters: `upper`, `lower`, `trim`, `length`, `default:"fallback"`, `join:", "`, `reverse`,
+  `date:"%Y-%m-%d"` (default `%Y-%m-%d`, RFC 3339 input formatted in UTC), plus custom
+  `e.template_filter("name", fn(str, str) -> str)` functions called as `{{ x | name:"arg" }}`.
 
 ## Streaming
 

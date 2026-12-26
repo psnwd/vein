@@ -766,6 +766,94 @@ pub fn is_valid_ulid(text: str) -> bool {
 /// ISO 4217 active currency codes (SIX list, same set as Zod).
 pub const CURRENCY_CODES_PIPE: str = "|AED|AFN|ALL|AMD|AOA|ARS|AUD|AWG|AZN|BAM|BBD|BDT|BHD|BIF|BMD|BND|BOB|BOV|BRL|BSD|BTN|BWP|BYN|BZD|CAD|CDF|CHE|CHF|CHW|CLF|CLP|CNY|COP|COU|CRC|CUP|CVE|CZK|DJF|DKK|DOP|DZD|EGP|ERN|ETB|EUR|FJD|FKP|GBP|GEL|GHS|GIP|GMD|GNF|GTQ|GYD|HKD|HNL|HTG|HUF|IDR|ILS|INR|IQD|IRR|ISK|JMD|JOD|JPY|KES|KGS|KHR|KMF|KPW|KRW|KWD|KYD|KZT|LAK|LBP|LKR|LRD|LSL|LYD|MAD|MDL|MGA|MKD|MMK|MNT|MOP|MRU|MUR|MVR|MWK|MXN|MXV|MYR|MZN|NAD|NGN|NIO|NOK|NPR|NZD|OMR|PAB|PEN|PGK|PHP|PKR|PLN|PYG|QAR|RON|RSD|RUB|RWF|SAR|SBD|SCR|SDG|SEK|SGD|SHP|SLE|SOS|SRD|SSP|STN|SVC|SYP|SZL|THB|TJS|TMT|TND|TOP|TRY|TTD|TWD|TZS|UAH|UGX|USD|USN|UYI|UYU|UYW|UZS|VED|VES|VND|VUV|WST|XAD|XAF|XAG|XAU|XBA|XBB|XBC|XBD|XCD|XCG|XDR|XOF|XPD|XPF|XPT|XSU|XTS|XUA|XXX|YER|ZAR|ZMW|ZWG|"
 
+/// Whether `text` is a 20-character XID (`[0-9a-vA-V]`).
+pub fn is_valid_xid(text: str) -> bool {
+    if text.len() != 20u64 { return false }
+    for i in 0..20u64 {
+        let b: u8 = text.byte(i)
+        let ok: bool = vf_is_digit(b) || (b >= 'a' && b <= 'v') || (b >= 'A' && b <= 'V')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Whether `text` is a 27-character KSUID (ASCII letters and digits).
+pub fn is_valid_ksuid(text: str) -> bool {
+    if text.len() != 27u64 { return false }
+    for i in 0..27u64 {
+        if !vf_is_alnum(text.byte(i)) { return false }
+    }
+    true
+}
+
+/// Whether `text` is an ISO 8601-1 duration such as `P3Y6M4DT12H30M5S`, `PT15M` or `P2W`.
+pub fn is_valid_iso_duration(text: str) -> bool {
+    if text.len() < 2u64 || text.byte(0) != 'P' { return false }
+    let i: u64 = 1u64
+    let saw: bool = false
+    let date_stage: u64 = 0u64
+    while i < text.len() && text.byte(i) != 'T' {
+        let start: u64 = i
+        while i < text.len() && vf_is_digit(text.byte(i)) { i += 1u64 }
+        if i == start || i >= text.len() { return false }
+        let unit: u8 = text.byte(i)
+        i += 1u64
+        if unit == 'W' {
+            if saw || i != text.len() { return false }
+            return true
+        } else if unit == 'Y' {
+            if date_stage != 0u64 { return false }
+            date_stage = 1u64
+        } else if unit == 'M' {
+            if date_stage > 1u64 { return false }
+            date_stage = 2u64
+        } else if unit == 'D' {
+            if date_stage > 2u64 { return false }
+            date_stage = 3u64
+        } else {
+            return false
+        }
+        saw = true
+    }
+    if i < text.len() && text.byte(i) == 'T' {
+        i += 1u64
+        if i >= text.len() { return false }
+        let time_seen: bool = false
+        let time_stage: u64 = 0u64
+        while i < text.len() {
+            let start: u64 = i
+            while i < text.len() && vf_is_digit(text.byte(i)) { i += 1u64 }
+            if i == start { return false }
+            let has_frac: bool = false
+            if i < text.len() && (text.byte(i) == '.' || text.byte(i) == ',') {
+                i += 1u64
+                let fstart: u64 = i
+                while i < text.len() && vf_is_digit(text.byte(i)) { i += 1u64 }
+                if i == fstart { return false }
+                has_frac = true
+            }
+            if i >= text.len() { return false }
+            let unit: u8 = text.byte(i)
+            i += 1u64
+            if unit == 'H' {
+                if time_stage != 0u64 || has_frac { return false }
+                time_stage = 1u64
+            } else if unit == 'M' {
+                if time_stage > 1u64 || has_frac { return false }
+                time_stage = 2u64
+            } else if unit == 'S' {
+                if time_stage > 2u64 { return false }
+                time_stage = 3u64
+            } else {
+                return false
+            }
+            time_seen = true
+        }
+        if !time_seen { return false }
+        saw = true
+    }
+    saw
+}
 /// Whether `text` is a three-letter active ISO 4217 currency code.
 pub fn is_valid_currency_code(text: str) -> bool {
     if text.len() != 3u64 { return false }
@@ -800,6 +888,9 @@ pub fn validate_text_format(value: str, rule: str, arg: str) -> bool {
     if rule == "cuid2" { return is_valid_cuid2(value) }
     if rule == "ulid" { return is_valid_ulid(value) }
     if rule == "currency_code" { return is_valid_currency_code(value) }
+    if rule == "xid" { return is_valid_xid(value) }
+    if rule == "ksuid" { return is_valid_ksuid(value) }
+    if rule == "iso_duration" { return is_valid_iso_duration(value) }
     if rule == "base64" { return is_valid_base64(value) }
     if rule == "base64url" { return is_valid_base64url(value) }
     if rule == "hex" { return is_valid_hex(value) }

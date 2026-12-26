@@ -72,6 +72,8 @@ pub struct Context {
     priv flashes_out: Vec<FlashMessage> = [],
     /// Temporary upload paths queued with `Context.save_temp_upload`; removed after the response.
     priv temp_paths: Vec<str> = [],
+    /// Custom template filters registered with `Engine.template_filter`.
+    priv template_filters: Vec<(str, fn(str, str) -> str)> = [],
 }
 
 /// Builds a context in `priv` code (the `VeinApp` layer).

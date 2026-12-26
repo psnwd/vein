@@ -50,12 +50,35 @@ pub struct Route {
     pub summary: str = "",
     /// Typed / regex constraints from `:name<constraint>` segments, keyed by parameter name.
     pub constraints: Vec<(str, str)> = [],
+    /// Component schema name for the JSON request body (`Engine.route_request_schema`).
+    pub request_schema: str = "",
+    /// Component schema name for the JSON `200` response (`Engine.route_response_schema`).
+    pub response_schema: str = "",
+    /// OpenAPI tags (`Engine.route_tags`).
+    pub tags: Vec<str> = [],
+    /// Security scheme names required by this route (`Engine.route_security`).
+    pub security: Vec<str> = [],
+    /// Documented query parameters (`Engine.route_query_param`).
+    pub query_params: Vec<OpenApiParam> = [],
+    /// Documented header parameters (`Engine.route_header_param`).
+    pub header_params: Vec<OpenApiParam> = [],
     /// Producer for a lazily streamed route (`Engine.route_stream` / `Engine.get_stream`).
     priv producer: Option<fn(u64, mut StreamSink) -> bool> = .None,
     /// HTTP status for a producer route's response head (default `200`).
     priv producer_status: u16 = 200u16,
     /// Default `Content-Type` for a producer route (`""` leaves it unset).
     priv producer_content_type: str = "",
+}
+
+/// Documentation for one OpenAPI query or header parameter (`Engine.route_query_param` /
+/// `Engine.route_header_param`). `ty` is `"string"`, `"integer"`, `"number"`, `"boolean"`,
+/// `"uuid"`, `"date"` or `"date-time"`.
+@derive(std.Eq, std.Show)
+pub struct OpenApiParam {
+    pub name: str,
+    pub ty: str = "string",
+    pub required: bool = false,
+    pub description: str = "",
 }
 
 /// Public description of a registered route (from `Engine.route_list` / `Engine.route_info`).
@@ -75,6 +98,18 @@ pub struct RouteInfo {
     pub params: Vec<str> = [],
     /// `(name, constraint)` pairs from `:name<constraint>` segments.
     pub constraints: Vec<(str, str)> = [],
+    /// Component schema name for the JSON request body.
+    pub request_schema: str = "",
+    /// Component schema name for the JSON `200` response.
+    pub response_schema: str = "",
+    /// OpenAPI tags.
+    pub tags: Vec<str> = [],
+    /// Security scheme names.
+    pub security: Vec<str> = [],
+    /// Documented query parameters.
+    pub query_params: Vec<OpenApiParam> = [],
+    /// Documented header parameters.
+    pub header_params: Vec<OpenApiParam> = [],
 }
 
 /// The vein router. Create with `vein.new()` (no middleware) or `vein.default()` (with the
@@ -101,6 +136,10 @@ pub struct Engine {
     priv ws_max_message: u64 = 1_048_576u64,
     /// Whether automatic `OPTIONS` responses list allowed methods for a path.
     priv auto_options: bool = false,
+    /// Custom template filters registered with `Engine.template_filter`.
+    priv template_filters: Vec<(str, fn(str, str) -> str)>,
+    /// OpenAPI server entries registered with `Engine.openapi_server` (`(url, description)`).
+    priv openapi_servers: Vec<(str, str)>,
     /// Proxy lane configuration for `Engine.run_exchange*` (`None` uses the proxy default).
     priv pipe_config: Option<http.PipeConfig> = .None,
     /// Status-code error catchers registered with `Engine.catcher` (`(status, handler)`).
@@ -149,6 +188,8 @@ pub fn Engine.new() -> Engine {
         redirect_fixed_path: false,
         ws_max_message: 1_048_576u64,
         auto_options: false,
+        template_filters: [],
+        openapi_servers: [],
         pipe_config: .None,
         status_catchers: [],
         default_catcher: .None,
@@ -208,6 +249,8 @@ pub fn Engine.share(e: Engine) -> Engine {
         redirect_fixed_path: e.redirect_fixed_path,
         ws_max_message: e.ws_max_message,
         auto_options: e.auto_options,
+        template_filters: e.template_filters.clone(),
+        openapi_servers: e.openapi_servers.clone(),
         pipe_config: e.pipe_config,
         status_catchers: e.status_catchers.clone(),
         default_catcher: e.default_catcher,
@@ -460,6 +503,9 @@ pub struct StaticOptions {
     pub listing_sort: bool = true,
     /// Include entries flagged hidden by the filesystem layer in directory listings.
     pub listing_include_hidden: bool = false,
+    /// Optional comma-separated wildcard pattern(s) (`*.png, *.jpg`; `*` and `?`) filtering
+    /// directory listing entries by name (case-insensitive).
+    pub listing_filter: str = "",
     /// File served (relative to the static root) for missing paths, for example `"index.html"`
     /// for a single-page app (GET/HEAD only). Empty leaves 404 responses untouched.
     pub spa_fallback: str = "",
@@ -475,8 +521,16 @@ pub struct StaticOptions {
     /// Directory index file name (empty disables index lookup and leaves directory handling to
     /// `directory_listing` or the SPA fallback).
     pub index: str = "index.html",
-    /// `Cache-Control` value sent with static files (empty omits the header).
+    /// `Cache-Control` value sent with static files (empty omits the header unless a preset is set).
     pub cache_control: str = "",
+    /// Cache preset used when `cache_control` is empty: `"no-cache"`, `"revalidate"`
+    /// (`public, max-age=0, must-revalidate`), `"short"` (`public, max-age=60`), `"static"`
+    /// (`public, max-age=86400`) or `"immutable"` (`public, max-age=31536000, immutable`).
+    /// Empty (the default) sends no `Cache-Control` header.
+    pub cache_policy_preset: str = "",
+    /// File relative to the static root served with status `404` for missing `GET`/`HEAD`
+    /// paths when neither SPA fallback nor directory listing matched (empty leaves 404 plain).
+    pub not_found: str = "",
     /// Symlink policy passed to `http.serve_file` (`.Forbid` by default, `.WithinRoot` follows
     /// links that stay inside the root).
     pub symlinks: http.SymlinkPolicy = .Forbid,
@@ -640,6 +694,12 @@ pub fn Engine.route_list(e: Engine) -> Vec<RouteInfo> {
             summary: r.summary.clone(),
             params: r.params.clone(),
             constraints: r.constraints.clone(),
+            request_schema: r.request_schema.clone(),
+            response_schema: r.response_schema.clone(),
+            tags: r.tags.clone(),
+            security: r.security.clone(),
+            query_params: r.query_params.clone(),
+            header_params: r.header_params.clone(),
         })
     }
     out

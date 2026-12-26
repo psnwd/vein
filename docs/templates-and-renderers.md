@@ -17,14 +17,44 @@ a parse/render error answers `500` `template error in <name>`.
 | `{{#each items}}...{{/each}}` | iterate a list; `{{this}}`, item fields, `{{@index}}`, `{{@first}}`, `{{@last}}`; outer variables stay visible |
 | `{{#with user}}...{{/with}}` | push one value (dotted paths and filters allowed) as the innermost scope; skipped when it resolves to nothing |
 | `{{> name}}` | include another registered template with the current context (a missing partial is a render error) |
+| `{{#macro name}}...{{/macro}}` | define a reusable macro; the definition renders nothing where it appears |
+| `{{@name key=value ...}}` | call a macro in a fresh innermost scope with the given arguments (a missing macro is a render error) |
 | `{{! comment }}` | ignored |
 
 Expressions in `{{ ... }}`, `{{{ ... }}}`, `{{#if}}`, `{{#unless}}`, `{{#each}}` and
-`{{#with}}` may be piped through filters: `{{ name | trim | upper }}`. Available filters are
+`{{#with}}` may be piped through filters: `{{ name | trim | upper }}`. Built-in filters are
 `upper`, `lower`, `trim`, `length` (strings count Unicode code points), `default:"fallback"`
-(missing or empty value), `join:", "` (lists) and `reverse` (lists and strings). Layouts with
-`Engine.template_layout` plus partials (`{{> name}}`) provide template inheritance; the layout
-receives the rendered page as `{{{ body }}}`.
+(missing or empty value), `join:", "` (lists), `reverse` (lists and strings) and
+`date:"%Y-%m-%d %H:%M"` (parses an RFC 3339 timestamp and formats it in UTC; the default format
+is `%Y-%m-%d`, and text that is not a timestamp passes through unchanged).
+
+Custom filters are plain `fn(str, str) -> str` functions registered with
+`e.template_filter("name", filter_fn)`. The function receives the value text and the optional
+argument written after `:` (an empty string when no argument was given):
+
+```blood
+fn exclaim(value: str, suffix: str) -> str {
+    "${value}${suffix}"
+}
+
+e.template_filter("exclaim", exclaim)
+e.template("hello", "{{ name | exclaim:\"!!\" }}")
+```
+
+Filter names are ASCII-lowercased, and a custom filter replaces a built-in with the same name.
+
+Macros take their arguments from the call site: quoted values (`kind="warn"`) are literal
+strings, while unquoted values (`label=title`) are evaluated as expressions, including dotted
+paths and filters. Arguments shadow outer variables inside the macro body, and macros defined in
+an included partial are merged into the including template:
+
+```blood
+{{#macro badge}}[{{kind | default:"info"}}:{{label}}]{{/macro}}
+{{@badge kind="warn" label=title}}
+```
+
+Layouts with `Engine.template_layout` plus partials (`{{> name}}`) provide template
+inheritance; the layout receives the rendered page as `{{{ body }}}`.
 
 ```blood
 let data = vein.TemplateData.new()

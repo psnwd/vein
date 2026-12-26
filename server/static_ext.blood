@@ -3,9 +3,26 @@
 /// listings and the full `http.FileOptions` policy.
 namespace vein
 
+priv fn static_preset_cache(preset: str) -> str {
+    let key: str = std.text.ascii_lower_str(preset.trim().clone())
+    if key == "no-cache" { return "no-cache" }
+    if key == "revalidate" { return "public, max-age=0, must-revalidate" }
+    if key == "short" { return "public, max-age=60" }
+    if key == "static" { return "public, max-age=86400" }
+    if key == "immutable" { return "public, max-age=31536000, immutable" }
+    ""
+}
+
+/// Effective `Cache-Control` value for static responses (explicit value wins over preset).
+pub fn static_cache_header(o: StaticOptions) -> str {
+    if o.cache_control.len() > 0u64 { return o.cache_control.clone() }
+    static_preset_cache(o.cache_policy_preset)
+}
+
 priv fn static_file_options(o: StaticOptions) -> http.FileOptions {
     let idx: Option<str> = if o.index.len() > 0u64 { .Some(o.index.clone()) } else { .None }
-    let cache: Option<str> = if o.cache_control.len() > 0u64 { .Some(o.cache_control.clone()) } else { .None }
+    let cache_value: str = static_cache_header(o)
+    let cache: Option<str> = if cache_value.len() > 0u64 { .Some(cache_value) } else { .None }
     http.FileOptions {
         index: idx,
         cache_control: cache,
@@ -53,7 +70,7 @@ priv fn serve_static_with(
     let fo: http.FileOptions = static_file_options(options)
     let resp: http.Response = http.serve_file(root_path, picked_rel, req, fo)
     if resp.status == 404u16 && options.directory_listing && req.method() is .Get && safe {
-        let dir_html: Option<str> = static_listing_html(root, rel, options.listing_include_hidden, options.listing_sort)
+        let dir_html: Option<str> = static_listing_html(root, rel, options.listing_include_hidden, options.listing_sort, options.listing_filter)
         match dir_html {
             .Some(html_text) => {
                 let page: http.Response = http.Response.text(200u16, html_text)
@@ -69,6 +86,18 @@ priv fn serve_static_with(
             let fb_resp: http.Response = http.serve_file(root_path, fb, req, fo)
             if fb_resp.status != 404u16 {
                 return fb_resp
+            }
+        }
+    }
+    if resp.status == 404u16 && options.not_found.len() > 0u64 && safe {
+        let is_read: bool = req.method() is .Get || req.method() is .Head
+        if is_read {
+            let nf: str = if options.not_found.starts_with("/") { options.not_found.clone() } else { "/${options.not_found}" }
+            let nf_resp: http.Response = http.serve_file(root_path, nf, req, fo)
+            if nf_resp.status != 404u16 {
+                let out: http.Response = nf_resp
+                out.status = 404u16
+                return out
             }
         }
     }
@@ -127,7 +156,53 @@ priv fn static_join(root: str, rel: str) -> str {
 
 /// Builds an HTML listing for the directory at `<root>/<rel>`, or `None` when it is not a
 /// directory or cannot be read.
-priv fn static_listing_html(root: str, rel: str, include_hidden: bool, do_sort: bool) -> Option<str> needs { std.sys.Fs } {
+priv fn static_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn static_glob_matches(pattern: str, text: str) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star: i64 = -1i64
+    let mark: u64 = 0u64
+    while ti < text.len() {
+        if pi < pattern.len() {
+            let pc: u8 = static_ascii_lower(pattern.byte(pi))
+            let tc: u8 = static_ascii_lower(text.byte(ti))
+            if pc == '?' || pc == tc {
+                pi += 1u64
+                ti += 1u64
+                continue
+            }
+            if pc == '*' {
+                star = pi.to_i64()
+                mark = ti
+                pi += 1u64
+                continue
+            }
+        }
+        if star >= 0i64 {
+            pi = star.to_u64() + 1u64
+            mark += 1u64
+            ti = mark
+            continue
+        }
+        return false
+    }
+    while pi < pattern.len() && pattern.byte(pi) == '*' { pi += 1u64 }
+    pi == pattern.len()
+}
+
+priv fn static_listing_allowed(name: str, filter: str) -> bool {
+    if filter.len() == 0u64 { return true }
+    for part in filter.split(",") {
+        let pat: str = part.trim().clone()
+        if pat.len() > 0u64 && static_glob_matches(pat, name) { return true }
+    }
+    false
+}
+
+priv fn static_listing_html(root: str, rel: str, include_hidden: bool, do_sort: bool, filter: str) -> Option<str> needs { std.sys.Fs } {
     let dir_path: str = if rel == "/" || rel.len() == 0u64 { root.clone() } else { static_join(root, rel) }
     match try std.sys.Fs.stat(dir_path) {
         .Ok(st) => {
@@ -142,6 +217,7 @@ priv fn static_listing_html(root: str, rel: str, include_hidden: bool, do_sort: 
     let names: Vec<str> = []
     for i in 0..raw_entries.len() {
         if raw_entries[i].hidden && !include_hidden { continue }
+        if !static_listing_allowed(raw_entries[i].name.clone(), filter) { continue }
         names.push(raw_entries[i].name.clone())
     }
     if do_sort && names.len() > 1u64 {

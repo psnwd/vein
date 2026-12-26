@@ -164,6 +164,8 @@ pub fn r2_log_record(mut c: vein.Context) {
         redact_user: true,
         redact_client_ip: true,
         redact_user_agent: true,
+        redact_path: true,
+        redact_request_id: true,
     }
     let rec: vein.AccessLogRecord = vein.access_log_record_with(c, 2_000_000u64, cfg)
     c.string(200u16, std.json.encode(rec))
@@ -183,7 +185,8 @@ test "structured logger config redacts selected fields" {
         assert text.contains(r#""user":"[redacted]""#)
         assert text.contains(r#""client_ip":"[redacted]""#)
         assert text.contains(r#""user_agent":"[redacted]""#)
-        assert text.contains(r#""request_id":"req-redact""#)
+        assert text.contains(r#""path":"[redacted]""#)
+        assert text.contains(r#""request_id":"[redacted]""#)
         assert text.contains(r#""duration_us":2000"#)
     }
 
@@ -444,21 +447,170 @@ test "openapi export lists routes, parameter constraints, metadata and component
     e.schema<R2Item>("Item")
     e.get_named("get_item", "/items/:id<u64>", r2_ok)
     e.describe_route("get_item", "Get one item")
-    e.post("/items", r2_ok)
+    e.route_tags("get_item", ["items"])
+    e.route_query_param("get_item", vein.OpenApiParam { name: "search", ty: "string", description: "Filter" })
+    e.route_header_param("get_item", vein.OpenApiParam { name: "X-Trace", ty: "uuid", required: true })
+    e.route_security("get_item", ["bearerAuth"])
+    e.post_named("post_items", "/items", r2_ok)
+    e.route_request_schema("post_items", "Item")
+    e.route_response_schema("post_items", "Item")
     e.get("/files/*path", r2_ok)
+    e.openapi_security("bearerAuth", vein.OpenApiSecurityScheme { ty: "http", scheme: "bearer", bearer_format: "JWT" })
+    e.openapi_security("apiKeyAuth", vein.OpenApiSecurityScheme { ty: "apiKey", header_name: "X-API-Key" })
+    e.openapi_security_json("oauth", "{\"type\":\"oauth2\"}")
+    e.openapi_server("https://api.example.com", "Production")
+    e.openapi_tag("items", "Item operations")
     assert e.schema_json("Item") is .Some(_)
     assert vein.openapi_path("/users/:id<u64>/posts/*rest") == "/users/{id}/posts/{rest}"
     let doc: str = e.openapi_with("Demo API", "2.1.0")
     assert doc.contains("\"openapi\":\"3.0.3\"")
     assert doc.contains("\"info\":{\"title\":\"Demo API\",\"version\":\"2.1.0\"}")
+    assert doc.contains("\"servers\":[{\"url\":\"https://api.example.com\",\"description\":\"Production\"}]")
+    assert doc.contains("\"tags\":[{\"name\":\"items\",\"description\":\"Item operations\"}]")
     assert doc.contains("\"/items/{id}\":")
-    assert doc.contains("\"get\":{\"operationId\":\"get_item\",\"summary\":\"Get one item\"")
+    assert doc.contains("\"get\":{\"operationId\":\"get_item\",\"summary\":\"Get one item\",\"tags\":[\"items\"]")
     assert doc.contains("\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"integer\"}")
+    assert doc.contains("\"name\":\"search\",\"in\":\"query\",\"required\":false,\"description\":\"Filter\",\"schema\":{\"type\":\"string\"}")
+    assert doc.contains("\"name\":\"X-Trace\",\"in\":\"header\",\"required\":true,\"schema\":{\"type\":\"string\",\"format\":\"uuid\"}")
+    assert doc.contains("\"security\":[{\"bearerAuth\":[]}]")
+    assert doc.contains("\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/Item\"}}}}")
+    assert doc.contains("\"200\":{\"description\":\"OK\",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/Item\"}}}}")
     assert doc.contains("\"/files/{path}\":")
     assert doc.contains("\"components\":{\"schemas\":{\"Item\":{\"type\":\"object\"")
+    assert doc.contains("\"securitySchemes\":{\"apiKeyAuth\":{\"type\":\"apiKey\",\"in\":\"header\",\"name\":\"X-API-Key\"},\"bearerAuth\":{\"type\":\"http\",\"scheme\":\"bearer\",\"bearerFormat\":\"JWT\"},\"oauth\":{\"type\":\"oauth2\"}}")
     assert doc.contains("\"operationId\":\"post_items\"")
     let default_doc: str = e.openapi()
     assert default_doc.contains("\"title\":\"Vein API\"")
     assert default_doc.contains("\"version\":\"1.0.0\"")
     vein.close(move e)
+}
+pub fn r2_exclaim(value: str, arg: str) -> str {
+    "${value}${arg}"
+}
+
+pub fn r2_rich_template(mut c: vein.Context) {
+    let d = vein.TemplateData.new()
+    d.text("title", "Hi")
+    d.text("when", "2026-12-26T10:30:00Z")
+    c.render_template(200u16, "rich", d)
+}
+
+test "template date and custom filters plus macros" {
+    let e = vein.new()
+    e.template_filter("exclaim", r2_exclaim)
+    e.template("rich", "{{ title | exclaim:\"!!\" }}|{{ when | date:\"%Y-%m-%d %H:%M\" }}|{{#macro badge}}[{{kind | default:\"info\"}}:{{label}}]{{/macro}}{{@badge kind=\"warn\" label=title}}{{@badge label=\"fixed\"}}")
+    e.get("/rich", r2_rich_template)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/rich")
+        assert r.status == 200
+        assert r.text() == "Hi!!|2026-12-26 10:30|[warn:Hi][info:fixed]"
+    }
+}
+test "fixed and sliding window rate limiters enforce per-window caps" {
+    let e1 = vein.new()
+    e1.rate_limit_fixed(2u64, 60u64, "header:X-Tenant")
+    e1.get("/ping", r2_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e1) } {
+        assert vein.request("GET", "/ping", headers: "X-Tenant: a").status == 200
+        assert vein.request("GET", "/ping", headers: "X-Tenant: a").status == 200
+        let blocked = vein.request("GET", "/ping", headers: "X-Tenant: a")
+        assert blocked.status == 429
+        assert blocked.header("Retry-After") is .Some(_)
+        assert blocked.text() == r#"{"error":"rate limit exceeded"}"#
+        // Another key has its own fixed window.
+        assert vein.request("GET", "/ping", headers: "X-Tenant: b").status == 200
+    }
+
+    let e2 = vein.new()
+    e2.rate_limit_sliding(2u64, 60u64, "ip")
+    e2.get("/ping", r2_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e2) } {
+        assert vein.get("/ping").status == 200
+        assert vein.get("/ping").status == 200
+        let blocked = vein.get("/ping")
+        assert blocked.status == 429
+        assert blocked.header("Retry-After") is .Some(_)
+    }
+}
+pub fn r2_lm(mut c: vein.Context) {
+    c.set_last_modified(1_700_000_000u64)
+    c.string(200u16, "lm-body")
+}
+
+pub fn r2_if_match(mut c: vein.Context) {
+    if !c.enforce_if_match("\"v1\"") { return }
+    c.string(200u16, "updated")
+}
+
+pub fn r2_cached(mut c: vein.Context) {
+    let n: u64 = (c.store_get<u64>("r2.cache.count") ?? 0u64) + 1u64
+    c.store_set<u64>("r2.cache.count", n)
+    c.string(200u16, "hit=${n}")
+}
+
+pub fn r2_cached_private(mut c: vein.Context) {
+    let n: u64 = (c.store_get<u64>("r2.cache.private.count") ?? 0u64) + 1u64
+    c.store_set<u64>("r2.cache.private.count", n)
+    c.cache_control("private, no-store")
+    c.string(200u16, "private=${n}")
+}
+
+test "last-modified conditional 304 and enforce_if_match 412" {
+    let e = vein.new()
+    e.last_modified()
+    e.get("/lm", r2_lm)
+    e.put("/doc", r2_if_match)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let lm: str = http.format_date(std.time.Timestamp { ns: 1_700_000_000i64 * 1_000_000_000i64 })
+        let plain = vein.get("/lm")
+        assert plain.status == 200
+        assert plain.header("Last-Modified") == .Some(lm.clone())
+        let not_modified = vein.request("GET", "/lm", headers: "If-Modified-Since: $lm")
+        assert not_modified.status == 304
+        assert not_modified.body.len() == 0
+        assert not_modified.header("Last-Modified") == .Some(lm.clone())
+
+        let older: str = http.format_date(std.time.Timestamp { ns: 1_600_000_000i64 * 1_000_000_000i64 })
+        let stale = vein.request("GET", "/lm", headers: "If-Modified-Since: $older")
+        assert stale.status == 200
+        assert stale.text() == "lm-body"
+
+        // If-None-Match present suppresses If-Modified-Since.
+        let inm = vein.request("GET", "/lm", headers: "If-Modified-Since: $lm\r\nIf-None-Match: \"x\"")
+        assert inm.status == 200
+
+        assert vein.request("PUT", "/doc").status == 200
+        assert vein.request("PUT", "/doc", headers: "If-Match: \"v1\"").status == 200
+        let failed = vein.request("PUT", "/doc", headers: "If-Match: \"v0\"")
+        assert failed.status == 412
+        assert failed.text() == r#"{"error":"precondition failed"}"#
+    }
+}
+
+test "response cache serves shared GET responses and skips private or authenticated ones" {
+    let e = vein.new()
+    e.response_cache(60u64)
+    e.get("/cached", r2_cached)
+    e.get("/private", r2_cached_private)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let first = vein.get("/cached")
+        assert first.status == 200
+        assert first.text() == "hit=1"
+        assert first.header("X-Cache") == .Some("MISS")
+        let second = vein.get("/cached")
+        assert second.status == 200
+        assert second.text() == "hit=1"
+        assert second.header("X-Cache") == .Some("HIT")
+
+        // Authenticated and cookie-bearing requests bypass the shared cache.
+        let auth = vein.request("GET", "/cached", headers: "Authorization: Bearer t")
+        assert auth.text() == "hit=2"
+        assert auth.header("X-Cache") == .Some("BYPASS")
+        let cookie = vein.request("GET", "/cached", headers: "Cookie: sid=1")
+        assert cookie.text() == "hit=3"
+
+        // Private / no-store responses are never cached.
+        assert vein.get("/private").text() == "private=1"
+        assert vein.get("/private").text() == "private=2"
+    }
 }

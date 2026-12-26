@@ -177,6 +177,8 @@ fn create_user(mut c: vein.Context) {
   (active ISO 4217 codes), `uppercase`, and `lowercase`.
   `iso_precision` controls time fraction digits for `iso_time` and `iso_datetime`: `-2` default,
   `-1` minutes only, `0` seconds only, `n > 0` exactly `n` fractional digits.
+  Additional identifiers: `xid` (20 characters), `ksuid` (27 characters) and `iso_duration`
+  (`P3Y6M4DT12H30M5S`, `PT15M`, `P2W`).
   All `min_len` / `max_len` / `length` checks on strings count Unicode code points, not bytes.
   The same pure checks are public functions for direct use: `vein.is_valid_email`,
   `vein.is_valid_uuid`, `vein.is_valid_uuid_version`, `vein.is_valid_guid`,
@@ -188,7 +190,8 @@ fn create_user(mut c: vein.Context) {
   `vein.is_valid_iso_datetime`, `vein.is_valid_iso_datetime_opts`, `vein.is_valid_credit_card`,
   `vein.is_valid_iban`, `vein.is_valid_jwt`, `vein.is_valid_hash`, `vein.is_valid_emoji`,
   `vein.is_valid_nanoid`, `vein.is_valid_cuid`, `vein.is_valid_cuid2`, `vein.is_valid_ulid`,
-  `vein.is_valid_currency_code`, `vein.is_uppercase_text`, and `vein.is_lowercase_text`.
+  `vein.is_valid_currency_code`, `vein.is_valid_xid`, `vein.is_valid_ksuid`,
+  `vein.is_valid_iso_duration`, `vein.is_uppercase_text`, and `vein.is_lowercase_text`.
 - Numeric rules on integer and float fields (and `Option` of them): `positive`, `nonnegative`,
   `negative`, `nonpositive`, `multiple_of: 5` (exact integer step; `0` leaves it unset), and
   fractional variants `min_f: "0.5"`, `max_f: "2.5"` and `multiple_of_f: "0.25"` (decimal
@@ -220,6 +223,18 @@ fn create_user(mut c: vein.Context) {
   `regex` patterns, mapped formats, `uniqueItems`, fractional bounds and nested object fields).
   `Engine.schema<T>("Name")` registers it for `Engine.openapi()` (see
   [Serving](serving.md)).
+- Error metadata: every `FieldError` carries optional `code` (`"required"`, `"range"`,
+  `"length"`, `"oneof"`, `"email"`, `"uuid"` and so on), `expected` (short expectation text) and
+  `rule` (bounds, pattern, allowed list or other field name). They default to `None` and are
+  omitted from JSON unless the struct header opts in with `@vein.Validate(detailed)`; without
+  that attribute the validation JSON stays `{"field":"...","message":"..."}`. Programmatic
+  `value.validate()` errors have the metadata with `detailed` only.
+- Localized messages: `vein.ValidationMessages` maps rule codes to messages.
+  `vein.ValidationMessages.locale("fr" | "es" | "de" | "en")` provides common built-in catalogs;
+  `messages.set(code, text)` adds or overrides entries. `c.validate_with_messages(value,
+  messages)`, `c.bind_validated_with_messages<T>(messages)` and
+  `c.bind_form_mapped_validated_with_messages<F>(messages)` validate and write the translated
+  `400` JSON response. Missing codes keep the derived default message.
 
 Apps that name `@derive(http.Query)` (or any `http.*` type) need `http` as a direct dependency:
 

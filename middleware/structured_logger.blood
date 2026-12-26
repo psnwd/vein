@@ -31,6 +31,10 @@ pub struct AccessLogConfig {
     pub redact_client_ip: bool = false,
     /// Replace the `user_agent` field with `[redacted]`.
     pub redact_user_agent: bool = false,
+    /// Replace the `path` field with `[redacted]`.
+    pub redact_path: bool = false,
+    /// Replace the `request_id` field with `[redacted]`.
+    pub redact_request_id: bool = false,
 }
 
 /// Config key holding the structured logger `sample_every` value.
@@ -41,6 +45,10 @@ pub const ACCESS_LOG_REDACT_USER_CONFIG: str = "vein.accesslog.redact_user"
 pub const ACCESS_LOG_REDACT_IP_CONFIG: str = "vein.accesslog.redact_client_ip"
 /// Config key holding `1` when the structured logger redacts `user_agent`.
 pub const ACCESS_LOG_REDACT_UA_CONFIG: str = "vein.accesslog.redact_user_agent"
+/// Config key holding `1` when the structured logger redacts `path`.
+pub const ACCESS_LOG_REDACT_PATH_CONFIG: str = "vein.accesslog.redact_path"
+/// Config key holding `1` when the structured logger redacts `request_id`.
+pub const ACCESS_LOG_REDACT_REQID_CONFIG: str = "vein.accesslog.redact_request_id"
 
 /// Adds the structured JSON access logger to the current middleware stack. After the handler
 /// chain finishes it records one `AccessLogRecord` as a single JSON line through `Context.log`
@@ -63,6 +71,8 @@ pub fn Engine.structured_logger_with(mut e: Engine, config: AccessLogConfig) {
     e.set_config(ACCESS_LOG_REDACT_USER_CONFIG, if config.redact_user { "1" } else { "0" })
     e.set_config(ACCESS_LOG_REDACT_IP_CONFIG, if config.redact_client_ip { "1" } else { "0" })
     e.set_config(ACCESS_LOG_REDACT_UA_CONFIG, if config.redact_user_agent { "1" } else { "0" })
+    e.set_config(ACCESS_LOG_REDACT_PATH_CONFIG, if config.redact_path { "1" } else { "0" })
+    e.set_config(ACCESS_LOG_REDACT_REQID_CONFIG, if config.redact_request_id { "1" } else { "0" })
     e.use(structured_logger)
 }
 
@@ -74,12 +84,18 @@ pub fn structured_logger(mut c: Context) {
     let elapsed: u64 = if end >= start { end - start } else { 0u64 }
     let sample_every: u64 = std.num.parse_u64((c.config(ACCESS_LOG_SAMPLE_CONFIG) ?? "1").trim()) ?? 1u64
     if sample_every == 0u64 { return }
-    if sample_every > 1u64 && c.now_unix_ns() % sample_every != 0u64 { return }
+    let seq: u64 = std.sync.Shared.with_mutex<TelemetryState, u64>(c.telemetry, |mut st: TelemetryState| -> u64 {
+        st.access_log_seq += 1u64
+        st.access_log_seq
+    })
+    if sample_every > 1u64 && seq % sample_every != 0u64 { return }
     let cfg: AccessLogConfig = AccessLogConfig {
         sample_every,
         redact_user: (c.config(ACCESS_LOG_REDACT_USER_CONFIG) ?? "0") == "1",
         redact_client_ip: (c.config(ACCESS_LOG_REDACT_IP_CONFIG) ?? "0") == "1",
         redact_user_agent: (c.config(ACCESS_LOG_REDACT_UA_CONFIG) ?? "0") == "1",
+        redact_path: (c.config(ACCESS_LOG_REDACT_PATH_CONFIG) ?? "0") == "1",
+        redact_request_id: (c.config(ACCESS_LOG_REDACT_REQID_CONFIG) ?? "0") == "1",
     }
     let record: AccessLogRecord = access_log_record_with(c, elapsed, cfg)
     c.log(std.json.encode(record))
@@ -96,16 +112,18 @@ pub fn access_log_record_with(c: Context, elapsed_ns: u64, config: AccessLogConf
     let raw_user: str = c.must_get("user")
     let raw_ip: str = c.real_client_ip()
     let raw_ua: str = c.get_header("User-Agent")
+    let raw_path: str = c.full_path()
+    let raw_reqid: str = c.must_get("request_id")
     AccessLogRecord {
         ts_unix_ms: c.now_unix_ms(),
         method: c.method_name(),
-        path: c.full_path(),
+        path: if config.redact_path { "[redacted]" } else { raw_path },
         route: c.route_pattern(),
         status: c.status.to_u64(),
         duration_us: elapsed_ns / 1_000u64,
         duration_ms: elapsed_ns / 1_000_000u64,
         client_ip: if config.redact_client_ip { "[redacted]" } else { raw_ip },
-        request_id: c.must_get("request_id"),
+        request_id: if config.redact_request_id { "[redacted]" } else { raw_reqid },
         user: if config.redact_user { "[redacted]" } else { raw_user },
         user_agent: if config.redact_user_agent { "[redacted]" } else { raw_ua },
         bytes: c.body.len(),

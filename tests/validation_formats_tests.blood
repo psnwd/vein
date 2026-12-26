@@ -160,6 +160,19 @@ test "format helpers accept valid samples and reject malformed ones" {
     assert !vein.is_valid_iso_datetime_opts("2020-01-01T06:15:00", -2i64, false)
     assert vein.is_valid_iso_datetime_opts("2020-01-01T06:15Z", -1i64, false)
     assert !vein.is_valid_iso_datetime_opts("2020-01-01T06:15:00Z", -1i64, false)
+    assert vein.is_valid_xid("bs8q2v3k4m5n6p7q8r9s")
+    assert !vein.is_valid_xid("short")
+    assert vein.is_valid_ksuid("0ujtsYcgvSTl8PAuAdqWYSMnLOv")
+    assert !vein.is_valid_ksuid("0ujtsYcgvSTl8PAuAdqWYSMnLOv!")
+    assert vein.is_valid_iso_duration("P3Y6M4DT12H30M5S")
+    assert vein.is_valid_iso_duration("PT15M")
+    assert vein.is_valid_iso_duration("P2W")
+    assert vein.is_valid_iso_duration("PT1.5S")
+    assert !vein.is_valid_iso_duration("P")
+    assert !vein.is_valid_iso_duration("P1Y2W")
+    assert !vein.is_valid_iso_duration("PT")
+    assert !vein.is_valid_iso_duration("P1S")
+    assert !vein.is_valid_iso_duration("P1H")
 }
 
 @derive(std.Json, std.Eq, std.Show, http.Query, vein.Validate)
@@ -454,4 +467,117 @@ test "Form transforms trim/lowercase/uppercase values and validate mapped forms"
         assert ex_bad.text().contains(r#""error":"validation failed""#)
         assert ex_bad.text().contains(r#"{"field":"email","message":"is not a valid email address"}"#)
     }
+}
+@derive(std.Json, std.Eq, std.Show, http.Query, vein.Validate)
+pub struct ZvExtraIds {
+    @vein.Validate(xid) pub xid: Option<str> = .None,
+    @vein.Validate(ksuid) pub ksuid: Option<str> = .None,
+    @vein.Validate(iso_duration) pub span: Option<str> = .None,
+}
+
+pub fn zv_bind_extra_ids(mut c: vein.Context) {
+    let .Some(v) = c.bind_validated<ZvExtraIds>() else { return }
+    c.string(200u16, "ok:${v.xid ?? ""}")
+}
+
+test "validate derive covers xid, ksuid and ISO duration" {
+    let e = vein.new()
+    e.post("/ids", zv_bind_extra_ids)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let ok = vein.request_json("POST", "/ids",
+            r#"{"xid":"bs8q2v3k4m5n6p7q8r9s","ksuid":"0ujtsYcgvSTl8PAuAdqWYSMnLOv","span":"PT15M"}"#)
+        assert ok.status == 200
+        let bad = vein.request_json("POST", "/ids",
+            r#"{"xid":"short","ksuid":"bad!","span":"P1S"}"#)
+        assert bad.status == 400
+        assert bad.text().contains(r#"{"field":"xid","message":"is not a valid XID"}"#)
+        assert bad.text().contains(r#"{"field":"ksuid","message":"is not a valid KSUID"}"#)
+        assert bad.text().contains(r#"{"field":"span","message":"is not a valid ISO duration"}"#)
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+@vein.Validate(detailed)
+pub struct ZvDetailed {
+    @vein.Validate(required) pub name: str,
+    @vein.Validate(min: 1, max: 10) pub age: i64 = 5i64,
+    @vein.Validate(oneof: "a,b") pub kind: str = "a",
+    @vein.Validate(regex: "^x_[0-9]+$") pub code: str = "x_1",
+}
+
+@derive(std.Json, std.Eq, std.Show, http.Query, vein.Validate)
+pub struct ZvLocale {
+    @vein.Validate(required, email) pub email: str,
+    @vein.Validate(min: 1, max: 5) pub age: u64 = 3u64,
+    @vein.Validate(oneof: "a,b") pub kind: str = "a",
+}
+
+pub fn zv_locale_fr(mut c: vein.Context) {
+    let .Some(v) = c.bind_validated_with_messages<ZvLocale>(vein.ValidationMessages.locale("fr")) else { return }
+    c.string(200u16, "ok:${v.email}")
+}
+
+pub fn zv_locale_custom(mut c: vein.Context) {
+    let v: ZvLocale = ZvLocale { email: "", age: 9u64, kind: "z" }
+    let m: vein.ValidationMessages = vein.ValidationMessages.new()
+    m.set("required", "champ obligatoire")
+    m.set("email", "courriel invalide")
+    if !c.validate_with_messages(v, m) { return }
+    c.string(200u16, "ok")
+}
+
+test "detailed validation errors include code, expected and rule metadata" {
+    let errs: Vec<vein.FieldError> = vein.Validate.errors_of(ZvDetailed { name: "", age: 0i64, kind: "z", code: "bad" })
+    assert errs.len() == 4u64
+    assert errs[0].code == .Some("required")
+    assert errs[0].expected == .Some("present")
+    assert errs[0].rule == .None
+    assert errs[1].code == .Some("range")
+    assert errs[1].expected == .Some("numeric range")
+    assert errs[1].rule == .Some("min=1,max=10")
+    assert errs[2].code == .Some("oneof")
+    assert errs[2].rule == .Some("a,b")
+    assert errs[3].code == .Some("regex")
+    assert errs[3].expected == .Some("matching pattern")
+    assert errs[3].rule == .Some("^x_[0-9]+$")
+    let encoded: str = std.json.encode(errs[0])
+    assert encoded.contains(r#""code":"required""#)
+    assert encoded.contains(r#""expected":"present""#)
+    assert !encoded.contains(r#""rule""#)
+
+    // Non-detailed structs keep the original two-field JSON shape.
+    let plain: Vec<vein.FieldError> = vein.Validate.errors_of(ZvLocale { email: "", age: 3u64, kind: "a" })
+    assert plain.len() == 2u64
+    assert plain[0].code == .None
+    assert std.json.encode(plain[0]) == r#"{"field":"email","message":"is required"}"#
+}
+
+test "localized validation messages override by rule code with built-in and custom catalogs" {
+    let e = vein.new()
+    e.post("/fr", zv_locale_fr)
+    e.post("/custom", zv_locale_custom)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let bad = vein.request_json("POST", "/fr", r#"{"email":"","age":9,"kind":"z"}"#)
+        assert bad.status == 400
+        let text: str = bad.text()
+        assert text.contains(r#""field":"email","message":"n'est pas une adresse email valide""#)
+        assert text.contains(r#""field":"email","message":"est requis""#)
+        assert text.contains(r#""field":"age","message":"est hors limites""#)
+        assert text.contains(r#""field":"kind","message":"doit être l'une des valeurs autorisées""#)
+        // Localized JSON does not suddenly include metadata fields.
+        assert !text.contains(r#""code""#)
+
+        let ok = vein.request_json("POST", "/fr", r#"{"email":"a@b.co","age":3,"kind":"a"}"#)
+        assert ok.status == 200
+
+        let custom = vein.request_json("POST", "/custom", r#"{}"#)
+        assert custom.status == 400
+        assert custom.text().contains(r#""field":"email","message":"champ obligatoire""#)
+        assert custom.text().contains(r#""field":"email","message":"courriel invalide""#)
+        assert custom.text().contains(r#""field":"age","message":"is out of range""#)
+    }
+
+    assert vein.ValidationMessages.locale("es").get("required") == .Some("es obligatorio")
+    assert vein.ValidationMessages.locale("de").get("required") == .Some("ist erforderlich")
+    assert vein.ValidationMessages.locale("xx").get("required") == .None
 }

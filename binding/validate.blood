@@ -28,6 +28,14 @@ pub struct FieldError {
     pub field: str,
     /// Human-readable reason (`"is required"`, `"is out of range"`, `"length is out of range"`).
     pub message: str,
+    /// Stable machine-readable rule code (`"required"`, `"range"`, `"length"`, `"email"`,
+    /// `"uuid"`, `"eq_field"` and so on); omitted from JSON when empty.
+    @std.Json(omit_empty) pub code: Option<str> = .None,
+    /// Short description of what the rule expected; omitted from JSON when empty.
+    @std.Json(omit_empty) pub expected: Option<str> = .None,
+    /// Rule parameter or bound text (for example `"min=1,max=120"`, a pattern or another field
+    /// name); omitted from JSON when empty.
+    @std.Json(omit_empty) pub rule: Option<str> = .None,
 }
 
 /// Error body written by `Context.validate` / `Context.bind_validated`.
@@ -235,8 +243,29 @@ impl<T: FieldCheck> FieldCheck for Option<T> {
 
 /// Appends one field error and returns the updated list (called by generated validation code).
 pub fn validate_append_error(errs: Vec<FieldError>, field: str, message: str) -> Vec<FieldError> {
+    validate_append_error_meta(errs, field, message, ("", "", ""))
+}
+
+/// Appends one field error with optional metadata `(code, expected, rule)`; empty strings leave
+/// the corresponding optional field as `None`. Called by generated validation code.
+pub fn validate_append_error_meta(
+    errs: Vec<FieldError>,
+    field: str,
+    message: str,
+    meta: (str, str, str),
+) -> Vec<FieldError> {
+    let (code, expected, rule) = meta
     let out: Vec<FieldError> = errs.clone()
-    out.push(FieldError { field: field.clone(), message: message.clone() })
+    let code_opt: Option<str> = if code.len() > 0u64 { .Some(code.clone()) } else { .None }
+    let expected_opt: Option<str> = if expected.len() > 0u64 { .Some(expected.clone()) } else { .None }
+    let rule_opt: Option<str> = if rule.len() > 0u64 { .Some(rule.clone()) } else { .None }
+    out.push(FieldError {
+        field: field.clone(),
+        message: message.clone(),
+        code: code_opt,
+        expected: expected_opt,
+        rule: rule_opt,
+    })
     out
 }
 /// Wrappers called by code generated for `@derive(vein.Validate)`.
@@ -679,7 +708,13 @@ pub fn validate_nested_opt<T: Validate>(value: Option<T>) -> Vec<FieldError> {
 pub fn validate_append_nested(errs: Vec<FieldError>, prefix: str, sub: Vec<FieldError>) -> Vec<FieldError> {
     let out: Vec<FieldError> = errs.clone()
     for e in sub {
-        out.push(FieldError { field: "${prefix}.${e.field}", message: e.message.clone() })
+        out.push(FieldError {
+            field: "${prefix}.${e.field}",
+            message: e.message.clone(),
+            code: e.code.clone(),
+            expected: e.expected.clone(),
+            rule: e.rule.clone(),
+        })
     }
     out
 }
@@ -778,6 +813,12 @@ pub struct Validate.Attrs {
     pub ulid: bool = false,
     /// Text rule: active ISO 4217 currency code.
     pub currency_code: bool = false,
+    /// Text rule: 20-character XID.
+    pub xid: bool = false,
+    /// Text rule: 27-character KSUID.
+    pub ksuid: bool = false,
+    /// Text rule: ISO 8601-1 duration (`P3Y6M4DT12H30M5S`, `PT15M`, `P2W`).
+    pub iso_duration: bool = false,
     /// MAC delimiter character (default `:`); use with `mac`.
     pub mac_delimiter: str = ":",
     /// ISO time/datetime precision: `-2` default, `-1` minutes, `0` seconds, `n > 0` fraction digits.
@@ -808,6 +849,10 @@ pub struct Validate.Attrs {
     pub unique: bool = false,
     /// Rule: call the field type's own `FieldRule` implementation.
     pub custom: bool = false,
+    /// Container attribute: include `code`, `expected` and `rule` metadata on `FieldError`s
+    /// (and therefore in the validation JSON response). Off by default so the JSON shape stays
+    /// `{"field":"...","message":"..."}`.
+    pub detailed: bool = false,
 }
 
 /// Struct validation derived from field attributes (`@derive(vein.Validate)`).
@@ -918,8 +963,32 @@ priv fn v_vec_kind(s: std.meta.Schema, ty: std.meta.Ty) -> u8 {
     }
 }
 
+priv fn v_meta_expr(mut b: std.meta.Builder, detailed: bool, value: str) -> std.meta.Expr {
+    std.meta.str_lit(mut b, if detailed { value } else { "" })
+}
+
 priv fn v_msg(custom: str, default_text: str) -> str {
     if custom.len() > 0u64 { custom.clone() } else { default_text.clone() }
+}
+
+priv fn v_i64_text(n: i64) -> str {
+    let s: str = ""
+    s.push_i64(n)
+    s
+}
+
+priv fn v_range_rule(min: i64, max: i64) -> str {
+    if min != 0i64 && max != 0i64 { return "min=${min},max=${max}" }
+    if min != 0i64 { return "min=${min}" }
+    if max != 0i64 { return "max=${max}" }
+    ""
+}
+
+priv fn v_len_rule(min_len: i64, max_len: i64) -> str {
+    if min_len != 0i64 && max_len != 0i64 { return "min_len=${min_len},max_len=${max_len}" }
+    if min_len != 0i64 { return "min_len=${min_len}" }
+    if max_len != 0i64 { return "max_len=${max_len}" }
+    ""
 }
 
 priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
@@ -935,6 +1004,7 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let vec_def: std.meta.Def = std.meta.declared_use(s, "std.Vec")?
     let vec_new: std.meta.Def = std.meta.declared_use(s, "std.Vec.new")?
 
+    let detailed: bool = std.meta.attr_bool(std.meta.def_attrs(s, s.target), "detailed")?
     let schema_json: str = vs_object_schema(s, s.target, 0u64)?
     let b: std.meta.Builder = std.meta.builder(s)
     let target: std.meta.Def = s.target
@@ -993,6 +1063,9 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         let cuid2_rule: bool = std.meta.attr_bool(f.attrs, "cuid2")?
         let ulid_rule: bool = std.meta.attr_bool(f.attrs, "ulid")?
         let currency_rule: bool = std.meta.attr_bool(f.attrs, "currency_code")?
+        let xid_rule: bool = std.meta.attr_bool(f.attrs, "xid")?
+        let ksuid_rule: bool = std.meta.attr_bool(f.attrs, "ksuid")?
+        let iso_duration_rule: bool = std.meta.attr_bool(f.attrs, "iso_duration")?
         let mac_delimiter: str = std.meta.attr_str(f.attrs, "mac_delimiter", ":")?
         let iso_precision: i64 = std.meta.attr_int(f.attrs, "iso_precision", -2i64)?
         let iso_datetime_local: bool = std.meta.attr_bool(f.attrs, "iso_datetime_local")?
@@ -1065,6 +1138,9 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if cuid2_rule { text_format_rules.push(("cuid2", "", "is not a valid CUID2")) }
         if ulid_rule { text_format_rules.push(("ulid", "", "is not a valid ULID")) }
         if currency_rule { text_format_rules.push(("currency_code", "", "is not a valid currency code")) }
+        if xid_rule { text_format_rules.push(("xid", "", "is not a valid XID")) }
+        if ksuid_rule { text_format_rules.push(("ksuid", "", "is not a valid KSUID")) }
+        if iso_duration_rule { text_format_rules.push(("iso_duration", "", "is not a valid ISO duration")) }
         if uppercase_rule { text_format_rules.push(("uppercase", "", "must be uppercase")) }
         if lowercase_rule { text_format_rules.push(("lowercase", "", "must be lowercase")) }
         let is_text: bool = v_is_text_ty(s, f.ty)
@@ -1141,18 +1217,24 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             if nested {
                 if nested_kind == 1u8 {
                     let msg_req: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is required"))
+                    let code_req: std.meta.Expr = v_meta_expr(mut b, detailed, "required")
+                    let exp_req: std.meta.Expr = v_meta_expr(mut b, detailed, "present")
+                    let rule_req: std.meta.Expr = v_meta_expr(mut b, detailed, "")
                     let step: std.meta.Expr = quote {
                         if !vein.validate_option_present($f_expr) {
-                            $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_req)
+                            $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_req, ($code_req, $exp_req, $rule_req))
                         }
                     }
                     steps.push(std.meta.Step.Do { expr: step })
                 }
             } else {
                 let msg_req: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is required"))
+                let code_req: std.meta.Expr = v_meta_expr(mut b, detailed, "required")
+                let exp_req: std.meta.Expr = v_meta_expr(mut b, detailed, "present")
+                let rule_req: std.meta.Expr = v_meta_expr(mut b, detailed, "")
                 let step: std.meta.Expr = quote {
                     if !vein.validate_field_required($f_expr) {
-                        $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_req)
+                        $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_req, ($code_req, $exp_req, $rule_req))
                     }
                 }
                 steps.push(std.meta.Step.Do { expr: step })
@@ -1162,9 +1244,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             let min_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: min })
             let max_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: max })
             let msg_range: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is out of range"))
+            let code_range: std.meta.Expr = v_meta_expr(mut b, detailed, "range")
+            let exp_range: std.meta.Expr = v_meta_expr(mut b, detailed, "numeric range")
+            let rule_range: std.meta.Expr = v_meta_expr(mut b, detailed, v_range_rule(min, max))
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_range($f_expr, $min_e, $max_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_range)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_range, ($code_range, $exp_range, $rule_range))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1175,9 +1260,13 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             let bound_mask: i64 = (if has_min_f { 1i64 } else { 0i64 }) | (if has_max_f { 2i64 } else { 0i64 })
             let bound_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: bound_mask })
             let msg_frange: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is out of range"))
+            let code_frange: std.meta.Expr = v_meta_expr(mut b, detailed, "range")
+            let exp_frange: std.meta.Expr = v_meta_expr(mut b, detailed, "numeric range")
+            let frange_text: str = if has_min_f && has_max_f { "min_f=${min_f},max_f=${max_f}" } else if has_min_f { "min_f=${min_f}" } else { "max_f=${max_f}" }
+            let rule_frange: std.meta.Expr = v_meta_expr(mut b, detailed, frange_text)
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_f64_range($f_expr, $min_b_e, $max_b_e, $bound_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_frange)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_frange, ($code_frange, $exp_frange, $rule_frange))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1186,9 +1275,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             let min_l: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: min_len.to_u64() })
             let max_l: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: max_len.to_u64() })
             let msg_len: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "length is out of range"))
+            let code_len: std.meta.Expr = v_meta_expr(mut b, detailed, "length")
+            let exp_len: std.meta.Expr = v_meta_expr(mut b, detailed, "length range")
+            let rule_len: std.meta.Expr = v_meta_expr(mut b, detailed, v_len_rule(min_len, max_len))
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_len($f_expr, $min_l, $max_l) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_len)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_len, ($code_len, $exp_len, $rule_len))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1196,9 +1288,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if !nested && length != 0i64 {
             let len_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: length.to_u64() })
             let msg_exact: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "length is invalid"))
+            let code_exact: std.meta.Expr = v_meta_expr(mut b, detailed, "length")
+            let exp_exact: std.meta.Expr = v_meta_expr(mut b, detailed, "exact length")
+            let rule_exact: std.meta.Expr = v_meta_expr(mut b, detailed, v_i64_text(length))
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_len($f_expr, $len_e, $len_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_exact)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_exact, ($code_exact, $exp_exact, $rule_exact))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1206,9 +1301,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if !nested && multiple_of != 0i64 {
             let step_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: multiple_of })
             let msg_mult: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is not a multiple of the required step"))
+            let code_mult: std.meta.Expr = v_meta_expr(mut b, detailed, "multiple_of")
+            let exp_mult: std.meta.Expr = v_meta_expr(mut b, detailed, "step")
+            let rule_mult: std.meta.Expr = v_meta_expr(mut b, detailed, v_i64_text(multiple_of))
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_multiple_of($f_expr, $step_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_mult)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_mult, ($code_mult, $exp_mult, $rule_mult))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1216,9 +1314,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if !nested && has_mult_f {
             let step_b_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: mult_f_bits })
             let msg_multf: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is not a multiple of the required step"))
+            let code_multf: std.meta.Expr = v_meta_expr(mut b, detailed, "multiple_of")
+            let exp_multf: std.meta.Expr = v_meta_expr(mut b, detailed, "step")
+            let rule_multf: std.meta.Expr = v_meta_expr(mut b, detailed, multiple_of_f)
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_multiple_of_f64($f_expr, $step_b_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_multf)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_multf, ($code_multf, $exp_multf, $rule_multf))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1226,9 +1327,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if !nested && positive_rule {
             let kind_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: 1i64 })
             let msg_pos: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must be positive"))
+            let code_pos: std.meta.Expr = v_meta_expr(mut b, detailed, "positive")
+            let exp_pos: std.meta.Expr = v_meta_expr(mut b, detailed, "sign")
+            let rule_pos: std.meta.Expr = v_meta_expr(mut b, detailed, "")
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_sign($f_expr, $kind_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_pos)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_pos, ($code_pos, $exp_pos, $rule_pos))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1236,9 +1340,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if !nested && nonnegative_rule {
             let kind_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: 2i64 })
             let msg_pos: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must be zero or greater"))
+            let code_pos: std.meta.Expr = v_meta_expr(mut b, detailed, "nonnegative")
+            let exp_pos: std.meta.Expr = v_meta_expr(mut b, detailed, "sign")
+            let rule_pos: std.meta.Expr = v_meta_expr(mut b, detailed, "")
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_sign($f_expr, $kind_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_pos)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_pos, ($code_pos, $exp_pos, $rule_pos))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1246,9 +1353,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if !nested && negative_rule {
             let kind_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: 3i64 })
             let msg_pos: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must be negative"))
+            let code_pos: std.meta.Expr = v_meta_expr(mut b, detailed, "negative")
+            let exp_pos: std.meta.Expr = v_meta_expr(mut b, detailed, "sign")
+            let rule_pos: std.meta.Expr = v_meta_expr(mut b, detailed, "")
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_sign($f_expr, $kind_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_pos)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_pos, ($code_pos, $exp_pos, $rule_pos))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1256,9 +1366,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if !nested && nonpositive_rule {
             let kind_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: 4i64 })
             let msg_pos: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must be zero or less"))
+            let code_pos: std.meta.Expr = v_meta_expr(mut b, detailed, "nonpositive")
+            let exp_pos: std.meta.Expr = v_meta_expr(mut b, detailed, "sign")
+            let rule_pos: std.meta.Expr = v_meta_expr(mut b, detailed, "")
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_sign($f_expr, $kind_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_pos)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_pos, ($code_pos, $exp_pos, $rule_pos))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1274,27 +1387,36 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if oneof.len() > 0u64 {
             let list_e: std.meta.Expr = std.meta.str_lit(mut b, oneof)
             let msg_one: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must be one of the allowed values"))
+            let code_one: std.meta.Expr = v_meta_expr(mut b, detailed, "oneof")
+            let exp_one: std.meta.Expr = v_meta_expr(mut b, detailed, "allowed values")
+            let rule_one: std.meta.Expr = v_meta_expr(mut b, detailed, oneof)
             let step: std.meta.Expr = quote {
                 if !vein.validate_text_oneof($f_expr, $list_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_one)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_one, ($code_one, $exp_one, $rule_one))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
         }
         if email {
             let msg_email: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is not a valid email address"))
+            let code_email: std.meta.Expr = v_meta_expr(mut b, detailed, "email")
+            let exp_email: std.meta.Expr = v_meta_expr(mut b, detailed, "valid email address")
+            let rule_email: std.meta.Expr = v_meta_expr(mut b, detailed, "")
             let step: std.meta.Expr = quote {
                 if !vein.validate_text_email($f_expr) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_email)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_email, ($code_email, $exp_email, $rule_email))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
         }
         if url_rule {
             let msg_url: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is not a valid URL"))
+            let code_url: std.meta.Expr = v_meta_expr(mut b, detailed, "url")
+            let exp_url: std.meta.Expr = v_meta_expr(mut b, detailed, "valid URL")
+            let rule_url: std.meta.Expr = v_meta_expr(mut b, detailed, "")
             let step: std.meta.Expr = quote {
                 if !vein.validate_text_url($f_expr) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_url)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_url, ($code_url, $exp_url, $rule_url))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1302,9 +1424,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if regex_pat.len() > 0u64 {
             let pat_e: std.meta.Expr = std.meta.str_lit(mut b, regex_pat)
             let msg_re: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "does not match the required pattern"))
+            let code_re: std.meta.Expr = v_meta_expr(mut b, detailed, "regex")
+            let exp_re: std.meta.Expr = v_meta_expr(mut b, detailed, "matching pattern")
+            let rule_re: std.meta.Expr = v_meta_expr(mut b, detailed, regex_pat)
             let step: std.meta.Expr = quote {
                 if !vein.validate_text_regex($f_expr, $pat_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_re)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_re, ($code_re, $exp_re, $rule_re))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1312,9 +1437,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if prefix.len() > 0u64 {
             let pref_e: std.meta.Expr = std.meta.str_lit(mut b, prefix)
             let msg_pref: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must start with the required prefix"))
+            let code_pref: std.meta.Expr = v_meta_expr(mut b, detailed, "prefix")
+            let exp_pref: std.meta.Expr = v_meta_expr(mut b, detailed, "prefixed value")
+            let rule_pref: std.meta.Expr = v_meta_expr(mut b, detailed, prefix)
             let step: std.meta.Expr = quote {
                 if !vein.validate_text_prefix($f_expr, $pref_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_pref)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_pref, ($code_pref, $exp_pref, $rule_pref))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1322,9 +1450,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if suffix.len() > 0u64 {
             let suf_e: std.meta.Expr = std.meta.str_lit(mut b, suffix)
             let msg_suf: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must end with the required suffix"))
+            let code_suf: std.meta.Expr = v_meta_expr(mut b, detailed, "suffix")
+            let exp_suf: std.meta.Expr = v_meta_expr(mut b, detailed, "suffixed value")
+            let rule_suf: std.meta.Expr = v_meta_expr(mut b, detailed, suffix)
             let step: std.meta.Expr = quote {
                 if !vein.validate_text_suffix($f_expr, $suf_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_suf)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_suf, ($code_suf, $exp_suf, $rule_suf))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1332,9 +1463,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if contains.len() > 0u64 {
             let needle_e: std.meta.Expr = std.meta.str_lit(mut b, contains)
             let msg_con: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must contain the required text"))
+            let code_con: std.meta.Expr = v_meta_expr(mut b, detailed, "contains")
+            let exp_con: std.meta.Expr = v_meta_expr(mut b, detailed, "substring")
+            let rule_con: std.meta.Expr = v_meta_expr(mut b, detailed, contains)
             let step: std.meta.Expr = quote {
                 if !vein.validate_text_contains($f_expr, $needle_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_con)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_con, ($code_con, $exp_con, $rule_con))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1344,27 +1478,36 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             let rule_e: std.meta.Expr = std.meta.str_lit(mut b, fr.0)
             let arg_e: std.meta.Expr = std.meta.str_lit(mut b, fr.1)
             let msg_fmt: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, fr.2))
+            let code_fmt: std.meta.Expr = v_meta_expr(mut b, detailed, fr.0)
+            let rule_fmt: std.meta.Expr = v_meta_expr(mut b, detailed, fr.1)
+            let exp_fmt: std.meta.Expr = v_meta_expr(mut b, detailed, "formatted value")
             let step: std.meta.Expr = quote {
                 if !vein.validate_text_rule($f_expr, $rule_e, $arg_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_fmt)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_fmt, ($code_fmt, $exp_fmt, $rule_fmt))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
         }
         if unique_rule {
             let msg_uniq: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "contains duplicate values"))
+            let code_uniq: std.meta.Expr = v_meta_expr(mut b, detailed, "unique")
+            let exp_uniq: std.meta.Expr = v_meta_expr(mut b, detailed, "unique items")
+            let rule_uniq: std.meta.Expr = v_meta_expr(mut b, detailed, "")
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_unique($f_expr) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_uniq)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_uniq, ($code_uniq, $exp_uniq, $rule_uniq))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
         }
         if custom_rule {
             let msg_custom: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is invalid"))
+            let code_custom: std.meta.Expr = v_meta_expr(mut b, detailed, "custom")
+            let exp_custom: std.meta.Expr = v_meta_expr(mut b, detailed, "valid value")
+            let rule_custom: std.meta.Expr = v_meta_expr(mut b, detailed, "")
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_custom($f_expr) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_custom)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_custom, ($code_custom, $exp_custom, $rule_custom))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1372,9 +1515,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if eq_field.len() > 0u64 {
             let other: std.meta.Expr = std.meta.field_expr(mut b, self_expr, eq_field)
             let msg_eq: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must equal the other field"))
+            let code_eq: std.meta.Expr = v_meta_expr(mut b, detailed, "eq_field")
+            let exp_eq: std.meta.Expr = v_meta_expr(mut b, detailed, "matching field")
+            let rule_eq: std.meta.Expr = v_meta_expr(mut b, detailed, eq_field)
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_eq($f_expr, $other) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_eq)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_eq, ($code_eq, $exp_eq, $rule_eq))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1382,9 +1528,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if ne_field.len() > 0u64 {
             let other_ne: std.meta.Expr = std.meta.field_expr(mut b, self_expr, ne_field)
             let msg_ne: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must differ from the other field"))
+            let code_ne: std.meta.Expr = v_meta_expr(mut b, detailed, "ne_field")
+            let exp_ne: std.meta.Expr = v_meta_expr(mut b, detailed, "different field")
+            let rule_ne: std.meta.Expr = v_meta_expr(mut b, detailed, ne_field)
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_ne($f_expr, $other_ne) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_ne)
+                    $errs_expr = vein.validate_append_error_meta($errs_expr, $f_lit, $msg_ne, ($code_ne, $exp_ne, $rule_ne))
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1442,6 +1591,147 @@ pub fn Context.validate<V: Validate>(mut c: Context, value: V) -> bool {
 pub fn Context.bind_validated<T: std.Json + http.Query + Validate>(mut c: Context) -> Option<T> {
     let .Some(v) = c.bind<T>() else { return .None }
     let errs: Vec<FieldError> = v.validate()
+    if errs.len() > 0u64 {
+        c.abort_with_json<ValidationError>(400u16, ValidationError { error: "validation failed", fields: errs })
+        return .None
+    }
+    .Some(v)
+}
+
+/// Per-code validation message overrides for localized errors. Matching is by `FieldError.code`
+/// (from `@derive(vein.Validate)`); errors without a matching override keep their default message.
+pub struct ValidationMessages {
+    priv overrides: Map<str, str>,
+}
+
+/// Creates an empty message catalog (all rules keep their default messages).
+pub fn ValidationMessages.new() -> ValidationMessages {
+    ValidationMessages { overrides: Map.new() }
+}
+
+/// Sets the message used for rule `code` (for example `"required"` or `"email"`).
+pub fn ValidationMessages.set(mut m: ValidationMessages, code: str, message: str) {
+    m.overrides.insert(code.clone(), message.clone())
+}
+
+/// Message override registered for `code`, or `None`.
+pub fn ValidationMessages.get(m: ValidationMessages, code: str) -> Option<str> {
+    match m.overrides.get_view(code) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn vm_infer_code(message: str) -> Option<str> {
+    if message == "is required" { return .Some("required") }
+    if message == "is out of range" { return .Some("range") }
+    if message == "length is out of range" || message == "length is invalid" { return .Some("length") }
+    if message == "must be one of the allowed values" { return .Some("oneof") }
+    if message == "is not a valid email address" { return .Some("email") }
+    if message == "is not a valid URL" { return .Some("url") }
+    if message == "does not match the required pattern" { return .Some("regex") }
+    if message == "must start with the required prefix" { return .Some("prefix") }
+    if message == "must end with the required suffix" { return .Some("suffix") }
+    if message == "must contain the required text" { return .Some("contains") }
+    if message == "must be positive" { return .Some("positive") }
+    if message == "must be zero or greater" { return .Some("nonnegative") }
+    if message == "must be negative" { return .Some("negative") }
+    if message == "must be zero or less" { return .Some("nonpositive") }
+    if message == "is not a multiple of the required step" { return .Some("multiple_of") }
+    if message == "contains duplicate values" { return .Some("unique") }
+    if message == "must equal the other field" { return .Some("eq_field") }
+    if message == "must differ from the other field" { return .Some("ne_field") }
+    if message == "is invalid" { return .Some("custom") }
+    .None
+}
+
+/// Returns a copy of `errs` with messages replaced by catalog entries matching each error's code.
+/// When an error has no `code` metadata (a non-`detailed` struct), common default messages are
+/// mapped to their rule code so built-in locale catalogs still apply.
+pub fn ValidationMessages.apply(m: ValidationMessages, errs: Vec<FieldError>) -> Vec<FieldError> {
+    let out: Vec<FieldError> = []
+    for e in errs {
+        let next: FieldError = e.clone()
+        let code_opt: Option<str> = match e.code {
+            .Some(c) => .Some(c.clone()),
+            .None => vm_infer_code(e.message),
+        }
+        match code_opt {
+            .Some(code) => match m.get(code) {
+                .Some(msg) => { next.message = msg },
+                .None => {},
+            },
+            .None => {},
+        }
+        out.push(next)
+    }
+    out
+}
+
+/// Built-in common message catalogs for `"en"` (defaults), `"fr"`, `"es"` and `"de"`. Unknown
+/// locales return an empty catalog. Missing rule codes fall back to the derived default message.
+pub fn ValidationMessages.locale(locale: str) -> ValidationMessages {
+    let m: ValidationMessages = ValidationMessages.new()
+    let l: str = std.text.ascii_lower_str(locale.trim().clone())
+    if l == "fr" {
+        m.set("required", "est requis")
+        m.set("range", "est hors limites")
+        m.set("length", "longueur invalide")
+        m.set("email", "n'est pas une adresse email valide")
+        m.set("url", "n'est pas une URL valide")
+        m.set("oneof", "doit être l'une des valeurs autorisées")
+        m.set("multiple_of", "n'est pas un multiple de l'étape requise")
+        m.set("unique", "contient des doublons")
+        m.set("positive", "doit être positif")
+        m.set("nonnegative", "doit être supérieur ou égal à zéro")
+        m.set("negative", "doit être négatif")
+        m.set("nonpositive", "doit être inférieur ou égal à zéro")
+        m.set("custom", "est invalide")
+    } else if l == "es" {
+        m.set("required", "es obligatorio")
+        m.set("range", "está fuera de rango")
+        m.set("length", "longitud no válida")
+        m.set("email", "no es una dirección de correo válida")
+        m.set("url", "no es una URL válida")
+        m.set("oneof", "debe ser uno de los valores permitidos")
+        m.set("multiple_of", "no es un múltiplo del paso requerido")
+        m.set("unique", "contiene valores duplicados")
+        m.set("positive", "debe ser positivo")
+        m.set("nonnegative", "debe ser mayor o igual que cero")
+        m.set("negative", "debe ser negativo")
+        m.set("nonpositive", "debe ser menor o igual que cero")
+        m.set("custom", "no es válido")
+    } else if l == "de" {
+        m.set("required", "ist erforderlich")
+        m.set("range", "liegt außerhalb des Bereichs")
+        m.set("length", "Länge ist ungültig")
+        m.set("email", "ist keine gültige E-Mail-Adresse")
+        m.set("url", "ist keine gültige URL")
+        m.set("oneof", "muss einer der erlaubten Werte sein")
+        m.set("multiple_of", "ist kein Vielfaches des erforderlichen Schritts")
+        m.set("unique", "enthält doppelte Werte")
+        m.set("positive", "muss positiv sein")
+        m.set("nonnegative", "muss größer oder gleich null sein")
+        m.set("negative", "muss negativ sein")
+        m.set("nonpositive", "muss kleiner oder gleich null sein")
+        m.set("custom", "ist ungültig")
+    }
+    m
+}
+
+/// Like `Context.validate`, but replaces messages matched by `messages` (see
+/// `ValidationMessages.locale`) before writing the `400` JSON body.
+pub fn Context.validate_with_messages<V: Validate>(mut c: Context, value: V, messages: ValidationMessages) -> bool {
+    let errs: Vec<FieldError> = messages.apply(value.validate())
+    if errs.len() == 0u64 { return true }
+    c.abort_with_json<ValidationError>(400u16, ValidationError { error: "validation failed", fields: errs })
+    false
+}
+
+/// Like `Context.bind_validated`, using a localized message catalog on validation failure.
+pub fn Context.bind_validated_with_messages<T: std.Json + http.Query + Validate>(mut c: Context, messages: ValidationMessages) -> Option<T> {
+    let .Some(v) = c.bind<T>() else { return .None }
+    let errs: Vec<FieldError> = messages.apply(v.validate())
     if errs.len() > 0u64 {
         c.abort_with_json<ValidationError>(400u16, ValidationError { error: "validation failed", fields: errs })
         return .None

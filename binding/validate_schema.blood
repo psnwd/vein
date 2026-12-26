@@ -241,6 +241,9 @@ pub fn vs_field_schema(s: std.meta.Schema, f: std.meta.Field, depth: u64) -> str
         else if std.meta.attr_bool(attrs, "cuid2")? { fmt = "cuid2" }
         else if std.meta.attr_bool(attrs, "ulid")? { fmt = "ulid" }
         else if std.meta.attr_bool(attrs, "currency_code")? { fmt = "currency" }
+        else if std.meta.attr_bool(attrs, "xid")? { fmt = "xid" }
+        else if std.meta.attr_bool(attrs, "ksuid")? { fmt = "ksuid" }
+        else if std.meta.attr_bool(attrs, "iso_duration")? { fmt = "duration" }
         else if std.meta.attr_bool(attrs, "emoji")? { fmt = "emoji" }
         else if std.meta.attr_str(attrs, "hash", "")?.len() > 0u64 { fmt = "hash" }
         if fmt.len() > 0u64 {

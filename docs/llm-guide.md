@@ -153,14 +153,23 @@ Available built-ins include `basic_auth`, `basic_accounts`, `api_keys`, `jwt_aut
 `structured_logger`, `metrics` and `tracing`. Routes can also use the `BearerToken` and
 `BasicCredentials` extractors directly. `Engine.compress` negotiates gzip, deflate and zstd
 from `Accept-Encoding`; `Engine.request_decompression` decodes gzip, deflate or zstd request
-bodies before handlers and binding read them. Other built-ins: `etag` / `etag_with` and
-`cache_control` / `cache_policy` for response caching, `rate_limit_with` for API-key / user /
-session / route / header buckets, `allowed_hosts` for Host allowlists, `maintenance` /
-`maintenance_with` for 503 mode, and `structured_logger_with` for sampling and redaction.
-`e.auto_options()` adds automatic `OPTIONS` + `Allow` replies; `e.openapi()` and
-`e.schema<T>("Name")` export OpenAPI 3 / JSON Schema. Security policy CSP values replace
-`{nonce}` with `c.csp_nonce()`; typed config reads use `c.config_u64`, `config_i64`,
-`config_f64` and `config_bool`.
+bodies before handlers and binding read them. Other built-ins: `etag` / `etag_with`,
+`last_modified` with `c.set_last_modified`, `cache_control` / `cache_policy` and
+`response_cache` for response caching, `rate_limit_with` for API-key / user / session / route /
+header buckets, `rate_limit_fixed` / `rate_limit_sliding` for window-based limits,
+`allowed_hosts` for Host allowlists, `maintenance` / `maintenance_with` for 503 mode, and
+`structured_logger_with` for sampling and field redaction (`user`, `client_ip`, `user_agent`,
+`path`, `request_id`). `e.auto_options()` adds automatic `OPTIONS` + `Allow` replies;
+`e.openapi()` and `e.schema<T>("Name")` export OpenAPI 3 / JSON Schema, and
+`route_tags` / `route_security` / `route_query_param` / `route_header_param` /
+`route_request_schema` / `route_response_schema` / `openapi_security` / `openapi_server` /
+`openapi_tag` document named routes. Security policy CSP values replace `{nonce}` with
+`c.csp_nonce()`; typed config reads use `c.config_u64`, `config_i64`, `config_f64` and
+`config_bool`. Validation errors carry optional `code` / `expected` / `rule` metadata when the
+struct uses `@vein.Validate(detailed)`, and `vein.ValidationMessages` localizes messages
+(`en`, `fr`, `es`, `de`). Template filters include `date:"%Y-%m-%d"`, custom filters register
+with `e.template_filter("name", fn(str, str) -> str)`, and templates support local macros
+(`{{#macro name}}...{{/macro}}` plus `{{@name key=value}}`).
 
 ### File upload
 

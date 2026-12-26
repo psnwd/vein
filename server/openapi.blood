@@ -1,12 +1,36 @@
 /// OpenAPI 3.0 and JSON Schema export from route metadata plus `@derive(vein.Validate)` schemas.
 ///
 /// Register reusable component schemas with `Engine.schema<T>("Name")` (uses
-/// `T.json_schema()`), then export the document with `Engine.openapi()` or
+/// `T.json_schema()`), link them to named routes with `Engine.route_request_schema` /
+/// `Engine.route_response_schema`, document query/header parameters with
+/// `Engine.route_query_param` / `Engine.route_header_param`, tags with `Engine.route_tags`,
+/// security with `Engine.openapi_security` + `Engine.route_security`, and servers with
+/// `Engine.openapi_server`. Export the document with `Engine.openapi()` or
 /// `Engine.openapi_with("My API", "1.2.0")`.
 namespace vein
 
 /// Config-key prefix under which `Engine.schema` stores component JSON Schemas.
 priv const OPENAPI_SCHEMA_PREFIX: str = "vein.openapi.schema."
+/// Config-key prefix under which security scheme JSON objects are stored.
+priv const OPENAPI_SECURITY_PREFIX: str = "vein.openapi.security."
+/// Config-key prefix under which top-level tag descriptions are stored.
+priv const OPENAPI_TAG_PREFIX: str = "vein.openapi.tag."
+
+/// Description of a security scheme registered with `Engine.openapi_security`.
+@derive(std.Eq, std.Show)
+pub struct OpenApiSecurityScheme {
+    /// `"http"` (bearer/basic), `"apiKey"`, or use `Engine.openapi_security_json` for OAuth2 /
+    /// OpenID Connect raw scheme objects.
+    pub ty: str = "http",
+    /// HTTP auth scheme when `ty == "http"` (`"bearer"` or `"basic"`).
+    pub scheme: str = "bearer",
+    /// Optional bearer token format hint (for example `"JWT"`).
+    pub bearer_format: str = "",
+    /// Header name when `ty == "apiKey"` (always sent in the header).
+    pub header_name: str = "X-API-Key",
+    /// Optional description text.
+    pub description: str = "",
+}
 
 /// Registers the JSON Schema generated for `T` under `components.schemas.<name>` in
 /// `Engine.openapi`.
@@ -17,6 +41,50 @@ pub fn Engine.schema<T: Validate>(mut e: Engine, name: str) {
 /// Returns a registered component JSON Schema by name, or `None`.
 pub fn Engine.schema_json(e: Engine, name: str) -> Option<str> {
     e.config("${OPENAPI_SCHEMA_PREFIX}${name}")
+}
+
+/// Registers a raw security scheme JSON object under `components.securitySchemes.<name>`.
+pub fn Engine.openapi_security_json(mut e: Engine, name: str, scheme_json: str) {
+    e.set_config("${OPENAPI_SECURITY_PREFIX}${name}", scheme_json)
+}
+
+/// Registers a security scheme (HTTP bearer/basic or apiKey header) under
+/// `components.securitySchemes.<name>`.
+pub fn Engine.openapi_security(mut e: Engine, name: str, scheme: OpenApiSecurityScheme) {
+    let out: str = ""
+    if scheme.ty == "apiKey" {
+        out.push("{\"type\":\"apiKey\",\"in\":\"header\",\"name\":${oa_quote(scheme.header_name)}")
+        if scheme.description.len() > 0u64 {
+            out.push(",\"description\":${oa_quote(scheme.description)}")
+        }
+        out.push("}")
+    } else if scheme.ty == "http" {
+        out.push("{\"type\":\"http\",\"scheme\":${oa_quote(scheme.scheme)}")
+        if scheme.bearer_format.len() > 0u64 {
+            out.push(",\"bearerFormat\":${oa_quote(scheme.bearer_format)}")
+        }
+        if scheme.description.len() > 0u64 {
+            out.push(",\"description\":${oa_quote(scheme.description)}")
+        }
+        out.push("}")
+    } else {
+        out.push("{\"type\":${oa_quote(scheme.ty)}")
+        if scheme.description.len() > 0u64 {
+            out.push(",\"description\":${oa_quote(scheme.description)}")
+        }
+        out.push("}")
+    }
+    e.openapi_security_json(name, out)
+}
+
+/// Appends a top-level server entry (`url`, optional `description`) to the OpenAPI document.
+pub fn Engine.openapi_server(mut e: Engine, url: str, description: str = "") {
+    e.openapi_servers.push((url.clone(), description.clone()))
+}
+
+/// Registers a top-level tag description; `Engine.route_tags` attaches tags to operations.
+pub fn Engine.openapi_tag(mut e: Engine, name: str, description: str = "") {
+    e.set_config("${OPENAPI_TAG_PREFIX}${name}", description)
 }
 
 priv fn oa_quote(text: str) -> str {
@@ -83,19 +151,55 @@ priv fn oa_param_schema(constraint: str) -> str {
     "{\"type\":\"string\"}"
 }
 
+priv fn oa_doc_schema(ty: str) -> str {
+    if ty == "integer" || ty == "number" || ty == "boolean" {
+        return "{\"type\":${oa_quote(ty)}}"
+    }
+    if ty == "uuid" { return "{\"type\":\"string\",\"format\":\"uuid\"}" }
+    if ty == "date" { return "{\"type\":\"string\",\"format\":\"date\"}" }
+    if ty == "date-time" { return "{\"type\":\"string\",\"format\":\"date-time\"}" }
+    "{\"type\":\"string\"}"
+}
+
+priv fn oa_doc_param_json(param: OpenApiParam, location: str) -> str {
+    let out: str = "{\"name\":${oa_quote(param.name)},\"in\":${oa_quote(location)},\"required\":${if param.required { "true" } else { "false" }}"
+    if param.description.len() > 0u64 {
+        out.push(",\"description\":${oa_quote(param.description)}")
+    }
+    out.push(",\"schema\":")
+    out.push(oa_doc_schema(param.ty))
+    out.push("}")
+    out
+}
+
 priv fn oa_params_json(info: RouteInfo) -> str {
-    if info.params.len() == 0u64 { return "[]" }
     let out: str = "["
+    let count: u64 = 0u64
     let constraints: Vec<(str, str)> = info.constraints.clone()
     for i in 0..info.params.len() {
-        if i > 0u64 { out.push(",") }
         let name: str = info.params[i].clone()
         let constraint: str = oa_constraint_of(constraints, name)
         let schema: str = oa_param_schema(constraint)
+        if count > 0u64 { out.push(",") }
         out.push("{\"name\":${oa_quote(name)},\"in\":\"path\",\"required\":true,\"schema\":${schema}}")
+        count += 1u64
+    }
+    for i in 0..info.query_params.len() {
+        if count > 0u64 { out.push(",") }
+        out.push(oa_doc_param_json(info.query_params[i].clone(), "query"))
+        count += 1u64
+    }
+    for i in 0..info.header_params.len() {
+        if count > 0u64 { out.push(",") }
+        out.push(oa_doc_param_json(info.header_params[i].clone(), "header"))
+        count += 1u64
     }
     out.push("]")
     out
+}
+
+priv fn oa_schema_ref(name: str) -> str {
+    "{\"$$ref\":\"#/components/schemas/${name}\"}"
 }
 
 priv fn oa_operation_id(method: str, path: str, name: str) -> str {
@@ -119,16 +223,62 @@ priv fn oa_operation_json(info: RouteInfo) -> str {
     if info.summary.len() > 0u64 {
         op.push(",\"summary\":${oa_quote(info.summary)}")
     }
+    if info.tags.len() > 0u64 {
+        op.push(",\"tags\":[")
+        for i in 0..info.tags.len() {
+            if i > 0u64 { op.push(",") }
+            op.push(oa_quote(info.tags[i]))
+        }
+        op.push("]")
+    }
     op.push(",\"parameters\":")
     op.push(oa_params_json(info))
-    op.push(",\"responses\":{\"200\":{\"description\":\"OK\"}}}")
+    if info.request_schema.len() > 0u64 {
+        op.push(",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":${oa_schema_ref(info.request_schema)}}}}")
+    }
+    op.push(",\"responses\":{\"200\":{\"description\":\"OK\"")
+    if info.response_schema.len() > 0u64 {
+        op.push(",\"content\":{\"application/json\":{\"schema\":${oa_schema_ref(info.response_schema)}}}")
+    }
+    op.push("}}")
+    if info.security.len() > 0u64 {
+        op.push(",\"security\":[")
+        for i in 0..info.security.len() {
+            if i > 0u64 { op.push(",") }
+            op.push("{${oa_quote(info.security[i])}:[]}")
+        }
+        op.push("]")
+    }
+    op.push("}")
     op
 }
 
-/// Produces an OpenAPI 3.0 document (pretty-free JSON string) for the engine's route table.
-/// Paths come from registered routes (parameter constraints map to `integer`, `string` formats
-/// or regex `pattern`), operation ids from route names, summaries from `Engine.describe_route`,
-/// and component schemas from `Engine.schema`. Default title `"Vein API"`, version `"1.0.0"`.
+priv fn oa_sorted_config_names(e: Engine, prefix: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for key in e.cfg.keys() {
+        if key.starts_with(prefix) { names.push(key[prefix.len()..].clone()) }
+    }
+    if names.len() > 1u64 {
+        for i in 1u64..names.len() {
+            let cur: str = names[i].clone()
+            let j: u64 = i
+            while j > 0u64 && std.text.cmp(cur, names[j - 1u64]) == Ordering.Less {
+                names[j] = names[j - 1u64].clone()
+                j -= 1u64
+            }
+            names[j] = cur
+        }
+    }
+    names
+}
+
+/// Produces an OpenAPI 3.0 document (JSON string) for the engine's route table. Paths come from
+/// registered routes (parameter constraints map to `integer`, `string` formats or regex
+/// `pattern`), operation ids from route names, summaries from `Engine.describe_route`, tags,
+/// query/header parameters, request/response schema references and security requirements from
+/// the route metadata helpers, component schemas from `Engine.schema`, security schemes from
+/// `Engine.openapi_security`, servers from `Engine.openapi_server` and top-level tags from
+/// `Engine.openapi_tag`. Default title `"Vein API"`, version `"1.0.0"`.
 pub fn Engine.openapi(e: Engine) -> str {
     e.openapi_with("Vein API", "1.0.0")
 }
@@ -161,23 +311,7 @@ pub fn Engine.openapi_with(e: Engine, title: str, version: str) -> str {
         }
         paths_json.push("}")
     }
-    let names: Vec<str> = []
-    for key in e.cfg.keys() {
-        if key.starts_with(OPENAPI_SCHEMA_PREFIX) {
-            names.push(key[OPENAPI_SCHEMA_PREFIX.len()..].clone())
-        }
-    }
-    if names.len() > 1u64 {
-        for i in 1u64..names.len() {
-            let cur: str = names[i].clone()
-            let j: u64 = i
-            while j > 0u64 && std.text.cmp(cur, names[j - 1u64]) == Ordering.Less {
-                names[j] = names[j - 1u64].clone()
-                j -= 1u64
-            }
-            names[j] = cur
-        }
-    }
+    let names: Vec<str> = oa_sorted_config_names(e, OPENAPI_SCHEMA_PREFIX)
     let schemas_json: str = ""
     for i in 0..names.len() {
         if i > 0u64 { schemas_json.push(",") }
@@ -185,5 +319,41 @@ pub fn Engine.openapi_with(e: Engine, title: str, version: str) -> str {
         let body: str = e.config("${OPENAPI_SCHEMA_PREFIX}${name}") ?? "{}"
         schemas_json.push("${oa_quote(name)}:${body}")
     }
-    "{\"openapi\":\"3.0.3\",\"info\":{\"title\":${oa_quote(title)},\"version\":${oa_quote(version)}},\"paths\":{${paths_json}},\"components\":{\"schemas\":{${schemas_json}}}}"
+    let sec_names: Vec<str> = oa_sorted_config_names(e, OPENAPI_SECURITY_PREFIX)
+    let security_json: str = ""
+    for i in 0..sec_names.len() {
+        if i > 0u64 { security_json.push(",") }
+        let name: str = sec_names[i].clone()
+        let body: str = e.config("${OPENAPI_SECURITY_PREFIX}${name}") ?? "{}"
+        security_json.push("${oa_quote(name)}:${body}")
+    }
+    let tag_names: Vec<str> = oa_sorted_config_names(e, OPENAPI_TAG_PREFIX)
+    let tags_json: str = ""
+    if tag_names.len() > 0u64 {
+        tags_json.push(",\"tags\":[")
+        for i in 0..tag_names.len() {
+            if i > 0u64 { tags_json.push(",") }
+            let name: str = tag_names[i].clone()
+            tags_json.push("{\"name\":${oa_quote(name)}")
+            let desc: str = e.config("${OPENAPI_TAG_PREFIX}${name}") ?? ""
+            if desc.len() > 0u64 { tags_json.push(",\"description\":${oa_quote(desc)}") }
+            tags_json.push("}")
+        }
+        tags_json.push("]")
+    }
+    let servers_json: str = ""
+    if e.openapi_servers.len() > 0u64 {
+        servers_json.push(",\"servers\":[")
+        for i in 0..e.openapi_servers.len() {
+            if i > 0u64 { servers_json.push(",") }
+            servers_json.push("{\"url\":${oa_quote(e.openapi_servers[i].0)}")
+            if e.openapi_servers[i].1.len() > 0u64 {
+                servers_json.push(",\"description\":${oa_quote(e.openapi_servers[i].1)}")
+            }
+            servers_json.push("}")
+        }
+        servers_json.push("]")
+    }
+    let components: str = "{\"schemas\":{${schemas_json}},\"securitySchemes\":{${security_json}}}"
+    "{\"openapi\":\"3.0.3\",\"info\":{\"title\":${oa_quote(title)},\"version\":${oa_quote(version)}}${servers_json}${tags_json},\"paths\":{${paths_json}},\"components\":${components}}"
 }

@@ -13,11 +13,15 @@ pub struct TelemetryState {
     priv service: str = "",
     /// Token-bucket limiters shared by the rate-limit middleware, keyed by limit config + client.
     priv limiters: Map<str, ratelimit.Limiter>,
+    /// Fixed/sliding-window rate-limit counters, keyed by limit config + client.
+    priv windows: Map<str, RateWindowState>,
+    /// Monotonic request counter used for deterministic structured-logger sampling.
+    priv access_log_seq: u64,
 }
 
 /// Creates the empty telemetry state stored in `Engine.new`.
 priv fn new_telemetry_state() -> TelemetryState {
-    TelemetryState { limiters: Map.new() }
+    TelemetryState { limiters: Map.new(), windows: Map.new(), access_log_seq: 0u64 }
 }
 
 /// Wall-clock nanoseconds since the Unix epoch, clamped to `0` before 1970. Layers sample this

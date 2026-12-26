@@ -42,9 +42,11 @@ the working knowledge needed to write or change Vein code without reading every 
   `suffix`, `contains`, Zod-style format flags (`uuid`, `uuid_version`, `guid`, `hostname`,
   `ipv4`, `ipv6`, `ip`, `cidrv4`, `cidrv6`, `cidr`, `mac`, `base64`, `base64url`, `hex`,
   `e164`, `iso_date`, `iso_time`, `iso_datetime`, `credit_card`, `iban`, `jwt`, `hash`,
-  `uppercase`, `lowercase`), numeric `multiple_of`/`positive`/`nonnegative`/`negative`/
-  `nonpositive`, `unique`, `eq_field`/`ne_field`, `nested`, `custom` (via `vein.FieldRule`) and
-  `message`.
+  `xid`, `ksuid`, `iso_duration`, `uppercase`, `lowercase`), numeric `multiple_of`/`positive`/
+  `nonnegative`/`negative`/`nonpositive`, `unique`, `eq_field`/`ne_field`, `nested`, `custom`
+  (via `vein.FieldRule`) and `message`. Add `@vein.Validate(detailed)` on the struct header to
+  include `code`/`expected`/`rule` in `FieldError` JSON; `vein.ValidationMessages` plus the
+  `*_with_messages` bind/validate helpers localize error messages (`en`, `fr`, `es`, `de`).
 - For `@derive(vein.Form)`, struct fields are scalars by default. Mark nested structs with
   `@vein.Form(nested)` or `@vein.Form(flat)`. Header `@vein.Form(rename_all: "...", strict)`
   renames fields and rejects unknown keys; `@vein.Form(collection_format: "csv")` (or `ssv`,
@@ -52,12 +54,16 @@ the working knowledge needed to write or change Vein code without reading every 
   uppercase)` transforms text before parsing. `c.bind_form_mapped_validated<F>()` and
   `vein.ValidatedForm<F>` combine mapped form binding with `Validate` rules.
 - Responses and caching: `c.cache_control(value)`, `e.cache_policy(CachePolicy { ... })`,
-  `e.etag()` / `e.etag_with(weak)`, `c.csp_nonce()` for CSP `{nonce}` values, typed config
-  readers `c.config_u64/i64/f64/bool`. Templates support filters (`trim`, `upper`, `lower`,
-  `default`, `join`, `length`, `reverse`) and `{{#with expr}}`.
+  `e.etag()` / `e.etag_with(weak)`, `e.last_modified()` with `c.set_last_modified(...)`,
+  `c.enforce_if_match(etag)`, `e.response_cache(ttl_secs)`, `c.csp_nonce()` for CSP `{nonce}`
+  values, typed config readers `c.config_u64/i64/f64/bool`, and `e.rate_limit_fixed` /
+  `e.rate_limit_sliding` window limiters. Templates support filters (`trim`, `upper`, `lower`,
+  `default`, `join`, `length`, `reverse`, `date`), custom `e.template_filter` functions,
+  `{{#with expr}}`, and local macros (`{{#macro name}}...{{/macro}}`, `{{@name key=value}}`).
 - Live testing: `live_request_bytes`, `live_post_bytes`, `live_post_multipart`, and
   `vein.live_client(srv)` (cookie jar and redirect following). `e.openapi()` exports OpenAPI 3
-  from route metadata plus `e.schema<T>("Name")` JSON Schemas.
+  from route metadata (tags, security, query/header params, request/response schemas, servers,
+  security schemes) plus `e.schema<T>("Name")` JSON Schemas.
 - Type arguments attach directly: `c.extract<E>()`, `c.extract_body<E>()`, `c.extension<T>(key)`.
 - `Engine.share(e)` returns a second linear `Engine` over the same state for another listener.
   Named fairings use `e.attach_fairing(vein.Fairing.new("name").with_request(h)...)`, and

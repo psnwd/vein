@@ -16,14 +16,14 @@ Use this file as a compact map of the repository. For a single starting point su
 
 - [Routing](docs/routing.md): methods, params, constraints, groups, hosts, named routes, mounting
 - [Context, state and binding basics](docs/context.md): request and response API, middleware flow, state
-- [Request binding](docs/binding.md): content-type binding, NDJSON, @derive(vein.Form) mapping/transforms, validated form binding, validation rules and JSON Schema
+- [Request binding](docs/binding.md): content-type binding, NDJSON, @derive(vein.Form) mapping/transforms, validated form binding, validation rules, error metadata, localized messages and JSON Schema
 - [Extractors and rejections](docs/extractors.md): FromRequestParts, FromRequest, built-in and composed extractors, CookieJar, negotiation
 - [Errors, lifecycle and config](docs/errors-lifecycle-config.md): catchers, startup/shutdown hooks, named fairings, TOML profiles, env
 - [Uploads and files](docs/uploads-and-files.md): multipart parts, streamed uploads, TempFile, file responses
 - [Cookies and sessions](docs/cookies-and-sessions.md): cookie attributes, signed and encrypted cookies, flash messages, sessions
-- [Templates and renderers](docs/templates-and-renderers.md): templates, layouts, loops, structured formats
-- [Middleware](docs/middleware.md): every built-in middleware (compression, decompression, security policy with CSP nonces, ETag/caching, keyed rate limits, host allowlist, maintenance, structured logging and more)
-- [Serving and transports](docs/serving.md): run variants, sentinels, Engine.share, OpenAPI/JSON Schema export, ServerConfig, shutdown, TLS, Unix sockets, HTTP/2
+- [Templates and renderers](docs/templates-and-renderers.md): templates, layouts, partials, macros, built-in and custom filters, structured formats
+- [Middleware](docs/middleware.md): every built-in middleware (compression, decompression, security policy with CSP nonces, ETag/Last-Modified/response caching, keyed and window rate limits, host allowlist, maintenance, structured logging and more)
+- [Serving and transports](docs/serving.md): run variants, sentinels, Engine.share, OpenAPI metadata and JSON Schema export, ServerConfig, shutdown, TLS, Unix sockets, HTTP/2
 - [Streaming, SSE and WebSockets](docs/streaming.md): chunked responses, lazy streams, SSE, WebSockets, proxy
 - [Testing](docs/testing.md): in-memory clients, exchange helpers, live server test helpers, binary/multipart requests and cookie-jar redirect clients
 

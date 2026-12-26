@@ -1180,3 +1180,14 @@ pub fn Context.bind_form_mapped_validated<F: Form + Validate>(mut c: Context) ->
     }
     .Some(v)
 }
+/// Like `Context.bind_form_mapped_validated`, replacing validation messages with a localized
+/// `ValidationMessages` catalog.
+pub fn Context.bind_form_mapped_validated_with_messages<F: Form + Validate>(mut c: Context, messages: ValidationMessages) -> Option<F> {
+    let .Some(v) = c.bind_form_mapped<F>() else { return .None }
+    let errs: Vec<FieldError> = messages.apply(v.validate())
+    if errs.len() > 0u64 {
+        c.abort_with_json<ValidationError>(400u16, ValidationError { error: "validation failed", fields: errs })
+        return .None
+    }
+    .Some(v)
+}

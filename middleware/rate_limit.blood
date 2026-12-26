@@ -10,6 +10,22 @@ pub const RATE_LIMIT_BURST_CONFIG: str = "vein.ratelimit.burst"
 /// Config key holding the rate-limit scope (`"ip"` per client address, or `"global"`).
 pub const RATE_LIMIT_SCOPE_CONFIG: str = "vein.ratelimit.scope"
 
+/// Config key holding the algorithm: `"token_bucket"` (default), `"fixed_window"` or
+/// `"sliding_window"`.
+pub const RATE_LIMIT_ALGORITHM_CONFIG: str = "vein.ratelimit.algorithm"
+/// Config key holding the maximum requests per window for fixed/sliding window limiters.
+pub const RATE_LIMIT_WINDOW_MAX_CONFIG: str = "vein.ratelimit.window.max"
+/// Config key holding the window length in seconds for fixed/sliding window limiters.
+pub const RATE_LIMIT_WINDOW_SECS_CONFIG: str = "vein.ratelimit.window.secs"
+
+/// Counter state for one fixed or sliding window rate-limit bucket.
+@derive(Copy, std.Eq, std.Show)
+pub struct RateWindowState {
+    pub count: u64 = 0u64,
+    pub prev_count: u64 = 0u64,
+    pub start_ns: u64 = 0u64,
+}
+
 /// Adds a per-client-IP token-bucket rate limiter to the current middleware stack: each client
 /// may burst up to `burst` requests and is replenished at `requests_per_second` tokens per
 /// second. Rejected requests get `429 Too Many Requests`, `Retry-After` (whole seconds), and
@@ -32,6 +48,30 @@ pub fn Engine.rate_limit_global(mut e: Engine, requests_per_second: u64, burst: 
 pub fn Engine.rate_limit_with(mut e: Engine, requests_per_second: u64, burst: u64, key_source: str) {
     e.set_config(RATE_LIMIT_RPS_CONFIG, rate_limit_decimal(requests_per_second))
     e.set_config(RATE_LIMIT_BURST_CONFIG, rate_limit_decimal(burst))
+    e.set_config(RATE_LIMIT_SCOPE_CONFIG, key_source)
+    e.set_config(RATE_LIMIT_ALGORITHM_CONFIG, "token_bucket")
+    e.use(rate_limit_guard)
+}
+
+/// Adds a fixed-window rate limiter: each key may make at most `max_requests` requests per
+/// `window_secs`-second window; the counter resets at each window boundary. `key_source` accepts
+/// the same values as `Engine.rate_limit_with` (`"ip"`, `"global"`, `"api_key"`, `"user"`,
+/// `"session"`, `"route"`, `"header:<Name>"`).
+pub fn Engine.rate_limit_fixed(mut e: Engine, max_requests: u64, window_secs: u64, key_source: str = "ip") {
+    e.rate_limit_window(max_requests, window_secs, key_source, "fixed_window")
+}
+
+/// Adds a sliding-window rate limiter (weighted previous + current window approximation): each
+/// key may make at most `max_requests` requests over any `window_secs` second period.
+pub fn Engine.rate_limit_sliding(mut e: Engine, max_requests: u64, window_secs: u64, key_source: str = "ip") {
+    e.rate_limit_window(max_requests, window_secs, key_source, "sliding_window")
+}
+
+/// Shared setup for window-based limiters; `algorithm` is `"fixed_window"` or `"sliding_window"`.
+pub fn Engine.rate_limit_window(mut e: Engine, max_requests: u64, window_secs: u64, key_source: str, algorithm: str) {
+    e.set_config(RATE_LIMIT_ALGORITHM_CONFIG, algorithm)
+    e.set_config(RATE_LIMIT_WINDOW_MAX_CONFIG, rate_limit_decimal(max_requests))
+    e.set_config(RATE_LIMIT_WINDOW_SECS_CONFIG, rate_limit_decimal(window_secs))
     e.set_config(RATE_LIMIT_SCOPE_CONFIG, key_source)
     e.use(rate_limit_guard)
 }
@@ -81,11 +121,94 @@ priv fn rate_limit_client_key(c: Context, scope: str) -> str {
     ip
 }
 
+priv fn rate_limit_window_guard(mut c: Context, algorithm: str) {
+    let max_requests: u64 = std.num.parse_u64((c.config(RATE_LIMIT_WINDOW_MAX_CONFIG) ?? "0").trim()) ?? 0u64
+    if max_requests == 0u64 {
+        c.next()
+        return
+    }
+    let secs: u64 = std.num.parse_u64((c.config(RATE_LIMIT_WINDOW_SECS_CONFIG) ?? "1").trim()) ?? 1u64
+    let safe_secs: u64 = if secs == 0u64 { 1u64 } else if secs > 1_000_000_000u64 { 1_000_000_000u64 } else { secs }
+    let window_ns: u64 = safe_secs * 1_000_000_000u64
+    let scope: str = c.config(RATE_LIMIT_SCOPE_CONFIG) ?? "ip"
+    let client: str = rate_limit_client_key(c, scope)
+    let bucket_key: str = "$algorithm:$max_requests:$safe_secs:$scope:$client"
+    let now: u64 = std.perf.now_ns()
+    let result: (bool, u64) = std.sync.Shared.with_mutex<TelemetryState, (bool, u64)>(c.telemetry, |mut st: TelemetryState| -> (bool, u64) {
+        if st.windows.len() >= 4096u64 && !st.windows.contains(bucket_key) {
+            st.windows.clear()
+        }
+        let existing: Option<RateWindowState> = st.windows.remove(bucket_key.clone())
+        let state: RateWindowState = match move existing {
+            .Some(s) => s,
+            .None => RateWindowState {},
+        }
+        let elapsed: u64 = if state.start_ns == 0u64 {
+            0u64
+        } else if now >= state.start_ns {
+            now - state.start_ns
+        } else {
+            0u64
+        }
+        let allowed: bool = false
+        let retry_ns: u64 = 0u64
+        if algorithm == "fixed_window" {
+            if state.start_ns == 0u64 || elapsed >= window_ns {
+                state.start_ns = now
+                state.count = 0u64
+                state.prev_count = 0u64
+                elapsed = 0u64
+            }
+            if state.count < max_requests {
+                state.count += 1u64
+                allowed = true
+            } else {
+                retry_ns = window_ns - elapsed
+            }
+        } else {
+            if state.start_ns == 0u64 {
+                state.start_ns = now
+            } else if elapsed >= window_ns {
+                if elapsed >= window_ns * 2u64 {
+                    state.prev_count = 0u64
+                } else {
+                    state.prev_count = state.count
+                }
+                state.count = 0u64
+                state.start_ns = now
+                elapsed = 0u64
+            }
+            let frac: f64 = 1.0 - (elapsed.to_f64() / window_ns.to_f64())
+            let estimate: f64 = state.prev_count.to_f64() * frac + state.count.to_f64()
+            if estimate + 1.0 <= max_requests.to_f64() {
+                state.count += 1u64
+                allowed = true
+            } else {
+                retry_ns = window_ns - elapsed
+            }
+        }
+        st.windows.insert(bucket_key.clone(), state)
+        (allowed, retry_ns)
+    })
+    if result.0 {
+        c.next()
+    } else {
+        let secs_wait: u64 = (result.1 + 999_999_999u64) / 1_000_000_000u64
+        let wait: u64 = if secs_wait == 0u64 { 1u64 } else { secs_wait }
+        c.header_set("Retry-After", rate_limit_decimal(wait))
+        c.abort_with_json<BindError>(429u16, BindError { error: "rate limit exceeded" })
+    }
+}
 /// Rate-limit middleware; see `Engine.rate_limit`.
 ///
 /// State lives in the engine-wide telemetry table (bounded to 4096 limiter buckets; the table is
 /// cleared when full so unique spoofed client keys cannot grow memory without bound).
 pub fn rate_limit_guard(mut c: Context) {
+    let algorithm: str = c.config(RATE_LIMIT_ALGORITHM_CONFIG) ?? "token_bucket"
+    if algorithm == "fixed_window" || algorithm == "sliding_window" {
+        rate_limit_window_guard(mut c, algorithm)
+        return
+    }
     let rps_opt: Option<str> = c.config(RATE_LIMIT_RPS_CONFIG)
     let .Some(rps_text) = rps_opt else {
         c.next()

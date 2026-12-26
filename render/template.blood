@@ -164,6 +164,21 @@ pub fn Engine.template(mut e: Engine, name: str, html: str) {
     e.set_config(key, html)
 }
 
+/// Registers a custom template filter `name` callable as `{{ expr | name }}` or
+/// `{{ expr | name:"arg" }}`. The function receives the value text and the optional argument
+/// (empty string when no `:arg` was written) and returns the filtered text. Names are ASCII
+/// lowercased; custom filters override built-ins of the same name.
+pub fn Engine.template_filter(mut e: Engine, name: str, f: fn(str, str) -> str) {
+    let key: str = std.text.ascii_lower_str(name.trim().clone())
+    for i in 0..e.template_filters.len() {
+        if e.template_filters[i].0 == key {
+            e.template_filters[i] = (key, f)
+            return
+        }
+    }
+    e.template_filters.push((key, f))
+}
+
 /// Makes template `name` render inside template `layout`: the rendered `name` output is placed
 /// in the layout's `body` variable (use `{{{ body }}}` in the layout) and the layout is rendered
 /// with the same data.
@@ -411,11 +426,14 @@ priv enum TTok {
     Unless(str),
     Each(str),
     With(str),
+    MacroDef(str),
+    Call(str),
     Else,
     EndIf,
     EndUnless,
     EndEach,
     EndWith,
+    EndMacro,
     Partial(str),
 }
 
@@ -426,6 +444,8 @@ priv enum TNode {
     If { name: str, negate: bool, then_body: Vec<TNode>, else_body: Vec<TNode> },
     Each { name: str, body: Vec<TNode> },
     With { name: str, body: Vec<TNode> },
+    MacroDef { name: str, body: Vec<TNode> },
+    Call { expr: str },
     Partial { name: str },
 }
 
@@ -485,6 +505,12 @@ priv fn tmpl_tokenize(src: str) -> Vec<TTok> {
             out.push(TTok.With(inner[6u64..].trim().clone()))
         } else if inner == "/with" {
             out.push(TTok.EndWith)
+        } else if inner.starts_with("#macro ") {
+            out.push(TTok.MacroDef(inner[7u64..].trim().clone()))
+        } else if inner == "/macro" {
+            out.push(TTok.EndMacro)
+        } else if inner.starts_with("@") && inner != "@index" && inner != "@first" && inner != "@last" {
+            out.push(TTok.Call(inner[1u64..].trim().clone()))
         } else if inner == "else" {
             out.push(TTok.Else)
         } else if inner == "/if" {
@@ -567,6 +593,18 @@ priv fn tmpl_parse_nodes(toks: [TTok], mut idx: u64, allowed: u8) -> Option<(Vec
                 idx += 1u64
                 nodes.push(TNode.With { name, body: bn })
             },
+            .MacroDef(name) => {
+                idx += 1u64
+                let .Some(body) = tmpl_parse_nodes(toks, mut idx, 32u8) else { return .None }
+                let (bn, stop): (Vec<TNode>, u8) = body
+                if stop != 32u8 { return .None }
+                idx += 1u64
+                nodes.push(TNode.MacroDef { name, body: bn })
+            },
+            .Call(expr) => {
+                nodes.push(TNode.Call { expr })
+                idx += 1u64
+            },
             .Else => {
                 if (allowed & 1u8) == 0u8 { return .None }
                 return .Some((nodes, 1u8))
@@ -586,6 +624,10 @@ priv fn tmpl_parse_nodes(toks: [TTok], mut idx: u64, allowed: u8) -> Option<(Vec
             .EndWith => {
                 if (allowed & 16u8) == 0u8 { return .None }
                 return .Some((nodes, 16u8))
+            },
+            .EndMacro => {
+                if (allowed & 32u8) == 0u8 { return .None }
+                return .Some((nodes, 32u8))
             },
         }
     }
@@ -644,7 +686,7 @@ priv fn tmpl_unquote(s: str) -> str {
     t
 }
 
-priv fn tmpl_filter_apply(move current: Option<TemplateValue>, raw_filter: str) -> Option<TemplateValue> {
+priv fn tmpl_filter_apply(move current: Option<TemplateValue>, raw_filter: str, filters: Vec<(str, fn(str, str) -> str)>) -> Option<TemplateValue> {
     let f: str = raw_filter.trim().clone()
     if f.len() == 0u64 { return current }
     let colon: u64 = match try f.find(":") {
@@ -688,6 +730,15 @@ priv fn tmpl_filter_apply(move current: Option<TemplateValue>, raw_filter: str) 
             _ => return .Some(val),
         }
     }
+    if name == "date" {
+        let fmt: str = if arg.len() > 0u64 { arg } else { "%Y-%m-%d" }
+        let text: str = tmpl_text(val)
+        let ts_opt: Option<std.time.Timestamp> = try { .Some(std.time.parse_rfc3339(text)?) } catch { std.Malformed { .. } => .None }
+        match ts_opt {
+            .Some(ts) => return .Some(TemplateValue.Str(std.time.format_civil(std.time.utc(ts), fmt))),
+            .None => return .Some(TemplateValue.Str(text)),
+        }
+    }
     if name == "reverse" {
         match val {
             .List(items) => {
@@ -721,23 +772,115 @@ priv fn tmpl_filter_apply(move current: Option<TemplateValue>, raw_filter: str) 
             _ => return .Some(val),
         }
     }
+    for i in 0..filters.len() {
+        if filters[i].0 == name {
+            let custom: fn(str, str) -> str = filters[i].1
+            let inp: str = tmpl_text(val)
+            let a: str = arg.clone()
+            let filtered: str = custom(inp, a)
+            let owned: str = filtered.clone()
+            return .Some(TemplateValue.Str(owned))
+        }
+    }
     .Some(val)
 }
 
 /// Evaluates a template expression: a dotted path with optional `| filter` stages (`upper`,
-/// `lower`, `trim`, `length`, `default:"x"`, `join:", "`, `reverse`).
-priv fn tmpl_eval_expr(scopes: [TemplateValue], expr: str) -> Option<TemplateValue> {
+/// `lower`, `trim`, `length`, `default:"x"`, `join:", "`, `reverse`, `date:"%Y-%m-%d"`, plus
+/// custom filters registered with `Engine.template_filter`).
+priv fn tmpl_eval_expr(scopes: [TemplateValue], expr: str, filters: Vec<(str, fn(str, str) -> str)>) -> Option<TemplateValue> {
     let parts: Vec<str> = []
     for p in expr.split("|") { parts.push(p.trim().clone()) }
     if parts.len() == 0u64 || parts[0].len() == 0u64 { return .None }
     let mut_cur: Option<TemplateValue> = tmpl_lookup(scopes, parts[0].clone())
     if parts.len() > 1u64 {
         for i in 1u64..parts.len() {
-            mut_cur = tmpl_filter_apply(move mut_cur, parts[i].clone())
+            mut_cur = tmpl_filter_apply(move mut_cur, parts[i].clone(), filters)
         }
     }
     mut_cur
 }
+priv fn tmpl_split_call_args(expr: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: str = ""
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < expr.len() {
+        let b: u8 = expr.byte(i)
+        if quote != 0u8 {
+            cur.push_byte(b)
+            if b == quote { quote = 0u8 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+            cur.push_byte(b)
+        } else if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if cur.len() > 0u64 {
+                out.push(cur.clone())
+                cur = ""
+            }
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1u64
+    }
+    if cur.len() > 0u64 { out.push(cur) }
+    out
+}
+
+priv fn tmpl_eval_macro_args(
+    scopes: [TemplateValue],
+    tokens: Vec<str>,
+    filters: Vec<(str, fn(str, str) -> str)>,
+) -> Vec<(str, TemplateValue)> {
+    let fields: Vec<(str, TemplateValue)> = []
+    for i in 1u64..tokens.len() {
+        let tok: str = tokens[i].clone()
+        let eq: u64 = match try tok.find("=") {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let key: str = tok[..eq].trim().clone()
+        if key.len() == 0u64 { continue }
+        let raw: str = tok[eq + 1u64..].trim().clone()
+        let value: TemplateValue = if raw.len() > 0u64 && (raw.byte(0) == '"' || raw.byte(0) == '\'') {
+            TemplateValue.Str(tmpl_unquote(raw))
+        } else {
+            match tmpl_eval_expr(scopes, raw, filters) {
+                .Some(v) => v,
+                .None => TemplateValue.Str(""),
+            }
+        }
+        fields.push((key, value))
+    }
+    fields
+}
+
+priv fn tmpl_collect_macros(nodes: [TNode]) -> Vec<(str, Vec<TNode>)> {
+    let out: Vec<(str, Vec<TNode>)> = []
+    for node in nodes {
+        match node {
+            .MacroDef { name, body } => out.push((name.clone(), body.clone())),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn tmpl_macros_merge(base: Vec<(str, Vec<TNode>)>, extra: Vec<(str, Vec<TNode>)>) -> Vec<(str, Vec<TNode>)> {
+    let out: Vec<(str, Vec<TNode>)> = base.clone()
+    for m in extra { out.push((m.0.clone(), m.1.clone())) }
+    out
+}
+
+priv fn tmpl_macro_find(macros: Vec<(str, Vec<TNode>)>, name: str) -> Option<Vec<TNode>> {
+    let i: u64 = macros.len()
+    while i > 0u64 {
+        i -= 1u64
+        if macros[i].0 == name { return .Some(macros[i].1.clone()) }
+    }
+    .None
+}
+
 priv fn tmpl_truthy(v: TemplateValue) -> bool {
     match v {
         .Null => false,
@@ -786,30 +929,30 @@ priv enum TmplResult {
     Failed(str),
 }
 
-priv fn tmpl_render_nodes(nodes: [TNode], mut scopes: Vec<TemplateValue>, mut out: str, c: Context, depth: u64) -> bool {
+priv fn tmpl_render_nodes(nodes: [TNode], mut scopes: Vec<TemplateValue>, mut out: str, c: Context, depth: u64, macros: Vec<(str, Vec<TNode>)>) -> bool {
     if depth > 32u64 { return false }
     for node in nodes {
         match node {
             .Text(s) => out.push(s),
-            .Var(name) => match tmpl_eval_expr(scopes, name) {
+            .Var(name) => match tmpl_eval_expr(scopes, name, c.template_filters) {
                 .Some(v) => out.push(html_escape(tmpl_text(v))),
                 .None => {},
             },
-            .Raw(name) => match tmpl_eval_expr(scopes, name) {
+            .Raw(name) => match tmpl_eval_expr(scopes, name, c.template_filters) {
                 .Some(v) => out.push(tmpl_text(v)),
                 .None => {},
             },
             .If { name, negate, then_body, else_body } => {
-                let truth: bool = match tmpl_eval_expr(scopes, name) {
+                let truth: bool = match tmpl_eval_expr(scopes, name, c.template_filters) {
                     .Some(v) => tmpl_truthy(v),
                     .None => false,
                 }
                 let take_then: bool = if negate { !truth } else { truth }
                 let body: Vec<TNode> = if take_then { then_body.clone() } else { else_body.clone() }
-                if !tmpl_render_nodes(body, mut scopes, mut out, c, depth) { return false }
+                if !tmpl_render_nodes(body, mut scopes, mut out, c, depth, macros) { return false }
             },
             .Each { name, body } => {
-                let list_opt: Option<Vec<TemplateValue>> = match tmpl_eval_expr(scopes, name) {
+                let list_opt: Option<Vec<TemplateValue>> = match tmpl_eval_expr(scopes, name, c.template_filters) {
                     .Some(TemplateValue.List(items)) => .Some(items),
                     _ => .None,
                 }
@@ -830,16 +973,28 @@ priv fn tmpl_render_nodes(nodes: [TNode], mut scopes: Vec<TemplateValue>, mut ou
                     fields.push(("@first", TemplateValue.Bool(idx == 0u64)))
                     fields.push(("@last", TemplateValue.Bool(idx + 1u64 == count)))
                     scopes.push(TemplateValue.Map(move fields))
-                    let ok: bool = tmpl_render_nodes(body_nodes, mut scopes, mut out, c, depth + 1u64)
+                    let ok: bool = tmpl_render_nodes(body_nodes, mut scopes, mut out, c, depth + 1u64, macros)
                     let _ = scopes.pop() ?? TemplateValue.Null
                     if !ok { return false }
                 }
             },
             .With { name, body } => {
-                let scoped_opt: Option<TemplateValue> = tmpl_eval_expr(scopes, name)
+                let scoped_opt: Option<TemplateValue> = tmpl_eval_expr(scopes, name, c.template_filters)
                 let .Some(scoped) = scoped_opt else { continue }
                 scopes.push(scoped)
-                let ok: bool = tmpl_render_nodes(body.clone(), mut scopes, mut out, c, depth + 1u64)
+                let ok: bool = tmpl_render_nodes(body.clone(), mut scopes, mut out, c, depth + 1u64, macros)
+                let _ = scopes.pop() ?? TemplateValue.Null
+                if !ok { return false }
+            },
+            .MacroDef { .. } => {},
+            .Call { expr } => {
+                let tokens: Vec<str> = tmpl_split_call_args(expr)
+                if tokens.len() == 0u64 { return false }
+                let body_opt: Option<Vec<TNode>> = tmpl_macro_find(macros, tokens[0].clone())
+                let .Some(macro_body) = body_opt else { return false }
+                let fields: Vec<(str, TemplateValue)> = tmpl_eval_macro_args(scopes, tokens, c.template_filters)
+                scopes.push(TemplateValue.Map(move fields))
+                let ok: bool = tmpl_render_nodes(macro_body, mut scopes, mut out, c, depth + 1u64, macros)
                 let _ = scopes.pop() ?? TemplateValue.Null
                 if !ok { return false }
             },
@@ -850,7 +1005,8 @@ priv fn tmpl_render_nodes(nodes: [TNode], mut scopes: Vec<TemplateValue>, mut ou
                 let idx: u64 = 0u64
                 let parsed: Option<(Vec<TNode>, u8)> = tmpl_parse_nodes(toks, mut idx, 0u8)
                 let .Some(part) = parsed else { return false }
-                if !tmpl_render_nodes(part.0, mut scopes, mut out, c, depth + 1u64) { return false }
+                let combined: Vec<(str, Vec<TNode>)> = tmpl_macros_merge(macros, tmpl_collect_macros(part.0))
+                if !tmpl_render_nodes(part.0, mut scopes, mut out, c, depth + 1u64, combined) { return false }
             },
         }
     }
@@ -867,7 +1023,8 @@ priv fn tmpl_render_source(src: str, root: TemplateValue, c: Context) -> Option<
     let scopes: Vec<TemplateValue> = []
     scopes.push(root.clone())
     let out: str = ""
-    if !tmpl_render_nodes(p.0, mut scopes, mut out, c, 0u64) { return .None }
+    let macros: Vec<(str, Vec<TNode>)> = tmpl_collect_macros(p.0)
+    if !tmpl_render_nodes(p.0, mut scopes, mut out, c, 0u64, macros) { return .None }
     .Some(out)
 }
 

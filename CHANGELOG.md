@@ -11,6 +11,34 @@ version heading before tagging a release.
 
 ## [Unreleased]
 
+### Added
+
+- **Validation metadata and localization**: `FieldError` gains optional `code`, `expected` and
+  `rule` fields, opt-in through `@vein.Validate(detailed)` on the struct header so default JSON
+  stays unchanged; `vein.ValidationMessages` with built-in `en`, `fr`, `es` and `de` catalogs
+  and `validate_with_messages` / `bind_validated_with_messages` /
+  `bind_form_mapped_validated_with_messages` helpers.
+- **Validation formats**: `xid`, `ksuid` and `iso_duration` rules, derive attributes, format
+  helpers and JSON Schema mappings.
+- **Templates**: `date` filter with strftime-style patterns, custom filters through
+  `Engine.template_filter(name, fn(str, str) -> str)`, and local macros
+  (`{{#macro name}}...{{/macro}}` plus `{{@name key=value ...}}`) that merge across partials.
+- **Forms and uploads**: form transforms (`trim`, `lowercase`, `uppercase`),
+  `bind_form_mapped_validated<F>`, `ValidatedForm<F>`, and upload type, extension and total-size
+  allowlists (`allowed_types`, `allowed_extensions`, `max_total_bytes`).
+- **OpenAPI 3**: route metadata helpers for request/response schemas, tags, security
+  requirements, query/header parameters, security schemes (bearer, basic, API key, raw JSON),
+  servers and top-level tags; parameter constraints export as schemas with regex patterns.
+- **Static files**: directory listing sort/hidden/filter options, custom `not_found` page,
+  cache presets, dynamic gzip/deflate/zstd compression, and `vein.static_cache_header`.
+- **Response caching and validators**: `ETag` / `CachePolicy` middleware, `last_modified` with
+  `set_last_modified`, `c.enforce_if_match`, and shared `response_cache`.
+- **Middleware**: fixed and sliding window rate limiters, host allowlist, CSP nonces,
+  maintenance mode, structured logger sampling plus extra redaction fields, typed config
+  readers, automatic `OPTIONS`, and language/charset negotiation.
+- **Testing**: live testkit binary and multipart requests plus `vein.live_client` with cookie
+  jar and redirect following.
+
 ## [0.1.0] - 2026-12-26
 
 First public pre-alpha snapshot of Vein, an HTTP framework for Blood built on

@@ -58,11 +58,19 @@ e.group("/api") { mut g =>
   (gzip, deflate or zstd; `dynamic_compression`, `compression_level`, `compression_min_size`),
   an SPA fallback (`spa_fallback`) for missing `GET`/`HEAD` paths that are not directories, and
   a sorted HTML directory listing with relative links (`directory_listing`, `listing_sort`,
-  `listing_include_hidden`). File policy is passed through to `http.FileOptions`:
-  `index` (`"index.html"`, empty disables), `cache_control`, `symlinks` (`.Forbid` by default,
-  `.WithinRoot` follows links under the root), `redirect_trailing_slash`, `max_buffered_bytes`,
-  `nosniff` and `sniff_content_type`. `precompressed` and `dynamic_compression` are on by
-  default; the fallback and listing are off by default, and `static_dir` leaves them off.
+  `listing_include_hidden`, `listing_filter` as a comma-separated list of case-insensitive `*`
+  and `?` wildcard patterns applied to entry names, for example `"*.png, *.jpg"`). `not_found`
+  names a file relative to the static root served with status `404` for missing `GET`/`HEAD`
+  paths when neither SPA fallback nor directory listing matched. `cache_policy_preset` selects
+  a `Cache-Control` value (`"no-cache"`, `"revalidate"` for `public, max-age=0,
+  must-revalidate`, `"short"` for `public, max-age=60`, `"static"` for `public, max-age=86400`
+  or `"immutable"` for `public, max-age=31536000, immutable`); an explicit `cache_control` wins.
+  `vein.static_cache_header(options)` returns the effective value. File policy is passed through
+  to `http.FileOptions`: `index` (`"index.html"`, empty disables), `cache_control`, `symlinks`
+  (`.Forbid` by default, `.WithinRoot` follows links under the root), `redirect_trailing_slash`,
+  `max_buffered_bytes`, `nosniff` and `sniff_content_type`. `precompressed` and
+  `dynamic_compression` are on by default; the fallback, custom 404 and listing are off by
+  default, and `static_dir` leaves them off.
 - **Automatic OPTIONS:** `e.auto_options()` answers `OPTIONS` requests for paths with registered
   routes but no explicit `OPTIONS` route with `204` and an `Allow` header listing the path's
   methods (`GET` implies `HEAD`, `OPTIONS` is always included). Middleware runs first, so CORS

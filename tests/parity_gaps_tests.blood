@@ -813,3 +813,32 @@ test "etag_with strong tags, explicit handler ETags and Cache-Control validation
     })
     assert complex == "private, max-age=10, s-maxage=20, no-cache, must-revalidate, stale-while-revalidate=5, immutable"
 }
+test "static custom 404, listing filter and cache presets" {
+    let e = vein.new()
+    e.static_dir_with("/site2", "/site2", vein.StaticOptions {
+        directory_listing: true,
+        listing_filter: "*.png",
+        not_found: "404.html",
+        cache_policy_preset: "immutable",
+    })
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        std.sys.Fs.make_dir_all("/site2/docs")?
+        std.sys.write_text("/site2/404.html", "custom missing")?
+        std.sys.write_text("/site2/docs/a.txt", "A")?
+        std.sys.write_text("/site2/docs/b.png", "B")?
+        let list = vein.get("/site2/docs/")
+        assert list.status == 200
+        assert list.text().contains("b.png")
+        assert !list.text().contains("a.txt")
+        let missing = vein.get("/site2/none")
+        assert missing.status == 404
+        assert missing.text() == "custom missing"
+        assert missing.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+        let asset = vein.get("/site2/docs/b.png")
+        assert asset.status == 200
+        assert asset.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+    }
+    assert vein.static_cache_header(vein.StaticOptions { cache_policy_preset: "short" }) == "public, max-age=60"
+    assert vein.static_cache_header(vein.StaticOptions { cache_policy_preset: "immutable", cache_control: "no-store" }) == "no-store"
+    assert vein.static_cache_header(vein.StaticOptions { cache_policy_preset: "" }) == ""
+}

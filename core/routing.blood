@@ -262,6 +262,78 @@ pub fn Engine.any_named(mut e: Engine, name: str, path: str, h: fn(mut Context) 
 
 /// Sets the summary shown by `Engine.route_info` / `Engine.route_list` for every route named
 /// `name` (the most recent registration of a name wins in `Engine.url`).
+/// Sets the OpenAPI component schema name for the JSON request body of routes named `name`.
+pub fn Engine.route_request_schema(mut e: Engine, name: str, schema_name: str) {
+    for i in 0..e.route_table.len() {
+        if e.route_table[i].name == name { e.route_table[i].request_schema = schema_name.clone() }
+    }
+}
+
+/// Sets the OpenAPI component schema name for the JSON `200` response of routes named `name`.
+pub fn Engine.route_response_schema(mut e: Engine, name: str, schema_name: str) {
+    for i in 0..e.route_table.len() {
+        if e.route_table[i].name == name { e.route_table[i].response_schema = schema_name.clone() }
+    }
+}
+
+/// Sets the OpenAPI tags (`["users", "admin"]`) of routes named `name`.
+pub fn Engine.route_tags(mut e: Engine, name: str, tags: [str]) {
+    let list: Vec<str> = []
+    for t in tags { list.push(t.clone()) }
+    for i in 0..e.route_table.len() {
+        if e.route_table[i].name == name { e.route_table[i].tags = list.clone() }
+    }
+}
+
+/// Sets the OpenAPI security scheme names required by routes named `name` (names registered with
+/// `Engine.openapi_security`).
+pub fn Engine.route_security(mut e: Engine, name: str, schemes: [str]) {
+    let list: Vec<str> = []
+    for s in schemes { list.push(s.clone()) }
+    for i in 0..e.route_table.len() {
+        if e.route_table[i].name == name { e.route_table[i].security = list.clone() }
+    }
+}
+
+/// Documents a query parameter on routes named `name`; replacing any existing entry with the
+/// same `param.name`.
+pub fn Engine.route_query_param(mut e: Engine, name: str, param: OpenApiParam) {
+    for i in 0..e.route_table.len() {
+        if e.route_table[i].name != name { continue }
+        let kept: Vec<OpenApiParam> = []
+        let replaced: bool = false
+        for existing in e.route_table[i].query_params {
+            if existing.name == param.name {
+                kept.push(param.clone())
+                replaced = true
+            } else {
+                kept.push(existing.clone())
+            }
+        }
+        if !replaced { kept.push(param.clone()) }
+        e.route_table[i].query_params = move kept
+    }
+}
+
+/// Documents a header parameter on routes named `name`; replacing any existing entry with the
+/// same `param.name`.
+pub fn Engine.route_header_param(mut e: Engine, name: str, param: OpenApiParam) {
+    for i in 0..e.route_table.len() {
+        if e.route_table[i].name != name { continue }
+        let kept: Vec<OpenApiParam> = []
+        let replaced: bool = false
+        for existing in e.route_table[i].header_params {
+            if existing.name == param.name {
+                kept.push(param.clone())
+                replaced = true
+            } else {
+                kept.push(existing.clone())
+            }
+        }
+        if !replaced { kept.push(param.clone()) }
+        e.route_table[i].header_params = move kept
+    }
+}
 pub fn Engine.describe_route(mut e: Engine, name: str, summary: str) {
     for i in 0..e.route_table.len() {
         if e.route_table[i].name == name {
@@ -285,6 +357,12 @@ priv fn route_info_of(r: Route) -> RouteInfo {
         summary: r.summary.clone(),
         params: r.params.clone(),
         constraints: r.constraints.clone(),
+        request_schema: r.request_schema.clone(),
+        response_schema: r.response_schema.clone(),
+        tags: r.tags.clone(),
+        security: r.security.clone(),
+        query_params: r.query_params.clone(),
+        header_params: r.header_params.clone(),
     }
 }
 

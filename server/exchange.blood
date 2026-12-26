@@ -166,6 +166,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
             move query_pairs,
             move handlers,
         )
+        c.template_filters = engine.template_filters.clone()
         if unmatched_status == 405u16 {
             c.header_set("Allow", unmatched_allow)
             c.string(405u16, "405 method not allowed")

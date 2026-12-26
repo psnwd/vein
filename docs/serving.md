@@ -161,3 +161,38 @@ and a default `200` response. `Engine.schema<T>("Name")` stores `vein.json_schem
 under `components.schemas.Name`; `Engine.schema_json("Name")` reads it back. The same JSON
 Schema is available directly as `vein.json_schema_of<T>()` for request/response documentation.
 `vein.openapi_path("/users/:id<u64>")` exposes the path conversion helper.
+
+Named routes accept extra documentation metadata:
+
+```blood
+e.post_named("create_user", "/users", create_user)
+e.route_request_schema("create_user", "NewUser")
+e.route_response_schema("create_user", "User")
+e.route_tags("create_user", ["users"])
+e.route_query_param("create_user", vein.OpenApiParam { name: "dry_run", ty: "boolean", description: "Validate only" })
+e.route_header_param("create_user", vein.OpenApiParam { name: "X-Trace", ty: "uuid", required: true })
+e.route_security("create_user", ["bearerAuth"])
+e.openapi_security("bearerAuth", vein.OpenApiSecurityScheme { ty: "http", scheme: "bearer", bearer_format: "JWT" })
+e.openapi_security("apiKeyAuth", vein.OpenApiSecurityScheme { ty: "apiKey", header_name: "X-API-Key" })
+e.openapi_server("https://api.example.com", "Production")
+e.openapi_tag("users", "User operations")
+```
+
+- `Engine.route_request_schema(name, schema)` and `Engine.route_response_schema(name, schema)`
+  attach JSON request body and `200` response `$ref` schemas to routes named `name`.
+- `Engine.route_tags(name, tags)` and `Engine.route_security(name, schemes)` set the operation
+  tags and security requirement names (each scheme is emitted as `{"scheme":[]}`).
+- `Engine.route_query_param(name, param)` and `Engine.route_header_param(name, param)` document
+  query or header parameters; re-adding a parameter with the same name replaces it.
+  `vein.OpenApiParam` has `name`, `ty` (`"string"`, `"integer"`, `"number"`, `"boolean"`,
+  `"uuid"`, `"date"` or `"date-time"`, mapped to the matching schema type/format), `required`
+  and `description`.
+- `Engine.openapi_security(name, scheme)` registers an HTTP bearer/basic or header API-key
+  scheme under `components.securitySchemes`; `Engine.openapi_security_json(name, json)` stores a
+  raw scheme object (for example OAuth2 or OpenID Connect). All registered schemes are emitted,
+  including ones not referenced by any route.
+- `Engine.openapi_server(url, description = "")` adds a top-level `servers` entry and
+  `Engine.openapi_tag(name, description = "")` registers a top-level tag description.
+
+Parameters without a reference schema are emitted for every documented param. Nothing in the
+metadata helpers changes routing or validation; they only feed the exported document.
