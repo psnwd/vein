@@ -1,0 +1,72 @@
+/// Flash messages: one-shot notices carried in a cookie to the next request (Rocket's
+/// `Flash`). Register `Engine.flash()` so `Context.flash` output is written to the response.
+namespace vein
+
+/// One flash notice kind, for example `"info"`, `"success"` or `"error"`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct FlashMessage {
+    pub kind: str,
+    pub message: str,
+}
+
+/// Adds the flash cookie middleware: after the handler chain finishes, any messages queued with
+/// `Context.flash` are written to the `vein_flash` cookie (URL-encoded JSON, `Path=/`, HttpOnly,
+/// SameSite=Lax).
+pub fn Engine.flash(mut e: Engine) {
+    e.use(flash_guard)
+}
+
+/// Flash cookie middleware; see `Engine.flash`.
+pub fn flash_guard(mut c: Context) {
+    c.next()
+    if c.flashes_out.len() == 0u64 { return }
+    let json: str = std.json.encode(c.flashes_out)
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, json)
+    let cookie: Cookie = Cookie {
+        name: "vein_flash",
+        value: encoded,
+        path: "/",
+        http_only: true,
+        same_site: .Lax,
+    }
+    let _ = c.set_cookie_with(cookie)
+}
+
+/// Queues a flash message for the next request. Requires the `Engine.flash()` middleware to be
+/// installed so the cookie is sent.
+pub fn Context.flash(mut c: Context, kind: str, message: str) {
+    c.flashes_out.push(FlashMessage { kind: kind.clone(), message: message.clone() })
+}
+
+/// Queues a flash message and answers with a redirect (for example after a failed login).
+pub fn Context.flash_redirect(mut c: Context, code: u16, location: str, kind: str, message: str) {
+    c.flashes_out.push(FlashMessage { kind: kind.clone(), message: message.clone() })
+    c.redirect(code, location)
+}
+
+/// Reads and clears the incoming flash messages (the cookie is removed on the response). Returns
+/// an empty list when the cookie is missing or malformed.
+pub fn Context.take_flash(mut c: Context) -> Vec<FlashMessage> {
+    let out: Vec<FlashMessage> = []
+    let raw: Option<str> = c.cookie("vein_flash")
+    let .Some(value) = raw else { return out }
+    c.delete_cookie("vein_flash")
+    let decoded: str = ""
+    let ok: bool = try {
+        std.url.decode_component(value, mut decoded)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if !ok { return out }
+    match try std.json.decode<Vec<FlashMessage>>(decoded) {
+        .Ok(list) => list,
+        .Err(_) => out,
+    }
+}
+
+/// Whether the current request carries any flash message cookie.
+pub fn Context.has_flash(c: Context) -> bool {
+    c.cookie("vein_flash") is .Some(_)
+}

@@ -132,3 +132,194 @@ pub fn gzip_compressible_type(content_type: str) -> bool {
     if media == "application/wasm" { return true }
     false
 }
+
+/// Config key holding the maximum decoded request body size for request decompression (default
+/// 4 MiB).
+pub const DECOMPRESS_MAX_CONFIG: str = "vein.decompress.max_bytes"
+
+/// Adds response compression with content negotiation across gzip, deflate and zstd (preference
+/// follows the client's `q` values; ties go gzip, deflate, zstd). Streaming responses built from
+/// `Context.stream_write` chunks are compressed as one body; lazily produced `stream_from` routes
+/// and file responses are left untouched.
+pub fn Engine.compress(mut e: Engine) {
+    e.compress_with(6u8, 512u64)
+}
+
+/// Like `Engine.compress`, with a compression level (`1..=9`, clamped) and minimum body size.
+pub fn Engine.compress_with(mut e: Engine, level: u8, min_size: u64) {
+    e.set_config(GZIP_LEVEL_CONFIG, decimal_u64(level.to_u64()))
+    e.set_config(GZIP_MIN_SIZE_CONFIG, decimal_u64(min_size))
+    e.use(compress_guard)
+}
+
+/// Response compression middleware; see `Engine.compress`.
+pub fn compress_guard(mut c: Context) {
+    let chosen: str = chosen_encoding(c.get_header("Accept-Encoding"))
+    c.next()
+    if chosen.len() == 0u64 || c.method_name() == "HEAD" {
+        return
+    }
+    if c.send_file_path.len() > 0u64 {
+        return
+    }
+    if c.status == 204u16 || c.status == 304u16 {
+        return
+    }
+    if c.headers.get("Content-Encoding") is .Some(_) {
+        return
+    }
+    let min_size: u64 = parse_config_u64(c, GZIP_MIN_SIZE_CONFIG, 512u64)
+    let ct: str = match c.headers.content_type() {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+    if !gzip_compressible_type(ct) {
+        return
+    }
+    let level_u64: u64 = parse_config_u64(c, GZIP_LEVEL_CONFIG, 6u64)
+    let level: u8 = if level_u64 > 9u64 { 9u8 } else if level_u64 == 0u64 { 1u8 } else { level_u64.to_u8() }
+    if c.stream_mode {
+        if c.stream_chunks.len() == 0u64 { return }
+        let all: Vec<u8> = []
+        for chunk in c.stream_chunks { all.push_bytes(chunk.view_of()) }
+        if all.len() < min_size { return }
+        let compressed_chunks: Option<Vec<u8>> = compress_bytes(chosen, level, all.view_of())
+        let .Some(packed) = compressed_chunks else { return }
+        let replacement: Vec<Vec<u8>> = []
+        replacement.push(move packed)
+        c.stream_chunks = move replacement
+        c.header_set("Content-Encoding", chosen)
+        c.header_add("Vary", "Accept-Encoding")
+        return
+    }
+    if c.body.len() < min_size { return }
+    let compressed: Option<Vec<u8>> = compress_bytes(chosen, level, c.body.view_of())
+    let .Some(out) = compressed else { return }
+    std.mem.replace(mut c.body, move out)
+    c.header_set("Content-Encoding", chosen)
+    let _ = c.headers.remove("Content-Length")
+    c.header_add("Vary", "Accept-Encoding")
+}
+
+/// Compresses `data` with the named encoding, or `None` when it is not supported or fails.
+priv fn compress_bytes(coding: str, level: u8, data: [u8]) -> Option<Vec<u8>> {
+    if coding == "gzip" {
+        let out: Vec<u8> = std.compress.gzip.compress_level(data, level)
+        if out.len() == 0u64 { return .None }
+        .Some(out)
+    } else if coding == "deflate" {
+        let out: Vec<u8> = std.compress.deflate.deflate_zlib_level(data, level)
+        if out.len() == 0u64 { return .None }
+        .Some(out)
+    } else if coding == "zstd" {
+        let out: Vec<u8> = std.compress.zstd.compress(data)
+        if out.len() == 0u64 { return .None }
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Quality assigned to `coding` by an `Accept-Encoding` header, or `0.0` when it is not acceptable.
+pub fn encoding_quality(value: str, coding: str) -> f64 {
+    let explicit: f64 = -1.0
+    let wildcard: f64 = -1.0
+    for part in value.split(",") {
+        let p: str = part.trim()
+        if p.len() == 0u64 { continue }
+        let semi: u64 = p.find(";") ?? p.len()
+        let name: str = std.text.ascii_lower_str(p[..semi].trim())
+        let q: f64 = 1.0
+        if semi < p.len() {
+            let params: str = p[semi + 1u64..].trim()
+            for param in params.split(";") {
+                let kv: str = param.trim()
+                let lower: str = std.text.ascii_lower_str(kv)
+                if lower.starts_with("q=") {
+                    q = std.num.parse_f64(lower[2u64..].trim()) ?? 1.0
+                }
+            }
+        }
+        if name == coding { explicit = q }
+        if name == "*" { wildcard = q }
+    }
+    if explicit >= 0.0 { explicit } else if wildcard >= 0.0 { wildcard } else { 0.0 }
+}
+
+/// Chooses the response encoding from `Accept-Encoding`: highest quality among gzip, deflate and
+/// zstd, with ties resolved in that order. Returns `""` when none is acceptable.
+pub fn chosen_encoding(value: str) -> str {
+    let best: str = ""
+    let best_q: f64 = 0.0
+    let gq: f64 = encoding_quality(value, "gzip")
+    let dq: f64 = encoding_quality(value, "deflate")
+    let zq: f64 = encoding_quality(value, "zstd")
+    if gq > 0.0 { best = "gzip"; best_q = gq }
+    if dq > best_q { best = "deflate"; best_q = dq }
+    if zq > best_q { best = "zstd"; best_q = zq }
+    best
+}
+
+/// Adds request body decompression (`Content-Encoding: gzip`, `deflate` or `zstd`) to the current
+/// middleware stack. Must run before body binding middleware or handlers. On success downstream
+/// handlers see the decoded body through `c.raw_data`, `c.body_str`, binding and extractors; on
+/// an unsupported encoding it answers `415`, and on corrupt data or exceeding the byte cap it
+/// answers `400`.
+pub fn Engine.request_decompression(mut e: Engine) {
+    e.request_decompression_with(4_194_304u64)
+}
+
+/// Like `Engine.request_decompression`, with an explicit decoded size cap in bytes.
+pub fn Engine.request_decompression_with(mut e: Engine, max_bytes: u64) {
+    e.set_config(DECOMPRESS_MAX_CONFIG, decimal_u64(max_bytes))
+    e.use(request_decompression_guard)
+}
+
+/// Request decompression middleware; see `Engine.request_decompression`.
+pub fn request_decompression_guard(mut c: Context) {
+    let raw: str = c.get_header("Content-Encoding").trim().clone()
+    let coding: str = std.text.ascii_lower_str(raw)
+    if raw.len() == 0u64 || coding == "identity" {
+        c.next()
+        return
+    }
+    let max_bytes: u64 = parse_config_u64(c, DECOMPRESS_MAX_CONFIG, 4_194_304u64)
+    let data: [u8] = c.request_body_view()
+    let decoded: Option<Vec<u8>> = decompress_bytes(coding, data, max_bytes)
+    match decoded {
+        .Some(bytes) => {
+            c.replace_body(move bytes)
+            c.next()
+        },
+        .None => {
+            if coding == "gzip" || coding == "deflate" || coding == "zstd" {
+                c.abort_with_json<BindError>(400u16, BindError { error: "invalid ${coding} request body" })
+            } else {
+                c.abort_with_json<BindError>(415u16, BindError { error: "unsupported Content-Encoding: ${coding}" })
+            }
+        },
+    }
+}
+
+/// Decodes a compressed request body, returning `None` when the data is corrupt, larger than
+/// `max_bytes` after decoding, or the coding is unknown.
+priv fn decompress_bytes(coding: str, data: [u8], max_bytes: u64) -> Option<Vec<u8>> {
+    if coding == "gzip" {
+        match try std.compress.gzip.decompress(data, max_bytes) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+    } else if coding == "deflate" {
+        match try std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options { max_out: max_bytes }) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+    } else if coding == "zstd" {
+        match try std.compress.zstd.decompress(data, max_bytes) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+}

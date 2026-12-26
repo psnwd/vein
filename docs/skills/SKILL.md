@@ -37,9 +37,22 @@ the working knowledge needed to write or change Vein code without reading every 
   `fork` task in `main`.
 - `Shutdown` handles are linear. Release them with `Shutdown.release(move h)`.
 - Validation is opt-in: derive `vein.Validate` and use `c.bind_validated<T>()`,
-  `c.validate(value)` or `vein.Validated<T>`.
+  `c.validate(value)` or `vein.Validated<T>`. Rules include `required`, `min`/`max`,
+  `min_len`/`max_len`/`length`, `oneof`, `email`, `url`, `http_url`, `regex`, `prefix`,
+  `suffix`, `contains`, Zod-style format flags (`uuid`, `uuid_version`, `guid`, `hostname`,
+  `ipv4`, `ipv6`, `ip`, `cidrv4`, `cidrv6`, `cidr`, `mac`, `base64`, `base64url`, `hex`,
+  `e164`, `iso_date`, `iso_time`, `iso_datetime`, `credit_card`, `iban`, `jwt`, `hash`,
+  `uppercase`, `lowercase`), numeric `multiple_of`/`positive`/`nonnegative`/`negative`/
+  `nonpositive`, `unique`, `eq_field`/`ne_field`, `nested`, `custom` (via `vein.FieldRule`) and
+  `message`.
 - For `@derive(vein.Form)`, struct fields are scalars by default. Mark nested structs with
-  `@vein.Form(nested)` or `@vein.Form(flat)`.
+  `@vein.Form(nested)` or `@vein.Form(flat)`. Header `@vein.Form(rename_all: "...", strict)`
+  renames fields and rejects unknown keys; `@vein.Form(collection_format: "csv")` (or `ssv`,
+  `tsv`, `psv`, `multi`) splits repeated `Vec<T>` values.
+- Type arguments attach directly: `c.extract<E>()`, `c.extract_body<E>()`, `c.extension<T>(key)`.
+- `Engine.share(e)` returns a second linear `Engine` over the same state for another listener.
+  Named fairings use `e.attach_fairing(vein.Fairing.new("name").with_request(h)...)`, and
+  preflight checks use `e.sentinel("name", check)`.
 
 ## Quick reference
 
@@ -81,7 +94,8 @@ let .Some(v) = c.bind_query<Query>() else { return }
 let .Some(v) = c.bind_form<Form>() else { return }
 let .Some(v) = c.bind_validated<Input>() else { return }    // content-type dispatch + validate
 let .Some(v) = c.extract_body<vein.Json<Input>>() else { return }
-let .Some(v) = c.extract::<vein.BearerToken>() else { return }
+let .Some(v) = c.extract<vein.BearerToken>() else { return }
+let .Some(v) = c.extract_body<vein.JsonLines<Input>>() else { return }
 ```
 
 ```blood
@@ -120,6 +134,7 @@ For SSE, WebSockets, chunked responses or real sockets, use the live testkit (`v
 | External stop | `let stop = e.shutdown_handle(); Shutdown.request(stop)` |
 | Timeouts, conn limits | `e.set_server_config(vein.ServerConfig { ... })` |
 | HTTPS / Unix / HTTP/2 | `e.run_tls`, `e.run_unix`, `e.run_h2`, `e.run_h2_tls` |
+| Several listeners, one app | `let e2 = vein.Engine.share(e)` then serve both |
 
 ## Reference files
 

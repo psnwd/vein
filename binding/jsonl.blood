@@ -1,0 +1,70 @@
+/// JSON Lines (NDJSON) support: buffered rendering with `Context.ndjson`, request decoding with
+/// `bind_ndjson` / `should_bind_ndjson`, the `JsonLines<T>` extractor, and the `ndjson_line`
+/// helper for streaming producers.
+namespace vein
+
+/// Encodes one value as a JSON line (JSON text followed by `\n`).
+pub fn ndjson_line<T: std.Json>(value: T) -> str {
+    let line: str = std.json.encode(value)
+    line.push("\n")
+    line
+}
+
+/// Writes `items` as `application/x-ndjson; charset=utf-8`, one JSON value per line.
+pub fn Context.ndjson<T: std.Json>(mut c: Context, code: u16, items: Vec<T>) {
+    let out: str = ""
+    for item in items {
+        out.push(std.json.encode(item))
+        out.push("\n")
+    }
+    set_body_text(mut c, code, "application/x-ndjson; charset=utf-8", out)
+}
+
+/// Decodes a JSON Lines body into `Vec<T>` without touching the response; blank lines are
+/// skipped, and `None` is returned when any non-blank line is not valid JSON for `T`.
+pub fn Context.should_bind_ndjson<T: std.Json>(c: Context) -> Option<Vec<T>> {
+    let body: str = c.body_str()
+    let out: Vec<T> = []
+    for raw_line in body.split("\n") {
+        let line: str = raw_line.trim()
+        if line.len() == 0u64 { continue }
+        match try std.json.decode<T>(line) {
+            .Ok(v) => out.push(move v),
+            .Err(_) => return .None,
+        }
+    }
+    .Some(move out)
+}
+
+/// Decodes a JSON Lines body into `Vec<T>`. On failure answers `400` with
+/// `{"error":"invalid JSON Lines body"}` and aborts the chain.
+pub fn Context.bind_ndjson<T: std.Json>(mut c: Context) -> Option<Vec<T>> {
+    let bound: Option<Vec<T>> = c.should_bind_ndjson<T>()
+    match bound {
+        .Some(v) => .Some(move v),
+        .None => {
+            c.abort_with_json<BindError>(400u16, BindError { error: "invalid JSON Lines body" })
+            .None
+        },
+    }
+}
+
+/// Extractor for a JSON Lines request body: `c.extract_body::<vein.JsonLines<Item>>()`.
+pub struct JsonLines<T> {
+    pub value: Vec<T>,
+}
+
+impl<T: std.Json> FromRequestParts for JsonLines<T> {
+    fn from_request_parts(c: Context) -> Result<JsonLines<T>, Rejection> {
+        match c.should_bind_ndjson<T>() {
+            .Some(v) => .Ok(JsonLines<T> { value: move v }),
+            .None => .Err(Rejection.bad_request("invalid JSON Lines body")),
+        }
+    }
+}
+
+impl<T: std.Json> FromRequest for JsonLines<T> {
+    fn from_request(c: Context) -> Result<JsonLines<T>, Rejection> {
+        JsonLines<T>.from_request_parts(c)
+    }
+}

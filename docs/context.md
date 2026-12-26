@@ -275,6 +275,6 @@ if c.managed<Settings>("settings") is .Some(s) { c.status(s.page_size.to_u16()) 
 
 **Typed request extensions:** `c.set_extension(key, value)` stores a typed value for later
 handlers/middleware of the same request (JSON-encoded, separate namespace from string
-`c.set` keys); read it with `c.extension::<T>(key)` (`Option<T>`) or test
+`c.set` keys); read it with `c.extension<T>(key)` (`Option<T>`) or test
 `c.has_extension(key)`; `c.remove_extension(key)` clears it. Middleware can attach a typed
-`User` and handlers read `c.extension::<User>("user")`.
+`User` and handlers read `c.extension<User>("user")`.

@@ -53,6 +53,13 @@ e.group("/api") { mut g =>
   register ordinary routes with the current middleware stack, so auth/logger/CORS/secure headers
   still run and may abort before a file is sent. `pkg/http`'s `serve_file` handles path traversal,
   symlinks, `index.html`, ETag/Last-Modified, conditional requests, `Range`/`206`, and `HEAD`.
+  `e.static_dir_with("/app", "./dist", vein.StaticOptions { spa_fallback: "index.html",
+  directory_listing: true, precompressed: true })` adds three extras: precompressed `.br` and
+  `.gz` siblings selected from `Accept-Encoding` (and served with the original file's
+  `Content-Type`, `Content-Encoding` and `Vary: Accept-Encoding`), an SPA fallback file for
+  missing `GET`/`HEAD` paths that are not directories, and an HTML directory listing with
+  relative links for directories without an index file. `precompressed` is on by default; the
+  fallback and listing are off by default, and `static_dir` leaves them off.
 - **HEAD:** `GET` routes automatically answer `HEAD` through the underlying router.
 - **Introspection:** `e.route_list()` returns `RouteInfo` entries (`method`, `path`, `kind`,
   `name`, `host`, `summary`, `params`, `constraints`); `e.route_count()` returns the number of

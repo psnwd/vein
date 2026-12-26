@@ -76,4 +76,5 @@ priv fn apply_catcher(mut c: Context, e: Engine) {
     c.body.clear()
     let _ = c.headers.remove("Content-Type")
     h(mut c)
+    run_catcher_fairings(e, mut c)
 }

@@ -20,6 +20,7 @@ pub enum FormError {
     Missing { field: str },
     Duplicate { field: str },
     Invalid { field: str, value: str },
+    Unknown { field: str },
 }
 
 /// Human-readable description of a [[FormError]].
@@ -28,6 +29,7 @@ pub fn FormError.describe(err: FormError) -> str {
         .Missing { field } => "missing required field `${field}`",
         .Duplicate { field } => "duplicate value for field `${field}`",
         .Invalid { field, value } => "invalid value '${value}' for field `${field}`",
+        .Unknown { field } => "unknown form field `${field}`",
     }
 }
 
@@ -41,6 +43,15 @@ pub struct Form.Attrs {
     pub flat: bool = false,
     /// Skip the field during decoding (it must have a default value).
     pub skip: bool = false,
+    /// Container attribute: rename every field to this case style (`camelCase`, `snake_case`,
+    /// `kebab-case`, `PascalCase`) unless the field sets an explicit `name`.
+    pub rename_all: str = "",
+    /// Repeated (`Vec<T>`) field attribute: how a single key carries several values.
+    /// `"csv"` (comma), `"ssv"` / `"space"`, `"tsv"`, `"psv"` / `"pipe"`, or `"multi"` (repeated keys).
+    pub collection_format: str = "",
+    /// Container attribute: reject unknown text/file keys with `FormError.Unknown` instead of
+    /// ignoring them.
+    pub strict: bool = false,
 }
 
 /// Scalar converter used by `@derive(vein.Form)` for text fields. Implement it to plug in a
@@ -229,6 +240,72 @@ impl FormValue for std.time.Date {
     }
 }
 
+/// Decodes repeated text values where one key holds several values separated by `format`
+/// (`csv`, `ssv`/`space`, `tsv`, `psv`/`pipe`); `multi` or empty uses repeated keys.
+pub fn form_vec_text_fmt<T: FormValue>(pairs: [(str, str)], key: str, format: str) -> Result<Vec<T>, FormError> {
+    if format.len() == 0u64 || format == "multi" { return form_vec_text<T>(pairs, key) }
+    let sep: str = if format == "csv" {
+        ","
+    } else if format == "ssv" || format == "space" {
+        " "
+    } else if format == "tsv" {
+        "\t"
+    } else if format == "psv" || format == "pipe" {
+        "|"
+    } else {
+        return .Err(FormError.Invalid { field: key.clone(), value: format.clone() })
+    }
+    if !form_has_text(pairs, key) { return .Ok([]) }
+    let raw: str = form_find_one(pairs, key)?
+    let out: Vec<T> = []
+    if raw.len() == 0u64 { return .Ok(move out) }
+    for part in raw.split(sep) {
+        let piece: str = part.trim().clone()
+        if piece.len() == 0u64 { continue }
+        match FormValue.parse_form_value<T>(piece.clone()) {
+            .Some(v) => out.push(move v),
+            .None => return .Err(FormError.Invalid { field: key.clone(), value: piece.clone() }),
+        }
+    }
+    .Ok(move out)
+}
+
+/// Rejects text pairs and uploaded file key names that are not in `allowed`.
+pub fn form_check_strict(pairs: [(str, str)], files: [FormPart], allowed: Vec<str>) -> Result<(), FormError> {
+    for i in 0..pairs.len() {
+        let key: str = pairs[i].0
+        let ok: bool = for a in allowed { if a == key { break true } } else { false }
+        if !ok { return .Err(FormError.Unknown { field: key.clone() }) }
+    }
+    for i in 0..files.len() {
+        if files[i].filename.len() == 0u64 { continue }
+        let key: str = files[i].name
+        let ok: bool = for a in allowed { if a == key { break true } } else { false }
+        if !ok { return .Err(FormError.Unknown { field: key.clone() }) }
+    }
+    .Ok(())
+}
+
+/// Returns `keys` with `key` appended.
+pub fn form_keys_add(keys: Vec<str>, key: str) -> Vec<str> {
+    let out: Vec<str> = keys.clone()
+    out.push(key.clone())
+    out
+}
+
+/// Returns `keys` with every key in `added` appended.
+pub fn form_keys_extend(keys: Vec<str>, added: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = keys.clone()
+    for a in added { out.push(a.clone()) }
+    out
+}
+
+/// Returns `sub` with each key prefixed by `prefix.`.
+pub fn form_keys_prefix(sub: Vec<str>, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in sub { out.push("${prefix}.${k}") }
+    out
+}
 /// Typed request-part decoder derived via `@derive(vein.Form)`.
 @deriver(
     derive_form,
@@ -248,11 +325,20 @@ impl FormValue for std.time.Date {
         vein.form_has_text,
         vein.form_has_file,
         vein.form_prefix_present,
+        vein.form_vec_text_fmt,
+        vein.form_check_strict,
+        vein.form_keys_add,
+        vein.form_keys_extend,
+        vein.form_keys_prefix,
+        std.Vec,
+        std.Vec.new,
     ],
 )
 pub trait Form {
     /// Decodes `Self` from text `(name, value)` pairs and multipart `files` (uploaded parts).
     fn from_form_parts(pairs: [(str, str)], files: [FormPart]) -> Self from {} fails { FormError };
+    /// All text and file keys the struct reads, including nested prefixes (used by `strict`).
+    fn form_keys() -> Vec<str>;
 }
 
 // ---------------------------------------------------------------------------
@@ -418,6 +504,7 @@ priv fn form_prefix_error(err: FormError, prefix: str) -> FormError {
         .Missing { field } => FormError.Missing { field: "$prefix.$field" },
         .Duplicate { field } => FormError.Duplicate { field: "$prefix.$field" },
         .Invalid { field, value } => FormError.Invalid { field: "$prefix.$field", value },
+        .Unknown { field } => FormError.Unknown { field: "$prefix.$field" },
     }
 }
 
@@ -467,6 +554,7 @@ priv struct FormFieldPlan {
     priv ty: std.meta.Ty,
     priv flat: bool,
     priv has_default: bool,
+    priv collection_format: str = "",
 }
 
 priv fn fm_refuse(field: str, reason: str) -> std.meta.Refused {
@@ -565,18 +653,26 @@ priv fn fm_read_expr(
     req_text: std.meta.Def,
     opt_text: std.meta.Def,
     vec_text: std.meta.Def,
+    vec_text_fmt: std.meta.Def,
     req_file: std.meta.Def,
     opt_file: std.meta.Def,
     vec_file: std.meta.Def,
     req_nested: std.meta.Def,
     opt_nested: std.meta.Def,
-) -> std.meta.Expr fails { std.meta.Refused } {
+) -> std.meta.Expr {
     let key_lit: std.meta.Expr = std.meta.str_lit(mut b, p.key)
     let pref_lit: std.meta.Expr = std.meta.str_lit(mut b, if p.flat { "" } else { p.key })
     let call: std.meta.Expr = match p.kind {
         .Text => quote { $(req_text)::<$(p.ty)>($pairs, $key_lit) },
         .OptText { inner } => quote { $(opt_text)::<$(inner)>($pairs, $key_lit) },
-        .VecText { inner } => quote { $(vec_text)::<$(inner)>($pairs, $key_lit) },
+        .VecText { inner } => {
+            if p.collection_format.len() > 0u64 {
+                let fmt_lit: std.meta.Expr = std.meta.str_lit(mut b, p.collection_format)
+                quote { $(vec_text_fmt)::<$(inner)>($pairs, $key_lit, $fmt_lit) }
+            } else {
+                quote { $(vec_text)::<$(inner)>($pairs, $key_lit) }
+            }
+        },
         .File => quote { $(req_file)($files, $key_lit) },
         .OptFile => quote { $(opt_file)($files, $key_lit) },
         .VecFile => quote { $(vec_file)($files, $key_lit) },
@@ -608,6 +704,42 @@ priv fn fm_present_expr(
     }
 }
 
+priv fn fm_rename(name: str, style: str) -> str {
+    if style.len() == 0u64 || style == "snake_case" { return name.clone() }
+    let out: str = ""
+    if style == "kebab-case" {
+        for i in 0..name.len() {
+            let b: u8 = name.byte(i)
+            out.push_byte(if b == '_' { '-' } else { b })
+        }
+        return out
+    }
+    let upper_next: bool = style == "PascalCase"
+    let first: bool = true
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if b == '_' {
+            upper_next = true
+            continue
+        }
+        let c: u8 = if upper_next && b >= 'a' && b <= 'z' {
+            (b - 32u8)
+        } else if style == "camelCase" && first && b >= 'A' && b <= 'Z' {
+            (b + 32u8)
+        } else {
+            b
+        }
+        out.push_byte(c)
+        upper_next = false
+        first = false
+    }
+    out
+}
+
+priv fn fm_valid_collection_format(fmt: str) -> bool {
+    fmt == "multi" || fmt == "csv" || fmt == "ssv" || fmt == "space" || fmt == "tsv" || fmt == "psv" || fmt == "pipe"
+}
+
 priv fn build_form(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
     if info.type_args.len() > 0u64 || info.generic_path.len() > 0u64 {
@@ -622,12 +754,22 @@ priv fn build_form(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     for f in fields {
         if fm_has_type_param(s, f.ty, 0u64) { fail fm_refuse(f.name, "`vein.Form` cannot be derived for a generic type") }
     }
+    let header_attrs: Vec<std.meta.AttrArg> = std.meta.def_attrs(s, s.target)
+    let rename_all: str = std.meta.attr_str(header_attrs, "rename_all", "")?
+    let style_ok: bool = rename_all.len() == 0u64 || rename_all == "camelCase" || rename_all == "snake_case" || rename_all == "kebab-case" || rename_all == "PascalCase"
+    if !style_ok {
+        fail fm_refuse("", "`rename_all` must be camelCase, snake_case, kebab-case or PascalCase")
+    }
+    let strict: bool = std.meta.attr_bool(header_attrs, "strict")?
     let fp_def: std.meta.Def = std.meta.declared_use(s, "vein.FormPart")?
     let _ = std.meta.declared_use(s, "vein.FormError")?
     let _ = std.meta.declared_use(s, "vein.FormValue")?
+    let vec_def: std.meta.Def = std.meta.declared_use(s, "std.Vec")?
+    let vec_new: std.meta.Def = std.meta.declared_use(s, "std.Vec.new")?
     let req_text: std.meta.Def = std.meta.declared_use(s, "vein.form_req_text")?
     let opt_text: std.meta.Def = std.meta.declared_use(s, "vein.form_opt_text")?
     let vec_text: std.meta.Def = std.meta.declared_use(s, "vein.form_vec_text")?
+    let vec_text_fmt: std.meta.Def = std.meta.declared_use(s, "vein.form_vec_text_fmt")?
     let req_file: std.meta.Def = std.meta.declared_use(s, "vein.form_req_file")?
     let opt_file: std.meta.Def = std.meta.declared_use(s, "vein.form_opt_file")?
     let vec_file: std.meta.Def = std.meta.declared_use(s, "vein.form_vec_file")?
@@ -636,10 +778,13 @@ priv fn build_form(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let has_text: std.meta.Def = std.meta.declared_use(s, "vein.form_has_text")?
     let has_file: std.meta.Def = std.meta.declared_use(s, "vein.form_has_file")?
     let prefix_present: std.meta.Def = std.meta.declared_use(s, "vein.form_prefix_present")?
+    let check_strict: std.meta.Def = std.meta.declared_use(s, "vein.form_check_strict")?
+    let keys_add: std.meta.Def = std.meta.declared_use(s, "vein.form_keys_add")?
+    let keys_extend: std.meta.Def = std.meta.declared_use(s, "vein.form_keys_extend")?
+    let keys_prefix: std.meta.Def = std.meta.declared_use(s, "vein.form_keys_prefix")?
 
     let plans: Vec<FormFieldPlan> = []
     let included: Vec<std.meta.Field> = []
-    let skip_count: u64 = 0u64
     for f in fields {
         let skip: bool = std.meta.attr_bool(f.attrs, "skip")?
         let has_default: bool = !(f.default is std.meta.Default.Required)
@@ -653,15 +798,23 @@ priv fn build_form(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             if r.len() == 0u64 { fail fm_refuse(f.name, "`@vein.Form(name: ...)` must not be empty") }
             r
         } else {
-            f.name.clone()
+            fm_rename(f.name, rename_all)
         }
         let flat: bool = std.meta.attr_bool(f.attrs, "flat")?
         let nested: bool = std.meta.attr_bool(f.attrs, "nested")? || flat
         let kind: FormFieldKind = fm_plan_kind(s, f, fp_def, nested)?
-        plans.push(FormFieldPlan { name: f.name.clone(), key, kind, ty: f.ty, flat, has_default })
+        let coll_fmt: str = std.meta.attr_str(f.attrs, "collection_format", "")?
+        if coll_fmt.len() > 0u64 {
+            if !(kind is .VecText { .. }) {
+                fail fm_refuse(f.name, "`collection_format` applies only to repeated Vec fields")
+            }
+            if !fm_valid_collection_format(coll_fmt) {
+                fail fm_refuse(f.name, "`collection_format` must be multi, csv, ssv, tsv or psv")
+            }
+        }
+        plans.push(FormFieldPlan { name: f.name.clone(), key, kind, ty: f.ty, flat, has_default, collection_format: coll_fmt })
         included.push(f.clone())
     }
-    let _ = skip_count
     let b: std.meta.Builder = std.meta.builder(s)
     let target: std.meta.Def = s.target
     let self_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
@@ -669,6 +822,11 @@ priv fn build_form(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let files_p: std.meta.Expr = std.meta.param(mut b, 1u32)
 
     let steps: Vec<std.meta.Step> = []
+    if strict {
+        let keys_call: std.meta.Expr = std.meta.trait_call_typed(mut b, s.trait_def, "form_keys", [self_ty], [])
+        let strict_step: std.meta.Expr = quote { $(check_strict)($pairs_p, $files_p, $keys_call)? }
+        steps.push(std.meta.Step.Do { expr: strict_step })
+    }
     let inits: Vec<std.meta.FieldInit> = []
     let deferred: Vec<FormFieldPlan> = []
     for i in 0u64..plans.len() {
@@ -678,8 +836,8 @@ priv fn build_form(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         } else {
             let read_e: std.meta.Expr = fm_read_expr(
                 s, mut b, pairs_p, files_p, p,
-                req_text, opt_text, vec_text, req_file, opt_file, vec_file, req_nested, opt_nested,
-            )?
+                req_text, opt_text, vec_text, vec_text_fmt, req_file, opt_file, vec_file, req_nested, opt_nested,
+            )
             let loc: std.meta.Expr = fm_bind_step(
                 mut b, mut steps, std.meta.numbered("vein_form_f_", i), included[i].ty, read_e,
             )
@@ -693,16 +851,61 @@ priv fn build_form(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let cond: std.meta.Expr = fm_present_expr(mut b, pairs_p, files_p, p, has_text, has_file, prefix_present)
         let read_e: std.meta.Expr = fm_read_expr(
             s, mut b, pairs_p, files_p, p,
-            req_text, opt_text, vec_text, req_file, opt_file, vec_file, req_nested, opt_nested,
-        )?
+            req_text, opt_text, vec_text, vec_text_fmt, req_file, opt_file, vec_file, req_nested, opt_nested,
+        )
         let fname: str = p.name.clone()
         let assign: std.meta.Expr = quote { if $cond { $out_loc.$fname = $read_e } }
         steps.push(std.meta.Step.Do { expr: assign })
     }
     let body: std.meta.Expr = std.meta.seq(mut b, steps, out_loc)
-    std.meta.emit(b, [std.meta.ImplFn { name: "from_form_parts", overflow: .Default, body }])
-}
 
+    // form_keys() -> Vec<str>
+    let str_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let vec_str_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec_def, args: [str_ty] })
+    let keys_name: str = "vein_form_keys"
+    let keys_expr: std.meta.Expr = std.meta.local(mut b, keys_name)
+    let empty_keys: std.meta.Expr = std.meta.push_expr(
+        mut b,
+        std.meta.ExprNode.Call {
+            callee: vec_new,
+            type_args: [str_ty],
+            has_member: false,
+            member: "",
+            args: [],
+        },
+    )
+    let key_steps: Vec<std.meta.Step> = []
+    for pi in 0u64..plans.len() {
+        let p: FormFieldPlan = plans[pi].clone()
+        let key_lit: std.meta.Expr = std.meta.str_lit(mut b, p.key)
+        match p.kind {
+            .Nested { ty } | .OptNested { ty } => {
+                let sub_call: std.meta.Expr = std.meta.trait_call_typed(mut b, s.trait_def, "form_keys", [ty], [])
+                let sub_expr: std.meta.Expr = if p.flat {
+                    sub_call
+                } else {
+                    let pref_lit: std.meta.Expr = std.meta.str_lit(mut b, p.key)
+                    quote { $(keys_prefix)($sub_call, $pref_lit) }
+                }
+                let step: std.meta.Expr = quote { $keys_expr = $(keys_extend)($keys_expr, $sub_expr) }
+                key_steps.push(std.meta.Step.Do { expr: step })
+            },
+            _ => {
+                let step: std.meta.Expr = quote { $keys_expr = $(keys_add)($keys_expr, $key_lit) }
+                key_steps.push(std.meta.Step.Do { expr: step })
+            },
+        }
+    }
+    let keys_inner: std.meta.Expr = std.meta.seq(mut b, key_steps, keys_expr)
+    let keys_body: std.meta.Expr = std.meta.let_expr(mut b, keys_name, vec_str_ty, empty_keys, keys_inner)
+    std.meta.emit(
+        b,
+        [
+            std.meta.ImplFn { name: "from_form_parts", overflow: .Default, body },
+            std.meta.ImplFn { name: "form_keys", overflow: .Default, body: keys_body },
+        ],
+    )
+}
 /// Compile-time deriver for `@derive(vein.Form)`.
 pub fn derive_form(s: std.meta.Schema) -> std.meta.DerivePlan {
     try {

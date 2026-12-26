@@ -42,6 +42,12 @@ pub struct Route {
     priv static_prefix: str = "",
     /// Fixed relative path for a single-file route (empty for directory mounts).
     priv static_raw: str = "",
+    /// SPA fallback file relative to `static_root` (empty for none).
+    priv static_fallback: str = "",
+    /// Whether directories without an index file answer an HTML listing.
+    priv static_listing: bool = false,
+    /// Whether `.br` / `.gz` siblings are selected from `Accept-Encoding`.
+    priv static_precompressed: bool = false,
     /// Route name for `Engine.url` / `Engine.url_with` URL building (`""` = unnamed).
     pub name: str = "",
     /// Free-form route description (`Engine.describe_route`).
@@ -113,6 +119,10 @@ pub struct Engine {
     /// Registered cron jobs (`Engine.cron` / `cron_job`) and their next-fire state.
     priv cron_jobs: Vec<CronEntry>,
     priv cron: std.sync.Shared<std.sync.Mutex<CronState>>,
+    /// Named fairings attached with `Engine.attach_fairing`.
+    priv fairings: Vec<Fairing>,
+    /// Startup sentinel checks registered with `Engine.sentinel`.
+    priv sentinels: Vec<(str, fn() -> Option<str>)>,
 }
 
 /// Creates an engine with no middleware.
@@ -131,6 +141,8 @@ pub fn Engine.new() -> Engine {
         telemetry: std.sync.Shared.new_mutex<TelemetryState>(new_telemetry_state()),
         cron_jobs: [],
         cron: std.sync.Shared.new_mutex<CronState>(CronState { next: [] }),
+        fairings: [],
+        sentinels: [],
         server_cfg: ServerConfig {},
         cfg: Map.new(),
         method_not_allowed: false,
@@ -163,6 +175,50 @@ pub fn Engine.default() -> Engine {
 /// `Engine.default()`, callable as `vein.default()`.
 pub fn default() -> Engine {
     Engine.default()
+}
+
+/// Creates a second `Engine` handle with the same routes, middleware, config, catchers, hooks and
+/// shared state (store, telemetry, cron and shutdown flag). Use it to serve one application on
+/// several transports or ports, for example HTTP on one port and HTTPS on another:
+///
+///     let tls_engine = vein.Engine.share(e)
+///     let server = fork { vein.run_tls(move tls_engine, "127.0.0.1:8443", ...) }
+///     vein.run_on_signals(move e, "127.0.0.1:8080")
+///
+/// Both handles are linear and must each be consumed by a serve call or `Engine.close`. A shutdown
+/// request through either handle drains both servers because they share the shutdown flag.
+pub fn Engine.share(e: Engine) -> Engine {
+    Engine {
+        route_table: e.route_table.clone(),
+        middleware: e.middleware.clone(),
+        prefix: e.prefix.clone(),
+        saved_prefix: e.saved_prefix.clone(),
+        saved_mw: e.saved_mw.clone(),
+        saved_cfg: e.saved_cfg.clone(),
+        no_route_handlers: e.no_route_handlers.clone(),
+        no_method_handlers: e.no_method_handlers.clone(),
+        store: std.sync.Shared.share<std.sync.Mutex<Store>>(e.store),
+        shutdown: std.sync.Shared.share<std.sync.Mutex<ShutdownFlag>>(e.shutdown),
+        telemetry: std.sync.Shared.share<std.sync.Mutex<TelemetryState>>(e.telemetry),
+        cron: std.sync.Shared.share<std.sync.Mutex<CronState>>(e.cron),
+        server_cfg: e.server_cfg.clone(),
+        cfg: e.cfg.clone(),
+        method_not_allowed: e.method_not_allowed,
+        max_body_bytes: e.max_body_bytes,
+        redirect_trailing_slash: e.redirect_trailing_slash,
+        redirect_fixed_path: e.redirect_fixed_path,
+        ws_max_message: e.ws_max_message,
+        pipe_config: e.pipe_config,
+        status_catchers: e.status_catchers.clone(),
+        default_catcher: e.default_catcher,
+        startup_hooks: e.startup_hooks.clone(),
+        shutdown_hooks: e.shutdown_hooks.clone(),
+        store_file: e.store_file.clone(),
+        store_autosave: e.store_autosave,
+        cron_jobs: e.cron_jobs.clone(),
+        fairings: e.fairings.clone(),
+        sentinels: e.sentinels.clone(),
+    }
 }
 
 priv fn add_route(mut e: Engine, method: http.Method, path: str, hs: [fn(mut Context) -> ()]) {
@@ -394,7 +450,27 @@ priv fn static_noop(mut _c: Context) {
 ///
 /// Path traversal, symlinks, directory index (`index.html`), ETag/Last-Modified, conditional and
 /// Range requests are handled by `pkg/http`'s `serve_file`.
+/// Options for `Engine.static_dir_with`: SPA fallback, precompressed siblings and directory listing.
+pub struct StaticOptions {
+    /// Serve an HTML directory listing for directories without an index file.
+    pub directory_listing: bool = false,
+    /// File served (relative to the static root) for missing paths, for example `"index.html"`
+    /// for a single-page app (GET/HEAD only). Empty leaves 404 responses untouched.
+    pub spa_fallback: str = "",
+    /// Serve `<path>.br` or `<path>.gz` siblings when the client accepts `br` or `gzip`.
+    pub precompressed: bool = true,
+}
+
+/// Serves `dir` under `url_prefix` (Gin's `Static`). Middleware runs as for normal routes; path
+/// traversal and symlinks are rejected by `http.serve_file`. Precompressed `.br` / `.gz` siblings
+/// are served automatically, the directory index is `index.html`, and missing files answer 404.
 pub fn Engine.static_dir(mut e: Engine, url_prefix: str, dir: str) {
+    e.static_dir_with(url_prefix, dir, StaticOptions {})
+}
+
+/// Like `Engine.static_dir`, with explicit `StaticOptions` (SPA fallback, directory listing and
+/// precompressed file selection).
+pub fn Engine.static_dir_with(mut e: Engine, url_prefix: str, dir: str, options: StaticOptions) {
     let base: str = join_paths(e.prefix, url_prefix)
     let mount: str = if base == "/" { "" } else { base.clone() }
     let pattern: str = if mount.len() == 0u64 { "/*filepath" } else { "$mount/*filepath" }
@@ -411,6 +487,9 @@ pub fn Engine.static_dir(mut e: Engine, url_prefix: str, dir: str) {
         static_root: .Some(dir.clone()),
         static_prefix: mount.clone(),
         static_raw: "",
+        static_fallback: options.spa_fallback.clone(),
+        static_listing: options.directory_listing,
+        static_precompressed: options.precompressed,
     }
     e.route_table.push(move r)
     if mount.len() > 0u64 {
@@ -429,11 +508,13 @@ pub fn Engine.static_dir(mut e: Engine, url_prefix: str, dir: str) {
             static_root: .Some(dir.clone()),
             static_prefix: mount,
             static_raw: "/",
+            static_fallback: options.spa_fallback.clone(),
+            static_listing: options.directory_listing,
+            static_precompressed: options.precompressed,
         }
         e.route_table.push(move exact)
     }
 }
-
 /// Serves one file `file_path` at `url_path`. The path is split into its
 /// parent directory (the static root) and file name at registration time. Middleware runs as for
 /// `static_dir`.

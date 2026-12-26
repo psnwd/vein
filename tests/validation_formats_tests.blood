@@ -1,0 +1,284 @@
+namespace vein.tests
+
+// Zod-inspired validation: string formats (email, UUID, IP, ISO date/time, IBAN, credit card,
+// hashes, base64, JWT and more), numeric step/sign rules, unique collections, custom FieldRule
+// types and exact length.
+
+test "format helpers accept valid samples and reject malformed ones" {
+    // Email
+    assert vein.is_valid_email("user@example.com")
+    assert vein.is_valid_email("a@b.co")
+    assert !vein.is_valid_email("bad")
+    assert !vein.is_valid_email(".a@b.co")
+    assert !vein.is_valid_email("a..b@c.com")
+    assert !vein.is_valid_email("a@b")
+    assert !vein.is_valid_email("a@b.c")
+    assert !vein.is_valid_email("a b@c.com")
+
+    // Hostname and http URL
+    assert vein.is_valid_hostname("example.com")
+    assert vein.is_valid_hostname("localhost")
+    assert !vein.is_valid_hostname("-bad.com")
+    assert !vein.is_valid_hostname("bad-.com")
+    assert !vein.is_valid_hostname("a..b")
+    assert vein.is_valid_http_url("https://example.com")
+    assert vein.is_valid_http_url("http://example.com:8080/path?q=1#f")
+    assert vein.is_valid_http_url("https://[::1]:8443/x")
+    assert !vein.is_valid_http_url("https://localhost")
+    assert !vein.is_valid_http_url("ftp://example.com")
+    assert !vein.is_valid_http_url("https://exa mple.com")
+    assert !vein.is_valid_http_url("https://[::1]:99999")
+
+    // IP addresses and CIDR blocks
+    assert vein.is_valid_ipv4("192.168.0.1")
+    assert !vein.is_valid_ipv4("256.1.1.1")
+    assert !vein.is_valid_ipv4("01.2.3.4")
+    assert !vein.is_valid_ipv4("1.2.3")
+    assert !vein.is_valid_ipv4("1.2.3.4.5")
+    assert vein.is_valid_ipv6("2001:db8::1")
+    assert vein.is_valid_ipv6("::1")
+    assert vein.is_valid_ipv6("::")
+    assert vein.is_valid_ipv6("1:2:3:4:5:6:7:8")
+    assert vein.is_valid_ipv6("::ffff:192.168.0.1")
+    assert !vein.is_valid_ipv6("1::2::3")
+    assert !vein.is_valid_ipv6("1:2:3:4:5:6:7:8:9")
+    assert !vein.is_valid_ipv6(":::")
+    assert !vein.is_valid_ipv6("2001:db8::g")
+    assert vein.is_valid_ip("10.0.0.1")
+    assert vein.is_valid_ip("2001:db8::1")
+    assert !vein.is_valid_ip("nope")
+    assert vein.is_valid_cidrv4("192.168.0.0/24")
+    assert !vein.is_valid_cidrv4("192.168.0.0/33")
+    assert vein.is_valid_cidrv6("2001:db8::/32")
+    assert !vein.is_valid_cidrv6("2001:db8::/129")
+    assert vein.is_valid_cidr("10.0.0.0/8")
+    assert vein.is_valid_cidr("2001:db8::/48")
+    assert !vein.is_valid_cidr("1.2.3.4")
+
+    // MAC, base encodings and E.164
+    assert vein.is_valid_mac("00:1A:2B:3C:4D:5E")
+    assert !vein.is_valid_mac("00-1A-2B-3C-4D-5E")
+    assert !vein.is_valid_mac("00:1A:2B:3C:4D:5G")
+    assert vein.is_valid_base64("SGVsbG8=")
+    assert vein.is_valid_base64("AA==")
+    assert !vein.is_valid_base64("SGVsbG8")
+    assert !vein.is_valid_base64("AA=A")
+    assert vein.is_valid_base64url("SGVsbG8")
+    assert !vein.is_valid_base64url("a")
+    assert !vein.is_valid_base64url("a+b")
+    assert vein.is_valid_hex("deadBEEF")
+    assert !vein.is_valid_hex("xyz")
+    assert !vein.is_valid_hex("")
+    assert vein.is_valid_e164("+15555555555")
+    assert vein.is_valid_e164("+1234567")
+    assert !vein.is_valid_e164("+0123456789")
+    assert !vein.is_valid_e164("5555555555")
+    assert !vein.is_valid_e164("+123456")
+
+    // ISO date, time and datetime
+    assert vein.is_valid_iso_date("2020-01-01")
+    assert vein.is_valid_iso_date("2020-02-29")
+    assert !vein.is_valid_iso_date("2021-02-29")
+    assert !vein.is_valid_iso_date("2020-1-1")
+    assert !vein.is_valid_iso_date("2020-13-01")
+    assert !vein.is_valid_iso_date("2020-04-31")
+    assert vein.is_valid_iso_time("03:15")
+    assert vein.is_valid_iso_time("03:15:00")
+    assert vein.is_valid_iso_time("03:15:00.999")
+    assert !vein.is_valid_iso_time("24:00")
+    assert !vein.is_valid_iso_time("03:60")
+    assert !vein.is_valid_iso_time("03:15:00Z")
+    assert !vein.is_valid_iso_time("03:15:00+02:00")
+    assert vein.is_valid_iso_datetime("2020-01-01T06:15:00Z")
+    assert vein.is_valid_iso_datetime("2020-01-01T06:15:00.123Z")
+    assert vein.is_valid_iso_datetime("2020-01-01T06:15:00+02:00")
+    assert !vein.is_valid_iso_datetime("2020-01-01T06:15:00")
+    assert !vein.is_valid_iso_datetime("2020-01-01T06:15Z")
+    assert !vein.is_valid_iso_datetime("2020-01-01T06:15:00+0200")
+    assert !vein.is_valid_iso_datetime("2020-01-01T06:15:00+25:00")
+
+    // UUID, GUID, JWT and hashes
+    assert vein.is_valid_uuid("123e4567-e89b-12d3-a456-426614174000")
+    assert vein.is_valid_uuid_version("123e4567-e89b-12d3-a456-426614174000", 1i64)
+    assert !vein.is_valid_uuid_version("123e4567-e89b-12d3-a456-426614174000", 4i64)
+    assert vein.is_valid_uuid("550e8400-e29b-41d4-a716-446655440000")
+    assert vein.is_valid_uuid_version("550e8400-e29b-41d4-a716-446655440000", 4i64)
+    assert !vein.is_valid_uuid("550e8400-e29b-41d4-c716-446655440000")
+    assert vein.is_valid_guid("550e8400-e29b-91d4-7716-446655440000")
+    assert !vein.is_valid_uuid("550e8400-e29b-91d4-7716-446655440000")
+    assert vein.is_valid_jwt("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature")
+    assert !vein.is_valid_jwt("abc.def.ghi")
+    assert !vein.is_valid_jwt("eyJ.eyJ.sig.extra")
+    assert vein.is_valid_hash("0123456789abcdef0123456789abcdef", "md5")
+    assert vein.is_valid_hash("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "sha256")
+    assert !vein.is_valid_hash("abc", "sha256")
+    assert !vein.is_valid_hash("0123456789abcdef0123456789abcdef", "sha3")
+
+    // Credit card, IBAN and case rules
+    assert vein.is_valid_credit_card("4111111111111111")
+    assert vein.is_valid_credit_card("4111 1111 1111 1111")
+    assert vein.is_valid_credit_card("4111-1111-1111-1111")
+    assert !vein.is_valid_credit_card("4111  1111 1111 1111")
+    assert !vein.is_valid_credit_card(" 4111111111111111")
+    assert !vein.is_valid_credit_card("4111111111111112")
+    assert vein.is_valid_iban("DE89370400440532013000")
+    assert vein.is_valid_iban("NO9386011117947")
+    assert !vein.is_valid_iban("DE89 3704 0044 0532 0130 00")
+    assert !vein.is_valid_iban("de89370400440532013000")
+    assert !vein.is_valid_iban("DE89370400440532013001")
+    assert !vein.is_valid_iban("DE00370400440532013000")
+    assert vein.is_uppercase_text("ABC 123")
+    assert !vein.is_uppercase_text("Abc")
+    assert vein.is_lowercase_text("abc 123")
+    assert !vein.is_lowercase_text("aBc")
+}
+
+@derive(std.Json, std.Eq, std.Show, http.Query, vein.Validate)
+pub struct ZvFormats {
+    @vein.Validate(required, email) pub email: str,
+    @vein.Validate(uuid) pub id: Option<str> = .None,
+    @vein.Validate(uuid_version: 4) pub trace: Option<str> = .None,
+    @vein.Validate(guid) pub guid: Option<str> = .None,
+    @vein.Validate(hostname) pub host: Option<str> = .None,
+    @vein.Validate(http_url) pub link: Option<str> = .None,
+    @vein.Validate(ipv4) pub v4: Option<str> = .None,
+    @vein.Validate(ipv6) pub v6: Option<str> = .None,
+    @vein.Validate(ip) pub ip: Option<str> = .None,
+    @vein.Validate(cidrv4) pub net4: Option<str> = .None,
+    @vein.Validate(cidrv6) pub net6: Option<str> = .None,
+    @vein.Validate(cidr) pub net: Option<str> = .None,
+    @vein.Validate(mac) pub mac: Option<str> = .None,
+    @vein.Validate(base64) pub b64: Option<str> = .None,
+    @vein.Validate(base64url) pub b64u: Option<str> = .None,
+    @vein.Validate(hex) pub hx: Option<str> = .None,
+    @vein.Validate(e164) pub phone: Option<str> = .None,
+    @vein.Validate(iso_date) pub day: Option<str> = .None,
+    @vein.Validate(iso_time) pub clock: Option<str> = .None,
+    @vein.Validate(iso_datetime) pub at: Option<str> = .None,
+    @vein.Validate(credit_card) pub card: Option<str> = .None,
+    @vein.Validate(iban) pub iban: Option<str> = .None,
+    @vein.Validate(jwt) pub token: Option<str> = .None,
+    @vein.Validate(hash: "sha256") pub digest: Option<str> = .None,
+    @vein.Validate(uppercase, length: 4, message: "must be four uppercase chars") pub code: Option<str> = .None,
+    @vein.Validate(lowercase) pub slug: Option<str> = .None,
+}
+
+pub fn zv_bind_formats(mut c: vein.Context) {
+    let .Some(v) = c.bind_validated<ZvFormats>() else { return }
+    c.string(200u16, "ok:${v.email}")
+}
+
+priv fn zv_count_field_errors(body: str) -> u64 {
+    let n: u64 = 0u64
+    let rest: str = body.clone()
+    loop {
+        let at: u64 = match try rest.find("\"field\":") {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        n += 1u64
+        rest = rest[at + 8u64..].clone()
+    }
+    n
+}
+
+test "validate derive emits every string format rule with default and custom messages" {
+    let e = vein.new()
+    e.post("/formats", zv_bind_formats)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        // Optional fields left absent skip every format rule.
+        let ok = vein.request_json("POST", "/formats", r#"{"email":"a@b.co"}"#)
+        assert ok.status == 200
+        assert ok.text() == "ok:a@b.co"
+
+        let full_ok = vein.request_json("POST", "/formats",
+            r#"{"email":"user@example.com","id":"550e8400-e29b-41d4-a716-446655440000","trace":"550e8400-e29b-41d4-a716-446655440000","guid":"550e8400-e29b-91d4-7716-446655440000","host":"example.com","link":"https://example.com/a","v4":"192.168.0.1","v6":"2001:db8::1","ip":"10.0.0.1","net4":"10.0.0.0/8","net6":"2001:db8::/32","net":"2001:db8::/48","mac":"00:1A:2B:3C:4D:5E","b64":"SGVsbG8=","b64u":"SGVsbG8","hx":"deadBEEF","phone":"+15555555555","day":"2020-02-29","clock":"03:15:00.5","at":"2020-01-01T06:15:00Z","card":"4111 1111 1111 1111","iban":"DE89370400440532013000","token":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig","digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","code":"AB12","slug":"hello-world"}"#)
+        assert full_ok.status == 200
+
+        let bad = vein.request_json("POST", "/formats",
+            r#"{"email":"nope","id":"123","trace":"123e4567-e89b-12d3-a456-426614174000","guid":"123","host":"-bad.com","link":"ftp://example.com","v4":"999.1.1.1","v6":"1::2::3","ip":"not-an-ip","net4":"1.2.3.4/33","net6":"2001:db8::/129","net":"1.2.3.4","mac":"00-1A-2B-3C-4D-5E","b64":"SGVsbG8","b64u":"a","hx":"zz","phone":"555-555-5555","day":"2021-02-29","clock":"24:00","at":"2020-01-01T06:15:00","card":"4111111111111112","iban":"DE89370400440532013001","token":"abc.def.ghi","digest":"abc","code":"abcd","slug":"ABC"}"#)
+        assert bad.status == 400
+        let text: str = bad.text()
+        assert zv_count_field_errors(text) == 26u64
+        assert text.contains(r#"{"field":"email","message":"is not a valid email address"}"#)
+        assert text.contains(r#"{"field":"id","message":"is not a valid UUID"}"#)
+        assert text.contains(r#"{"field":"trace","message":"is not a valid UUID"}"#)
+        assert text.contains(r#"{"field":"guid","message":"is not a valid GUID"}"#)
+        assert text.contains(r#"{"field":"host","message":"is not a valid hostname"}"#)
+        assert text.contains(r#"{"field":"link","message":"is not a valid http URL"}"#)
+        assert text.contains(r#"{"field":"v4","message":"is not a valid IPv4 address"}"#)
+        assert text.contains(r#"{"field":"v6","message":"is not a valid IPv6 address"}"#)
+        assert text.contains(r#"{"field":"ip","message":"is not a valid IP address"}"#)
+        assert text.contains(r#"{"field":"net4","message":"is not a valid IPv4 CIDR block"}"#)
+        assert text.contains(r#"{"field":"net6","message":"is not a valid IPv6 CIDR block"}"#)
+        assert text.contains(r#"{"field":"net","message":"is not a valid CIDR block"}"#)
+        assert text.contains(r#"{"field":"mac","message":"is not a valid MAC address"}"#)
+        assert text.contains(r#"{"field":"b64","message":"is not valid base64"}"#)
+        assert text.contains(r#"{"field":"b64u","message":"is not valid base64url"}"#)
+        assert text.contains(r#"{"field":"hx","message":"is not valid hex"}"#)
+        assert text.contains(r#"{"field":"phone","message":"is not a valid E.164 phone number"}"#)
+        assert text.contains(r#"{"field":"day","message":"is not a valid ISO date"}"#)
+        assert text.contains(r#"{"field":"clock","message":"is not a valid ISO time"}"#)
+        assert text.contains(r#"{"field":"at","message":"is not a valid ISO datetime"}"#)
+        assert text.contains(r#"{"field":"card","message":"is not a valid credit card number"}"#)
+        assert text.contains(r#"{"field":"iban","message":"is not a valid IBAN"}"#)
+        assert text.contains(r#"{"field":"token","message":"is not a valid JWT"}"#)
+        assert text.contains(r#"{"field":"digest","message":"is not a valid sha256 hash"}"#)
+        assert text.contains(r#"{"field":"code","message":"must be four uppercase chars"}"#)
+        assert text.contains(r#"{"field":"slug","message":"must be lowercase"}"#)
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ZvTag {
+    pub raw: str,
+}
+
+impl vein.FieldRule for ZvTag {
+    fn fr_check(value: ZvTag) -> bool {
+        value.raw.starts_with("ok-")
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct ZvNumbers {
+    @vein.Validate(positive) pub pos: i64 = 1i64,
+    @vein.Validate(nonnegative) pub nonneg: i64 = 0i64,
+    @vein.Validate(negative) pub neg: i64 = -1i64,
+    @vein.Validate(nonpositive) pub nonpos: i64 = 0i64,
+    @vein.Validate(multiple_of: 5) pub step: i64 = 10i64,
+    @vein.Validate(multiple_of: 2) pub even: f64 = 4.0,
+    @vein.Validate(unique) pub tags: Vec<str> = [],
+    @vein.Validate(unique, message: "tags must be distinct") pub codes: Option<Vec<u64>> = .None,
+    @vein.Validate(custom, message: "must start with ok-") pub tag: ZvTag = ZvTag { raw: "ok-0" },
+    @vein.Validate(custom) pub maybe_tag: Option<ZvTag> = .None,
+    @vein.Validate(length: 3) pub pin: Option<str> = .None,
+}
+
+pub fn zv_validate_numbers(mut c: vein.Context) {
+    let .Some(wrapped) = c.extract_body<vein.Json<ZvNumbers>>() else { return }
+    if !c.validate(wrapped.value) { return }
+    c.string(200u16, "ok")
+}
+
+test "validate derive enforces numeric sign, multiple_of, unique, custom FieldRule and length" {
+    let e = vein.new()
+    e.post("/numbers", zv_validate_numbers)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let ok = vein.request_json("POST", "/numbers",
+            r#"{"tags":["a","b"],"codes":[1,2],"tag":{"raw":"ok-1"},"maybe_tag":{"raw":"ok-2"},"pin":"123"}"#)
+        assert ok.status == 200
+        assert ok.text() == "ok"
+
+        let bad = vein.request_json("POST", "/numbers",
+            r#"{"pos":0,"nonneg":-1,"neg":0,"nonpos":1,"step":7,"even":3.5,"tags":["a","b","a"],"codes":[1,1],"tag":{"raw":"bad"},"maybe_tag":{"raw":"nope"},"pin":"12"}"#)
+        assert bad.status == 400
+        let want: str = r#"{"error":"validation failed","fields":[{"field":"pos","message":"must be positive"},{"field":"nonneg","message":"must be zero or greater"},{"field":"neg","message":"must be negative"},{"field":"nonpos","message":"must be zero or less"},{"field":"step","message":"is not a multiple of the required step"},{"field":"even","message":"is not a multiple of the required step"},{"field":"tags","message":"contains duplicate values"},{"field":"codes","message":"tags must be distinct"},{"field":"tag","message":"must start with ok-"},{"field":"maybe_tag","message":"is invalid"},{"field":"pin","message":"length is invalid"}]}"#
+        assert bad.text() == want
+
+        // Defaults and empty collections pass; the custom tag uses its valid prefix.
+        let bad_neg = vein.request_json("POST", "/numbers",
+            r#"{"tags":[],"codes":[],"tag":{"raw":"ok-0"},"maybe_tag":null,"pin":"123"}"#)
+        assert bad_neg.status == 200
+    }
+}

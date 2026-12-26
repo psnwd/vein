@@ -16,7 +16,7 @@ pub struct FxJobInput {
     pub payload: str,
 }
 
-@derive(std.Json, std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show, Copy)
 pub struct FxJobReply {
     pub id: u64,
     pub pending: u64,

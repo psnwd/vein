@@ -26,8 +26,8 @@ e.catcher_default(server_error)     // other statuses >= 400
 `e.on_startup(h)` / `e.on_shutdown(h)` register plain `fn(mut vein.Lifecycle)` hooks that run
 once (in registration order) when the `VeinApp` / `VeinExchange` layer starts and after it stops,
 in live servers and in-memory tests. Hooks cannot declare `needs`; the `Lifecycle` handle gives
-them `l.set(key, value)` / `l.get::<T>(key)` / `l.remove(key)` on the shared store (visible to
-handlers through `c.managed::<T>(key)`) and `l.config(key)` for the engine config snapshot.
+them `l.set(key, value)` / `l.get<T>(key)` / `l.remove(key)` on the shared store (visible to
+handlers through `c.managed<T>(key)`) and `l.config(key)` for the engine config snapshot.
 `e.startup_hook_count()` / `e.shutdown_hook_count()` expose the registered counts. Startup
 hooks run after the store snapshot (`Engine.set_store_file`) is loaded; shutdown hooks run before
 the final store flush, so state they write is persisted.
@@ -36,6 +36,28 @@ the final store flush, so state they write is persisted.
 fn boot(l: vein.Lifecycle) { l.set("started", "yes") }
 e.on_startup(boot)
 ```
+
+## Named fairings
+
+Fairings group request, response and catcher hooks under a name, in the spirit of Rocket
+fairings adapted to synchronous `fn(mut Context)` handlers:
+
+```blood
+let tag: vein.Fairing = vein.Fairing.new("tag")
+    .with_request(on_request)     // runs before the middleware chain
+    .with_response(on_response)   // runs after handlers and catchers, reverse attach order
+    .with_catcher(on_catcher)     // runs after an error catcher wrote its response
+e.attach_fairing(tag)
+e.detach_fairing("tag")           // true when removed
+```
+
+Request hooks run in attach order on matched and unmatched requests that reach the context
+pipeline (including 404/405) and may inspect the request, set keys or headers, or abort the
+chain. Response hooks run in
+reverse attach order after catchers and before the response is built. Catcher hooks run in
+attach order after an error catcher handled a `>= 400` status. Attaching a fairing with an
+existing name replaces it in place. `e.fairing_count()` and `e.fairing_names()` inspect the
+registry. Request-body fairings (`on_data`) have no counterpart because bodies are buffered.
 
 ## Config files (TOML)
 

@@ -143,13 +143,11 @@ pub fn api_key_guard(mut c: Context) {
         return
     }
     let got_bytes: Vec<u8> = std.bytes.of_str(got)
-    let matched: bool = false
-    for k in keys {
+    let matched: bool = for k in keys {
         let kb: Vec<u8> = std.bytes.of_str(k)
-        if std.crypto.ct_eq(got_bytes.view_of(), kb.view_of()) {
-            matched = true
-            break
-        }
+        if std.crypto.ct_eq(got_bytes.view_of(), kb.view_of()) { break true }
+    } else {
+        false
     }
     if !matched {
         auth_reject_unauthorized(mut c)

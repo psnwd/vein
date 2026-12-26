@@ -28,7 +28,7 @@ pub fn body_limit_guard(mut c: Context) {
         return
     }
     let declared: u64 = std.num.parse_u64(c.get_header("Content-Length").trim()) ?? 0u64
-    if declared > limit || c.req.body_bytes().len > limit {
+    if declared > limit || c.request_body_view().len > limit {
         c.abort_with_json<BindError>(413u16, BindError { error: "request body too large" })
         return
     }

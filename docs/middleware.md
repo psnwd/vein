@@ -17,11 +17,39 @@
   `"request_id"` context key.
 - `e.secure_headers()`: sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
   `Referrer-Policy: no-referrer` unless the handler already set each header.
+- `e.secure_headers_with(vein.SecurityPolicy { ... })`: the same middleware with a fuller
+  policy. `nosniff`, `frame_options` and `referrer_policy` default to the classic values and can
+  be disabled (`false` or an empty string); `hsts_max_age` (seconds, with
+  `hsts_include_subdomains` and `hsts_preload`), `content_security_policy`,
+  `permissions_policy`, `cross_origin_opener_policy`, `cross_origin_embedder_policy` and
+  `cross_origin_resource_policy` are emitted only when set. Like the classic middleware, a
+  header the handler already wrote is kept. Register it before routes that need the policy
+  because config is snapshotted per route at registration.
 - `e.gzip()` / `e.gzip_with(level, min_size)`: gzip response compression (`std.compress.gzip`).
   Compresses buffered responses only when the client accepts gzip (`Accept-Encoding: gzip`, honoring
   `q=0` and `*`), the body is at least `min_size` bytes (default `512`), the content type is
   compressible, and no `Content-Encoding` is already set. Adds `Content-Encoding: gzip` and
   `Vary: Accept-Encoding`; `HEAD`, `204`/`304`, `c.file`, and chunked streams are left alone.
+- `e.compress()` / `e.compress_with(level, min_size)`: response compression negotiated over
+  gzip, deflate (zlib) and zstd using the client's `Accept-Encoding` q-values (ties prefer gzip,
+  then deflate, then zstd). Like `gzip`, it skips small bodies, non-compressible types, `HEAD`,
+  `204`/`304`, already encoded bodies and `c.file`, but it also compresses queued
+  `c.stream_write` chunks into one encoded body. Lazily produced `stream_from` routes and
+  precompressed static files are left alone. `vein.chosen_encoding(accept)` and
+  `vein.encoding_quality(accept, coding)` expose the negotiation helpers.
+- `e.request_decompression()` / `e.request_decompression_with(max_bytes)`: decodes request
+  bodies carrying `Content-Encoding: gzip`, `deflate` (zlib) or `zstd` before later middleware
+  and handlers run (default decoded cap is 4 MiB). `c.raw_data()`, `c.body_str()`,
+  `c.request_body_view()`, binding and extractors all see the decoded bytes. An unsupported
+  coding answers `415` `{"error":"unsupported Content-Encoding: ..."}`; corrupt data or output
+  over the cap answers `400` `{"error":"invalid ... request body"}`. Register it before body
+  binding middleware and handlers. Custom middleware can replace the effective body with
+  `c.replace_body(bytes)` and check `c.has_replaced_body()`.
+- `e.flash()`: one-shot flash messages carried in the `vein_flash` cookie (URL-encoded JSON,
+  `Path=/`, HttpOnly, SameSite=Lax). A handler queues a notice with `c.flash(kind, message)` or
+  `c.flash_redirect(code, location, kind, message)`; after the chain the middleware writes the
+  cookie. On the next request `c.has_flash()` checks for it and `c.take_flash()` returns
+  `Vec<FlashMessage { kind, message }>` and queues the cookie deletion.
 - `e.body_limit(bytes)`: per-route/per-group request body limit. Requests whose
   `Content-Length` or buffered body exceeds `bytes` get `413` `{"error":"request body too large"}`
   without running the handler. The server-level `Engine.set_max_body` limit still applies first.

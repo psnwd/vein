@@ -41,6 +41,13 @@ nonce (counter + request clock sample) and writes hex `nonce || ciphertext || ta
 secret, nonce12)`, `vein.open_cookie_value(sealed, secret)`. (TLS/crypto are pre-alpha and
 unaudited; callers needing CSPRNG nonces can pass one to `seal_cookie_value` directly.)
 
+**Flash messages** are one-shot notices carried in a cookie across a redirect. Install
+`e.flash()` middleware, queue a message with `c.flash(kind, message)` or
+`c.flash_redirect(code, location, kind, message)`, and read it on the next request with
+`c.has_flash()` / `c.take_flash()`. `take_flash()` returns `Vec<FlashMessage { kind, message }>`
+and queues the cookie deletion. The cookie is named `vein_flash`, holds URL-encoded JSON, and is
+written with `Path=/`, HttpOnly and SameSite=Lax.
+
 **Sessions** are built in: `e.sessions(opts)` installs middleware (group-scoped like any other
 middleware and snapshotted into routes registered after it). A session is a small string map
 stored in the engine's shared store under an opaque 32-hex id carried in a cookie; with a

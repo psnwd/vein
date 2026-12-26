@@ -162,7 +162,7 @@ pub fn build_proxy_upstream(c: Context, p: ProxyRequest) -> Option<http.ClientRe
             .None => {},
         }
     } else if p.forward_body {
-        body_bytes.push_bytes(c.req.body_bytes())
+        body_bytes.push_bytes(c.request_body_view())
     }
     let out: http.ClientRequest = if custom_body || body_bytes.len() > 0u64 {
         req.with_bytes_body(move body_bytes)

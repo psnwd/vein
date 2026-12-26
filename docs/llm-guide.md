@@ -95,12 +95,12 @@ types directly.
 |---|---|---|
 | `Engine` | Routes, groups, middleware, catchers, config, state, lifecycle | `e.get`, `e.post`, `e.group`, `e.use`, `e.mount` |
 | `Context` | Request data and response writing | `c.param`, `c.query`, `c.bind*`, `c.json` |
-| Binding | JSON, form, multipart, XML, YAML, TOML, MessagePack, BSON, protobuf, plain | [binding.md](binding.md) |
-| Extractors | Typed guards with rejections (`Json<T>`, `Query<T>`, `Validated<T>`, custom) | [extractors.md](extractors.md) |
-| Middleware | Logger, CORS, auth, JWT, API keys, CSRF, limits, rate limit, metrics, tracing | [middleware.md](middleware.md) |
+| Binding | JSON, form, multipart, XML, YAML, TOML, MessagePack, BSON, protobuf, plain, NDJSON | [binding.md](binding.md) |
+| Extractors | Typed guards with rejections (`Json<T>`, `Query<T>`, `Validated<T>`, custom), `Option`/`Either`/tuples/`WithRejection`, metadata guards, `CookieJar` | [extractors.md](extractors.md) |
+| Middleware | Logger, CORS, auth, JWT, API keys, CSRF, limits, rate limit, compression and request decompression, secure header policy, flash messages, metrics, tracing | [middleware.md](middleware.md) |
 | State | Shared JSON store, managed state, extensions, jobs, persistence | [context.md](context.md) |
-| Errors and lifecycle | Catchers, startup/shutdown hooks, TOML config, `VEIN_*` env | [errors-lifecycle-config.md](errors-lifecycle-config.md) |
-| Serving | `run*`, TLS, Unix sockets, HTTP/2, `ServerConfig`, shutdown | [serving.md](serving.md) |
+| Errors and lifecycle | Catchers, startup/shutdown hooks, named fairings, startup sentinels, TOML config, `VEIN_*` env | [errors-lifecycle-config.md](errors-lifecycle-config.md) |
+| Serving | `run*`, TLS, Unix sockets, HTTP/2, `Engine.share`, `ServerConfig`, shutdown | [serving.md](serving.md) |
 | Streaming | Chunked responses, SSE with replay, WebSockets, reverse proxy | [streaming.md](streaming.md) |
 | Renderers | JSON variants, HTML, XML, YAML, TOML, CSV, MessagePack, templates | [templates-and-renderers.md](templates-and-renderers.md) |
 | Sessions and cookies | Signed, encrypted and key-ring cookies, server-side sessions | [cookies-and-sessions.md](cookies-and-sessions.md) |
@@ -148,9 +148,12 @@ e.jwt_hs256("my-secret", "issuer", "audience")
 ```
 
 Available built-ins include `basic_auth`, `basic_accounts`, `api_keys`, `jwt_auth`/`jwt_hs256`,
-`csrf`, `cors`/`cors_with`, `gzip`, `body_limit`, `timeout_ms`, `rate_limit`, `request_id`,
-`secure_headers`, `structured_logger`, `metrics` and `tracing`. Routes can also use the
-`BearerToken` and `BasicCredentials` extractors directly.
+`csrf`, `cors`/`cors_with`, `gzip`/`compress`, `request_decompression`, `body_limit`,
+`timeout_ms`, `rate_limit`, `request_id`, `secure_headers`/`secure_headers_with`, `flash`,
+`structured_logger`, `metrics` and `tracing`. Routes can also use the `BearerToken` and
+`BasicCredentials` extractors directly. `Engine.compress` negotiates gzip, deflate and zstd
+from `Accept-Encoding`; `Engine.request_decompression` decodes gzip, deflate or zstd request
+bodies before handlers and binding read them.
 
 ### File upload
 
@@ -245,10 +248,27 @@ See [testing.md](testing.md) and `server/testkit.blood`.
   the shared store, and `Lifecycle`. Put other effectful work in `main`, a tick hook, or a
   worker task that drains `Engine.job_queue()`.
 - **Validation is a separate derive.** Plain binding does not validate. Use
-  `c.bind_validated<T>()`, `c.validate(value)`, or `vein.Validated<T>`.
+  `c.bind_validated<T>()`, `c.validate(value)`, or `vein.Validated<T>`. Alongside range, length,
+  text and nested rules, fields accept Zod-style flags (`uuid`, `guid`, `hostname`, `http_url`,
+  `ipv4`/`ipv6`/`ip`, `cidrv4`/`cidrv6`/`cidr`, `mac`, `base64`/`base64url`, `hex`, `e164`,
+  `iso_date`/`iso_time`/`iso_datetime`, `credit_card`, `iban`, `jwt`, `hash`, `uppercase`,
+  `lowercase`), numeric `multiple_of` and sign rules, collection `unique`, and `custom` for a
+  newtype implementing `vein.FieldRule`. See [binding.md](binding.md).
 - **`@derive(vein.Form)` nested structs need `@vein.Form(nested)`** (or `flat`). Other
   struct-typed fields are treated as scalar `FormValue` types. `@vein.Form(name: "...")` renames
-  a field and `@vein.Form(skip)` skips a defaulted field.
+  a field and `@vein.Form(skip)` skips a defaulted field. On the struct header,
+  `@vein.Form(rename_all: "camelCase", strict)` renames every field and rejects unknown keys;
+  on a `Vec<T>` field, `@vein.Form(collection_format: "csv")` (also `ssv`/`space`, `tsv`,
+  `psv`/`pipe`, `multi`) reads several values from one key.
+- **Extractor type arguments attach directly.** Write `c.extract<E>()` and
+  `c.extract_body<E>()`, not Rust-style `<E>`. The same applies to `c.extension<T>(key)`.
+- **Fairings and sentinels are hook registries, not async hooks.** `e.attach_fairing(
+  vein.Fairing.new("name").with_request(h).with_response(h).with_catcher(h))` adds named
+  synchronous hooks; `e.sentinel("name", check)` adds a preflight `fn() -> Option<str>` that
+  aborts `run*` with `Error.SentinelFailed`. Request-body fairings (`on_data`) do not exist.
+- **One engine can serve several listeners with `Engine.share(e)`.** It returns a second linear
+  `Engine` sharing store, shutdown, telemetry and cron state; each handle must still be consumed
+  by its own serve call.
 - **No async handlers.** Keep handlers short and synchronous. For streaming, return chunks with
   `c.stream_from`, SSE, or a WebSocket.
 - **`client_ip` is derived from headers.** Peer address (`ConnectInfo`) and mTLS identity are
@@ -264,13 +284,15 @@ See [testing.md](testing.md) and `server/testkit.blood`.
 - `core/extract.blood`: `FromRequestParts`, `FromRequest`, built-in extractors, `Rejection`.
 - `core/catcher.blood`, `core/lifecycle.blood`, `core/session.blood`, `core/cookies.blood`,
   `core/cron.blood`, `core/runtime.blood`, `core/telemetry.blood`, `core/http_extra.blood`,
-  `core/negotiate.blood`, `core/streaming.blood`, `core/routing.blood`.
-- `binding/`: every decoder plus `form_mapping.blood` and `validate.blood`.
+  `core/negotiate.blood`, `core/streaming.blood`, `core/routing.blood`, `core/extract_extra.blood`
+  (composed extractors, metadata guards, `CookieJar`), `core/fairing.blood`, `core/sentinel.blood`,
+  `core/flash.blood`.
+- `binding/`: every decoder plus `form_mapping.blood`, `validate.blood` and `jsonl.blood`.
 - `middleware/`: each built-in has its own file.
 - `render/`: renderers, formats and the template engine.
 - `server/`: `app.blood` (`VeinApp`), `exchange.blood` (`VeinExchange`), `config.blood`
   (`ServerConfig`, `Shutdown`), `transport.blood` (TLS, Unix, HTTP/2), `proxy.blood`,
-  `testkit.blood`.
+  `static_ext.blood` (SPA fallback, directory listing, precompressed static files), `testkit.blood`.
 - `websocket/`: connection handler API and the non-blocking driver.
 - `examples/`: runnable apps. `examples/notes_api/` is the best reference for a
   production-shaped service.

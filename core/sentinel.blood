@@ -1,0 +1,45 @@
+/// Startup sentinels (Rocket's `Sentinel`): named preflight checks that run before a server
+/// starts and can abort startup with a diagnostic.
+namespace vein
+
+/// First failing sentinel reported by `Engine.check_sentinels` / raised by `run*`.
+@derive(std.Eq, std.Show)
+pub struct SentinelFailure {
+    pub name: str,
+    pub message: str,
+}
+
+/// Registers a sentinel check. `check` returns `None` to pass, or `Some(message)` to fail
+/// startup with that diagnostic. Re-registering the same name replaces the check.
+pub fn Engine.sentinel(mut e: Engine, name: str, check: fn() -> Option<str>) {
+    let kept: Vec<(str, fn() -> Option<str>)> = []
+    let placed: bool = false
+    for entry in e.sentinels {
+        if entry.0 == name {
+            kept.push((name.clone(), check))
+            placed = true
+        } else {
+            kept.push((entry.0.clone(), entry.1))
+        }
+    }
+    if !placed { kept.push((name.clone(), check)) }
+    e.sentinels = move kept
+}
+
+/// Number of registered sentinels.
+pub fn Engine.sentinel_count(e: Engine) -> u64 {
+    e.sentinels.len()
+}
+
+/// Runs sentinels in registration order. Returns the first failure, or `None` when all pass.
+pub fn Engine.check_sentinels(e: Engine) -> Option<SentinelFailure> {
+    for i in 0..e.sentinels.len() {
+        let name: str = e.sentinels[i].0.clone()
+        let check: fn() -> Option<str> = e.sentinels[i].1
+        match check() {
+            .Some(message) => return .Some(SentinelFailure { name, message }),
+            .None => {},
+        }
+    }
+    .None
+}

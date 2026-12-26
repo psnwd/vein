@@ -93,7 +93,10 @@ fn feed(mut c: vein.Context) {
 
 `VeinExchange` answers with `Outcome.Pull`: each queued chunk is written as its own HTTP chunk
 (HTTP/1.1 `Transfer-Encoding: chunked`), and headers set on `c` are sent on the response head.
-On the buffered `VeinApp` layer such routes simply answer with an empty body.
+On the buffered `VeinApp` layer such routes simply answer with an empty body. With
+`Engine.compress` / `compress_with` installed, queued `stream_write` chunks are compressed as
+one body in the negotiated encoding (gzip, deflate or zstd); lazy producer routes built with
+`stream_from` / `route_stream` are left untouched.
 
 **Producer routes (lazy chunks).** When chunks should be produced only as the client pulls,
 register a route-level producer callback:

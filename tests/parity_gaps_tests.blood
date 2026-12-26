@@ -1,0 +1,694 @@
+namespace vein.tests
+
+// Coverage for the Gin / Rocket / Axum parity additions: richer validation rules, security header
+// policies, response compression and request decompression, body override, NDJSON, form extras,
+// TempFile, flash messages and static file extras.
+
+// ---------------------------------------------------------------------------
+// Validation rules: text checks, custom messages, field comparisons, nested structs
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, std.Eq, std.Show, http.Query, vein.Validate)
+pub struct PgSignup {
+    @vein.Validate(required, email) pub email: str,
+    @vein.Validate(url) pub site: str = "https://example.com",
+    @vein.Validate(oneof: "free,pro,team") pub plan: str = "free",
+    @vein.Validate(regex: "^[a-z]+[0-9]+$") pub code: str = "ab12",
+    @vein.Validate(prefix: "acct_") pub account: Option<str> = .None,
+    @vein.Validate(suffix: ".io") pub domain: Option<str> = .None,
+    @vein.Validate(contains: "secret") pub note: Option<str> = .None,
+    @vein.Validate(min_len: 3, message: "pick a longer nick") pub nick: str = "abc",
+    @vein.Validate(eq_field: "email") pub confirm: str = "a@b.co",
+    @vein.Validate(ne_field: "email") pub alt: str = "other@b.co",
+    @vein.Validate(max_len: 4, message: "too long") pub tag: str = "ok",
+}
+
+pub fn pg_bind_signup(mut c: vein.Context) {
+    let .Some(v) = c.bind_validated<PgSignup>() else { return }
+    c.string(200u16, "ok:${v.email}")
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct PgAddr {
+    @vein.Validate(required, min_len: 2) pub city: str = "",
+    @vein.Validate(regex: "^[0-9]{5}$") pub zip: str = "00000",
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct PgPerson {
+    @vein.Validate(required, min_len: 2, max_len: 10) pub name: str,
+    @vein.Validate(nested) pub home: PgAddr = PgAddr { city: "Rome", zip: "00100" },
+    @vein.Validate(required, nested) pub work: Option<PgAddr> = .None,
+}
+
+pub fn pg_bind_person(mut c: vein.Context) {
+    let .Some(wrapped) = c.extract_body<vein.Json<PgPerson>>() else { return }
+    let name: str = wrapped.value.name.clone()
+    if !c.validate(wrapped.value) { return }
+    c.string(200u16, "ok:${name}")
+}
+
+test "validation: text rules, custom messages, field comparisons and nested errors" {
+    let e = vein.new()
+    e.post("/signup", pg_bind_signup)
+    e.post("/person", pg_bind_person)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        // Defaults satisfy every rule; optional text rules pass when absent.
+        let good = vein.request_json("POST", "/signup", r#"{"email":"a@b.co"}"#)
+        assert good.status == 200
+        assert good.text() == "ok:a@b.co"
+
+        let bad = vein.request_json("POST", "/signup",
+            r#"{"email":"nope","site":"ftp://x","plan":"gold","code":"AB","account":"x","domain":"x.com","note":"hello","nick":"ab","confirm":"z@b.co","alt":"nope","tag":"abcde"}"#)
+        assert bad.status == 400
+        let want_bad = r#"{"error":"validation failed","fields":[{"field":"email","message":"is not a valid email address"},{"field":"site","message":"is not a valid URL"},{"field":"plan","message":"must be one of the allowed values"},{"field":"code","message":"does not match the required pattern"},{"field":"account","message":"must start with the required prefix"},{"field":"domain","message":"must end with the required suffix"},{"field":"note","message":"must contain the required text"},{"field":"nick","message":"pick a longer nick"},{"field":"confirm","message":"must equal the other field"},{"field":"alt","message":"must differ from the other field"},{"field":"tag","message":"too long"}]}"#
+        assert bad.text() == want_bad
+
+        // Empty required text fails both the required check and the text rule.
+        let empty = vein.request_json("POST", "/signup", r#"{"email":"","confirm":"","alt":"x@y.co"}"#)
+        assert empty.status == 400
+        assert empty.text().contains(r#"{"field":"email","message":"is required"}"#)
+        assert empty.text().contains(r#"{"field":"email","message":"is not a valid email address"}"#)
+
+        // Option<str> fields are checked only when present.
+        let opt = vein.request_json("POST", "/signup", r#"{"email":"a@b.co","account":"acct_1","domain":"x.io","note":"a secret"}"#)
+        assert opt.status == 200
+
+        // Nested validation prefixes child fields; Option nested also honors `required`.
+        let nested_ok = vein.request_json("POST", "/person",
+            r#"{"name":"Ada","home":{"city":"Rome","zip":"00100"},"work":{"city":"Milan","zip":"20100"}}"#)
+        assert nested_ok.status == 200
+        let nested_bad = vein.request_json("POST", "/person",
+            r#"{"name":"A","home":{"city":"R","zip":"abc"},"work":{"city":"","zip":"123"}}"#)
+        assert nested_bad.status == 400
+        let want_nested = r#"{"error":"validation failed","fields":[{"field":"name","message":"length is out of range"},{"field":"home.city","message":"length is out of range"},{"field":"home.zip","message":"does not match the required pattern"},{"field":"work.city","message":"is required"},{"field":"work.city","message":"length is out of range"},{"field":"work.zip","message":"does not match the required pattern"}]}"#
+        assert nested_bad.text() == want_nested
+        let missing_work = vein.request_json("POST", "/person", r#"{"name":"Ada","home":{"city":"Rome","zip":"00100"}}"#)
+        assert missing_work.status == 400
+        assert missing_work.text() == r#"{"error":"validation failed","fields":[{"field":"work","message":"is required"}]}"#
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Security headers policy
+// ---------------------------------------------------------------------------
+
+pub fn pg_plain(mut c: vein.Context) {
+    c.string(200u16, "plain")
+}
+
+pub fn pg_frame_override(mut c: vein.Context) {
+    c.header_set("X-Frame-Options", "SAMEORIGIN")
+    c.string(200u16, "frame")
+}
+
+test "secure headers: configurable policy fills every missing header and respects overrides" {
+    let e = vein.new()
+    e.secure_headers_with(vein.SecurityPolicy {
+        frame_options: "DENY",
+        referrer_policy: "strict-origin",
+        hsts_max_age: 31_536_000u64,
+        hsts_include_subdomains: true,
+        hsts_preload: true,
+        content_security_policy: "default-src 'self'",
+        permissions_policy: "camera=()",
+        cross_origin_opener_policy: "same-origin",
+        cross_origin_embedder_policy: "require-corp",
+        cross_origin_resource_policy: "same-site",
+    })
+    e.get("/plain", pg_plain)
+    e.get("/frame", pg_frame_override)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/plain")
+        assert r.status == 200
+        assert r.header("X-Content-Type-Options") == .Some("nosniff")
+        assert r.header("X-Frame-Options") == .Some("DENY")
+        assert r.header("Referrer-Policy") == .Some("strict-origin")
+        assert r.header("Strict-Transport-Security") == .Some("max-age=31536000; includeSubDomains; preload")
+        assert r.header("Content-Security-Policy") == .Some("default-src 'self'")
+        assert r.header("Permissions-Policy") == .Some("camera=()")
+        assert r.header("Cross-Origin-Opener-Policy") == .Some("same-origin")
+        assert r.header("Cross-Origin-Embedder-Policy") == .Some("require-corp")
+        assert r.header("Cross-Origin-Resource-Policy") == .Some("same-site")
+
+        let f = vein.get("/frame")
+        assert f.header("X-Frame-Options") == .Some("SAMEORIGIN")
+
+        // A request that never matched a route still gets engine-level security headers.
+        let nf = vein.get("/absent")
+        assert nf.status == 404
+        assert nf.header("Content-Security-Policy") == .Some("default-src 'self'")
+    }
+}
+
+test "secure headers: disabled policy fields leave their headers off" {
+    let e = vein.new()
+    e.secure_headers_with(vein.SecurityPolicy {
+        nosniff: false,
+        frame_options: "",
+        referrer_policy: "",
+        hsts_max_age: 0u64,
+    })
+    e.get("/plain", pg_plain)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/plain")
+        assert r.status == 200
+        assert r.header("X-Content-Type-Options") == .None
+        assert r.header("X-Frame-Options") == .None
+        assert r.header("Referrer-Policy") == .None
+        assert r.header("Strict-Transport-Security") == .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Response compression (gzip, deflate, zstd) and request decompression
+// ---------------------------------------------------------------------------
+
+pub fn pg_big(mut c: vein.Context) {
+    let text: str = "0123456789"
+    let out: str = ""
+    for i in 0..100u64 { out.push(text) }
+    c.string(200u16, out)
+}
+
+pub fn pg_stream_big(mut c: vein.Context) {
+    c.stream_begin(200u16, "text/plain; charset=utf-8")
+    let chunk: str = "abcdefghij"
+    for i in 0..30u64 { c.stream_write(chunk) }
+}
+
+pub fn pg_json_item(mut c: vein.Context) {
+    let raw: str = c.body_str()
+    c.string(200u16, "len=${raw.len()}")
+}
+
+pub fn pg_bind_item(mut c: vein.Context) {
+    let .Some(item) = c.extract_body<vein.Json<PgItem>>() else { return }
+    c.string(200u16, "item:${item.value.name}")
+}
+
+test "compress middleware negotiates gzip, deflate and zstd and skips small bodies" {
+    let e = vein.new()
+    e.compress_with(6u8, 64u64)
+    e.get("/big", pg_big)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let plain = vein.get("/big")
+        assert plain.status == 200
+        assert plain.header("Content-Encoding") == .None
+        assert plain.body.len() == 1000u64
+
+        let gz = vein.request("GET", "/big", headers: "Accept-Encoding: gzip")
+        assert gz.status == 200
+        assert gz.header("Content-Encoding") == .Some("gzip")
+        assert gz.header("Vary") == .Some("Accept-Encoding")
+        let gz_out: Vec<u8> = std.compress.gzip.decompress(gz.body.view_of(), 100_000u64)?
+        assert gz_out.len() == 1000u64
+        assert (std.bytes.to_str(gz_out.view_of()) ?? "").starts_with("0123456789")
+
+        let df = vein.request("GET", "/big", headers: "Accept-Encoding: deflate")
+        assert df.header("Content-Encoding") == .Some("deflate")
+        let df_out: Vec<u8> = std.compress.deflate.inflate_zlib(df.body.view_of(), std.compress.deflate.Options { max_out: 100_000u64 })?
+        assert df_out.len() == 1000u64
+
+        let zs = vein.request("GET", "/big", headers: "Accept-Encoding: zstd")
+        assert zs.header("Content-Encoding") == .Some("zstd")
+        let zs_out: Vec<u8> = std.compress.zstd.decompress(zs.body.view_of(), 100_000u64)?
+        assert zs_out.len() == 1000u64
+
+        // q-values pick the preferred supported coding; ties favor gzip.
+        let pref = vein.request("GET", "/big", headers: "Accept-Encoding: gzip;q=0.4, deflate;q=0.9, zstd;q=0.5")
+        assert pref.header("Content-Encoding") == .Some("deflate")
+        let zpref = vein.request("GET", "/big", headers: "Accept-Encoding: gzip;q=0.2, zstd;q=1.0")
+        assert zpref.header("Content-Encoding") == .Some("zstd")
+        let unsupported = vein.request("GET", "/big", headers: "Accept-Encoding: br")
+        assert unsupported.header("Content-Encoding") == .None
+        let refused = vein.request("GET", "/big", headers: "Accept-Encoding: gzip;q=0")
+        assert refused.header("Content-Encoding") == .None
+    }
+}
+
+test "compress middleware compresses exchange streaming chunks as one body" {
+    let e = vein.new()
+    e.compress_with(6u8, 100u64)
+    e.get("/s", pg_stream_big)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, http.SseHub.None, vein.VeinExchange(move e) } {
+        let plain = vein.xget("/s")
+        assert plain.status == 200
+        assert plain.text().len() == 300u64
+        let z = vein.xrequest("GET", "/s", headers: "Accept-Encoding: gzip")
+        assert z.status == 200
+        assert z.header("Content-Encoding") == .Some("gzip")
+        let out: Vec<u8> = std.compress.gzip.decompress(z.body.view_of(), 100_000u64)?
+        assert (std.bytes.to_str(out.view_of()) ?? "").len() == 300u64
+    }
+}
+
+priv fn pg_binary_req(target: str, content_type: str, encoding: str, body: Vec<u8>) -> vein.TestResponse needs { http.App } {
+    let req: http.TestReq = http.TestReq.new(http.Method.Post, target)
+    let req: http.TestReq = req.header("Content-Type", content_type)
+    let req: http.TestReq = req.header("Content-Encoding", encoding)
+    let req: http.TestReq = req.body_bytes(body.view_of())
+    let res: http.TestRes = http.call_req(req)
+    vein.TestResponse { status: res.status, headers: res.headers, body: res.body, error: .None }
+}
+
+test "request decompression decodes gzip, deflate and zstd bodies before binding" {
+    let e = vein.new()
+    e.request_decompression_with(4096u64)
+    e.post("/json", pg_bind_item)
+    e.post("/raw", pg_json_item)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let json_text: str = r#"{"name":"Ada"}"#
+        let raw_bytes: Vec<u8> = std.bytes.of_str(json_text)
+
+        let gz: Vec<u8> = std.compress.gzip.compress(raw_bytes.view_of())
+        let r1 = pg_binary_req("/json", "application/json", "gzip", gz)
+        assert r1.status == 200
+        assert r1.text() == "item:Ada"
+
+        let df: Vec<u8> = std.compress.deflate.deflate_zlib(raw_bytes.view_of())
+        let r2 = pg_binary_req("/raw", "application/json", "deflate", df)
+        assert r2.status == 200
+        assert r2.text() == "len=14"
+
+        let zs: Vec<u8> = std.compress.zstd.compress(raw_bytes.view_of())
+        let r3 = pg_binary_req("/raw", "application/json", "zstd", zs)
+        assert r3.status == 200
+        assert r3.text() == "len=14"
+
+        // Unencoded bodies pass through untouched.
+        let plain = vein.request_json("POST", "/json", json_text)
+        assert plain.status == 200
+        assert plain.text() == "item:Ada"
+    }
+}
+
+test "request decompression rejects corrupt bodies, oversized output and unknown codings" {
+    let e = vein.new()
+    e.request_decompression_with(32u64)
+    e.post("/raw", pg_json_item)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let corrupt: Vec<u8> = std.bytes.of_str("definitely not gzip")
+        let bad = pg_binary_req("/raw", "text/plain", "gzip", corrupt)
+        assert bad.status == 400
+        assert bad.text() == r#"{"error":"invalid gzip request body"}"#
+
+        let long_text: str = "0123456789012345678901234567890123456789"
+        let packed_in: Vec<u8> = std.bytes.of_str(long_text)
+        let packed: Vec<u8> = std.compress.gzip.compress(packed_in.view_of())
+        let big = pg_binary_req("/raw", "text/plain", "gzip", packed)
+        assert big.status == 400
+        assert big.text() == r#"{"error":"invalid gzip request body"}"#
+
+        let unknown_body: Vec<u8> = std.bytes.of_str("hello")
+        let unknown = pg_binary_req("/raw", "text/plain", "br", unknown_body)
+        assert unknown.status == 415
+        assert unknown.text() == r#"{"error":"unsupported Content-Encoding: br"}"#
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Body override middleware and repeatable body extraction
+// ---------------------------------------------------------------------------
+
+pub fn pg_override_mw(mut c: vein.Context) {
+    let replacement: Vec<u8> = std.bytes.of_str(r#"{"name":"Grace"}"#)
+    c.replace_body(move replacement)
+    c.next()
+}
+
+pub fn pg_override_view(mut c: vein.Context) {
+    let replaced: bool = c.has_replaced_body()
+    let body: str = c.body_str()
+    let .Some(item) = c.extract_body<vein.Json<PgItem>>() else { return }
+    c.string(200u16, "replaced=${replaced}|body=${body}|item=${item.value.name}")
+}
+
+test "body override middleware replaces what bindings and extractors read" {
+    let e = vein.new()
+    e.use(pg_override_mw)
+    e.post("/view", pg_override_view)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request_json("POST", "/view", r#"{"name":"Ada"}"#)
+        assert r.status == 200
+        assert r.text() == r#"replaced=true|body={"name":"Grace"}|item=Grace"#
+    }
+}
+
+pub fn pg_twice(mut c: vein.Context) {
+    let .Some(a) = c.extract_body<vein.Json<PgItem>>() else { return }
+    let .Some(b) = c.extract_body<vein.Json<PgItem>>() else { return }
+    let raw: str = c.body_str()
+    c.string(200u16, "${a.value.name}/${b.value.name}/${raw}")
+}
+
+test "request body reads are repeatable without a cached-body wrapper" {
+    let e = vein.new()
+    e.post("/twice", pg_twice)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request_json("POST", "/twice", r#"{"name":"Ada"}"#)
+        assert r.status == 200
+        assert r.text() == r#"Ada/Ada/{"name":"Ada"}"#
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NDJSON
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PgItem {
+    pub name: str,
+    pub count: u64 = 0u64,
+}
+
+pub fn pg_ndjson_out(mut c: vein.Context) {
+    let items: Vec<PgItem> = [PgItem { name: "a", count: 1u64 }, PgItem { name: "b", count: 2u64 }]
+    c.ndjson(200u16, items)
+}
+
+pub fn pg_ndjson_in(mut c: vein.Context) {
+    let .Some(lines) = c.extract_body<vein.JsonLines<PgItem>>() else { return }
+    let out: str = ""
+    for item in lines.value { out.push("${item.name}:${item.count};") }
+    c.string(200u16, out)
+}
+
+pub fn pg_ndjson_bind(mut c: vein.Context) {
+    let .Some(items) = c.bind_ndjson<PgItem>() else { return }
+    c.string(200u16, "bound=${items.len()}")
+}
+
+test "NDJSON renders, extracts and binds line-delimited JSON and rejects bad lines" {
+    let e = vein.new()
+    e.get("/out", pg_ndjson_out)
+    e.post("/in", pg_ndjson_in)
+    e.post("/bind", pg_ndjson_bind)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let out = vein.get("/out")
+        assert out.status == 200
+        assert out.header("Content-Type") == .Some("application/x-ndjson; charset=utf-8")
+        assert out.text() == "{\"name\":\"a\",\"count\":1}\n{\"name\":\"b\",\"count\":2}\n"
+
+        let hdrs: str = "Content-Type: application/x-ndjson"
+        let body: str = "{\"name\":\"x\",\"count\":3}\n\n{\"name\":\"y\"}\n"
+        let ok = vein.request("POST", "/in", headers: hdrs.clone(), body: body)
+        assert ok.status == 200
+        assert ok.text() == "x:3;y:0;"
+
+        let bad = vein.request("POST", "/in", headers: hdrs.clone(), body: "{\"name\":\"x\"}\nnot json\n")
+        assert bad.status == 400
+        assert bad.text() == r#"{"error":"invalid JSON Lines body"}"#
+
+        let b = vein.request("POST", "/bind", headers: hdrs.clone(), body: "{\"name\":\"p\",\"count\":1}\n{\"name\":\"q\",\"count\":2}")
+        assert b.status == 200
+        assert b.text() == "bound=2"
+        let bb = vein.request("POST", "/bind", headers: hdrs.clone(), body: "nope")
+        assert bb.status == 400
+        assert bb.text() == r#"{"error":"invalid JSON Lines body"}"#
+        assert vein.ndjson_line(PgItem { name: "z", count: 9u64 }) == "{\"name\":\"z\",\"count\":9}\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Form extras: rename_all, collection_format, strict, TempFile
+// ---------------------------------------------------------------------------
+
+@derive(vein.Form, std.Eq, std.Show)
+@vein.Form(rename_all: "camelCase", strict)
+pub struct PgCamel {
+    pub first_name: str,
+    pub tag_list: Vec<str> = [],
+    @vein.Form(name: "explicit") pub last_name: str = "",
+}
+
+@derive(vein.Form, std.Eq, std.Show)
+@vein.Form(rename_all: "kebab-case")
+pub struct PgKebab {
+    pub user_name: str = "",
+    pub postal_code: u32 = 0u32,
+}
+
+@derive(vein.Form, std.Eq, std.Show)
+pub struct PgCollections {
+    @vein.Form(collection_format: "csv") pub tags: Vec<str> = [],
+    @vein.Form(collection_format: "pipe") pub nums: Vec<u64> = [],
+    @vein.Form(collection_format: "ssv") pub words: Vec<str> = [],
+    @vein.Form(collection_format: "multi") pub kept: Vec<str> = [],
+}
+
+pub fn pg_form_camel(mut c: vein.Context) {
+    let .Some(f) = c.bind_form_mapped<PgCamel>() else { return }
+    let tags: str = ""
+    for t in f.tag_list { tags.push(t); tags.push(",") }
+    c.string(200u16, "${f.first_name}|${tags}|${f.last_name}")
+}
+
+pub fn pg_form_kebab(mut c: vein.Context) {
+    let .Some(f) = c.bind_form_mapped<PgKebab>() else { return }
+    c.string(200u16, "${f.user_name}:${f.postal_code}")
+}
+
+pub fn pg_form_coll(mut c: vein.Context) {
+    let .Some(f) = c.bind_form_mapped<PgCollections>() else { return }
+    let nums: str = ""
+    for n in f.nums { nums.push_u64(n); nums.push(",") }
+    let words: str = ""
+    for w in f.words { words.push(w); words.push(",") }
+    c.string(200u16, "t=${f.tags.len()}|n=${nums}|w=${words}|k=${f.kept.len()}")
+}
+
+pub fn pg_form_upload_temp(mut c: vein.Context) {
+    let .Some(file) = c.form_file("doc") else { c.string(400u16, "missing"); return }
+    let tmp: vein.TempFile = c.save_temp_upload(move file, "/tmp-uploads")
+    c.json(200u16, tmp)
+}
+
+pub fn pg_form_upload_keep(mut c: vein.Context) {
+    let .Some(file) = c.form_file("doc") else { c.string(400u16, "missing"); return }
+    let tmp: vein.TempFile = c.save_temp_upload(move file, "/tmp-uploads")
+    c.keep_temp_file(tmp.path.clone())
+    c.json(200u16, tmp)
+}
+
+test "form extras: rename_all styles, collection formats and strict unknown keys" {
+    let e = vein.new()
+    e.post("/camel", pg_form_camel)
+    e.post("/kebab", pg_form_kebab)
+    e.post("/coll", pg_form_coll)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let h: str = "Content-Type: application/x-www-form-urlencoded"
+        let camel = vein.request("POST", "/camel", headers: h.clone(),
+            body: "firstName=Ada&tagList=one,two&explicit=Lovelace")
+        assert camel.status == 200
+        assert camel.text() == "Ada|one,two,|Lovelace"
+
+        // An unknown key is rejected under `strict` and reports its original form name.
+        let unknown = vein.request("POST", "/camel", headers: h.clone(), body: "firstName=Ada&extra=1")
+        assert unknown.status == 400
+        assert unknown.text().contains("unknown form field `extra`")
+        // The renamed key is not accepted as an alias.
+        let alias = vein.request("POST", "/camel", headers: h.clone(), body: "first_name=Ada")
+        assert alias.status == 400
+        assert alias.text().contains("unknown form field `first_name`")
+
+        let kebab = vein.request("POST", "/kebab", headers: h.clone(), body: "user-name=Grace&postal-code=12345")
+        assert kebab.status == 200
+        assert kebab.text() == "Grace:12345"
+
+        let coll = vein.request("POST", "/coll", headers: h.clone(),
+            body: "tags=a,b, c&nums=1|2|3&words=x%20y%20z&kept=p&kept=q")
+        assert coll.status == 200
+        assert coll.text() == "t=3|n=1,2,3,|w=x,y,z,|k=2"
+
+        let bad = vein.request("POST", "/coll", headers: h.clone(), body: "nums=1|x")
+        assert bad.status == 400
+        assert bad.text().contains("invalid value 'x' for field `nums`")
+    }
+}
+
+test "TempFile queues a temporary upload, removes it after the response and can be kept" {
+    let e = vein.new()
+    e.post("/temp", pg_form_upload_temp)
+    e.post("/keep", pg_form_upload_keep)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let mp: str = "--B\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nabc\r\n--B--\r\n"
+        let headers: str = "Content-Type: multipart/form-data; boundary=B"
+        let r = vein.request("POST", "/temp", headers: headers.clone(), body: mp.clone())
+        assert r.status == 200
+        let .Some(tmp) = r.json<vein.TempFile>() else { assert false; return }
+        assert tmp.size == 3u64
+        assert tmp.filename.ends_with("-note.txt")
+        assert tmp.path.starts_with("/tmp-uploads/")
+        let exists_after: bool = std.sys.Fs.exists(tmp.path)?
+        assert !exists_after
+
+        let k = vein.request("POST", "/keep", headers: headers.clone(), body: mp.clone())
+        assert k.status == 200
+        let .Some(kept) = k.json<vein.TempFile>() else { assert false; return }
+        let exists_kept: bool = std.sys.Fs.exists(kept.path)?
+        assert exists_kept
+        let raw_content: Vec<u8> = std.sys.Fs.read(kept.path)?
+        assert (std.bytes.to_str(raw_content.view_of()) ?? "") == "abc"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flash messages
+// ---------------------------------------------------------------------------
+
+pub fn pg_flash_set(mut c: vein.Context) {
+    c.flash_redirect(303u16, "/next", "success", "Saved")
+}
+
+pub fn pg_flash_two(mut c: vein.Context) {
+    c.flash("info", "First")
+    c.flash("warning", "Second note")
+    c.string(200u16, "queued")
+}
+
+pub fn pg_flash_take(mut c: vein.Context) {
+    let msgs: Vec<vein.FlashMessage> = c.take_flash()
+    let out: str = ""
+    for m in msgs { out.push("${m.kind}:${m.message};") }
+    c.string(200u16, out)
+}
+
+pub fn pg_flash_probe(mut c: vein.Context) {
+    c.string(200u16, if c.has_flash() { "has" } else { "none" })
+}
+
+priv fn pg_set_cookie_value(r: vein.TestResponse, name: str) -> str {
+    for pair in r.headers {
+        if pair.0.eq_ignore_ascii_case("Set-Cookie") && pair.1.starts_with("${name}=") {
+            let semi: u64 = pair.1.find(";") ?? pair.1.len()
+            return pair.1[..semi].clone()
+        }
+    }
+    ""
+}
+
+priv fn pg_has_set_cookie_delete(r: vein.TestResponse, name: str) -> bool {
+    for pair in r.headers {
+        if pair.0.eq_ignore_ascii_case("Set-Cookie") && pair.1.starts_with("${name}=") && pair.1.contains("Max-Age=0") {
+            return true
+        }
+    }
+    false
+}
+
+test "flash middleware writes queued messages to a cookie and take_flash clears them" {
+    let e = vein.new()
+    e.flash()
+    e.get("/set", pg_flash_set)
+    e.get("/two", pg_flash_two)
+    e.get("/take", pg_flash_take)
+    e.get("/probe", pg_flash_probe)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/probe").text() == "none"
+        let r = vein.get("/set")
+        assert r.status == 303
+        assert r.header("Location") == .Some("/next")
+        let cookie: str = pg_set_cookie_value(r, "vein_flash")
+        assert cookie.starts_with("vein_flash=")
+        assert cookie.len() > "vein_flash=".len()
+
+        let take = vein.request("GET", "/take", headers: "Cookie: $cookie")
+        assert take.status == 200
+        assert take.text() == "success:Saved;"
+        assert pg_has_set_cookie_delete(take, "vein_flash")
+
+        // Two messages and a non-redirect response.
+        let r2 = vein.get("/two")
+        let cookie2: str = pg_set_cookie_value(r2, "vein_flash")
+        assert cookie2.len() > "vein_flash=".len()
+        let probe = vein.request("GET", "/probe", headers: "Cookie: $cookie2")
+        assert probe.text() == "has"
+        let take2 = vein.request("GET", "/take", headers: "Cookie: $cookie2")
+        assert take2.text() == "info:First;warning:Second note;"
+
+        // A malformed flash cookie is ignored, not fatal.
+        let broken = vein.request("GET", "/take", headers: "Cookie: vein_flash=not%20json")
+        assert broken.status == 200
+        assert broken.text() == ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Static file extras: SPA fallback, precompressed siblings, directory listing
+// ---------------------------------------------------------------------------
+
+test "static_dir_with serves precompressed siblings, SPA fallback and directory listings" {
+    let e = vein.new()
+    e.static_dir_with("/app", "/site", vein.StaticOptions {
+        directory_listing: true,
+        spa_fallback: "index.html",
+        precompressed: true,
+    })
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        std.sys.Fs.make_dir_all("/site/docs")?
+        std.sys.write_text("/site/index.html", "<html>spa shell</html>")?
+        std.sys.write_text("/site/app.js", "console.log(1)")?
+        std.sys.write_text("/site/app.js.gz", "GZDATA")?
+        std.sys.write_text("/site/app.js.br", "BRDATA")?
+        std.sys.write_text("/site/docs/a.txt", "A")?
+        std.sys.write_text("/site/docs/b.txt", "B")?
+
+        let plain = vein.get("/app/app.js")
+        assert plain.status == 200
+        assert plain.text() == "console.log(1)"
+        assert plain.header("Content-Encoding") == .None
+
+        let gz = vein.request("GET", "/app/app.js", headers: "Accept-Encoding: gzip")
+        assert gz.status == 200
+        assert gz.header("Content-Encoding") == .Some("gzip")
+        assert gz.header("Content-Type") == .Some("text/javascript; charset=utf-8")
+        assert gz.text() == "GZDATA"
+
+        let br = vein.request("GET", "/app/app.js", headers: "Accept-Encoding: br, gzip;q=0.5")
+        assert br.status == 200
+        assert br.header("Content-Encoding") == .Some("br")
+        assert br.text() == "BRDATA"
+
+        // gzip refused explicitly, br still acceptable -> br sibling.
+        let gz_off = vein.request("GET", "/app/app.js", headers: "Accept-Encoding: gzip;q=0, br")
+        assert gz_off.header("Content-Encoding") == .Some("br")
+
+        // Missing path falls back to the SPA shell.
+        let spa = vein.get("/app/dashboard/settings")
+        assert spa.status == 200
+        assert spa.text() == "<html>spa shell</html>"
+
+        // Directory without an index file answers an HTML listing with relative links.
+        let list = vein.get("/app/docs/")
+        assert list.status == 200
+        assert list.header("Content-Type") == .Some("text/html; charset=utf-8")
+        assert list.text().contains("a.txt")
+        assert list.text().contains("b.txt")
+        assert list.text().contains("href=\"a.txt\"")
+        assert list.text().contains("href=\"../\"")
+    }
+}
+
+test "static_dir_with without fallback or listing still answers 404 for directories" {
+    let e = vein.new()
+    e.static_dir_with("/app", "/site", vein.StaticOptions {
+        directory_listing: false,
+        spa_fallback: "",
+        precompressed: false,
+    })
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        std.sys.Fs.make_dir_all("/site/docs")?
+        std.sys.write_text("/site/docs/a.txt", "A")?
+        std.sys.write_text("/site/app.js", "console.log(1)")?
+        std.sys.write_text("/site/app.js.gz", "GZDATA")?
+        let plain = vein.request("GET", "/app/app.js", headers: "Accept-Encoding: gzip")
+        assert plain.status == 200
+        assert plain.header("Content-Encoding") == .None
+        assert plain.text() == "console.log(1)"
+        let list = vein.get("/app/docs/")
+        assert list.status == 404
+        let missing = vein.get("/app/nope")
+        assert missing.status == 404
+    }
+}

@@ -9,10 +9,16 @@
 ///     }
 ///
 /// Attributes: `required` (non-empty `str`, non-empty `Vec`, `Some` for `Option<T>`, non-zero for
-/// numbers), `min` / `max` (numeric range; `0` leaves that bound unset), `min_len` / `max_len`
-/// (length range for `str`, `Vec<T>` and `Option` of them; `0` leaves that bound unset). Fields
-/// without attributes are not checked. Defaults declared on fields (for example `= 18u64` or
-/// `.None`) are already applied by `std.Json` / `http.Query` binding before `validate` runs.
+/// numbers), `min` / `max` (numeric range; `0` leaves that bound unset), `min_len` / `max_len` /
+/// `length` (length range or exact length for `str`, `Vec<T>` and `Option` of them; `0` leaves a
+/// bound unset), text rules (`oneof`, `email`, `url`, `http_url`, `regex`, `prefix`, `suffix`,
+/// `contains`), string formats (`uuid`, `uuid_version`, `guid`, `hostname`, `ipv4`, `ipv6`, `ip`,
+/// `cidrv4`, `cidrv6`, `cidr`, `mac`, `base64`, `base64url`, `hex`, `e164`, `iso_date`, `iso_time`,
+/// `iso_datetime`, `credit_card`, `iban`, `jwt`, `hash`, `uppercase`, `lowercase`), numeric rules
+/// (`multiple_of`, `positive`, `nonnegative`, `negative`, `nonpositive`), collection `unique`,
+/// `eq_field` / `ne_field`, `nested`, `custom` (the field type's `FieldRule` impl) and `message`.
+/// Fields without attributes are not checked. Defaults declared on fields (for example `= 18u64`
+/// or `.None`) are already applied by `std.Json` / `http.Query` binding before `validate` runs.
 namespace vein
 
 /// One failed validation rule.
@@ -248,8 +254,324 @@ pub fn validate_field_len<T: FieldCheck>(value: T, min: u64, max: u64) -> bool {
     FieldCheck.fc_len(value, min, max)
 }
 
+/// String checks used by validation rules on `str` and `Option<str>` fields.
+pub trait FieldText {
+    /// Whether the value is one of the comma-separated items in `list`.
+    fn ft_oneof(value: Self, list: str) -> bool;
+    /// Whether the value is a simple valid email address.
+    fn ft_email(value: Self) -> bool;
+    /// Whether the value starts with `http://` or `https://` and has a host part.
+    fn ft_url(value: Self) -> bool;
+    /// Whether the value matches the regular expression `pattern`.
+    fn ft_regex(value: Self, pattern: str) -> bool;
+    /// Whether the value starts with `prefix`.
+    fn ft_prefix(value: Self, prefix: str) -> bool;
+    /// Whether the value ends with `suffix`.
+    fn ft_suffix(value: Self, suffix: str) -> bool;
+    /// Whether the value contains `needle`.
+    fn ft_contains(value: Self, needle: str) -> bool;
+    /// Whether the value passes a named format rule (see `validate_text_format`).
+    fn ft_rule(value: Self, rule: str, arg: str) -> bool;
+}
+
+impl FieldText for str {
+    fn ft_oneof(value: str, list: str) -> bool {
+        if list.len() == 0u64 { return true }
+        for part in list.split(",") {
+            let p: str = part.trim()
+            if p.len() > 0u64 && p == value { return true }
+        }
+        false
+    }
+    fn ft_email(value: str) -> bool {
+        is_valid_email(value)
+    }
+    fn ft_url(value: str) -> bool {
+        if value.contains(" ") { return false }
+        let rest: str = if value.starts_with("https://") {
+            value[8u64..].clone()
+        } else if value.starts_with("http://") {
+            value[7u64..].clone()
+        } else {
+            return false
+        }
+        let host: str = match try rest.find("/") {
+            .Ok(at) => {
+                if at == 0u64 { return false }
+                rest[..at].clone()
+            },
+            .Err(_) => rest.clone(),
+        }
+        let host_only: str = match try host.find(":") {
+            .Ok(at) => {
+                if at == 0u64 { return false }
+                host[..at].clone()
+            },
+            .Err(_) => host.clone(),
+        }
+        host_only.len() > 0u64
+    }
+    fn ft_regex(value: str, pattern: str) -> bool {
+        if pattern.len() == 0u64 { return true }
+        match try regex.Matcher.compile(pattern, regex.CompileOptions {}) {
+            .Ok(m) => m.matches(value),
+            .Err(_) => false,
+        }
+    }
+    fn ft_prefix(value: str, prefix: str) -> bool { value.starts_with(prefix) }
+    fn ft_suffix(value: str, suffix: str) -> bool { value.ends_with(suffix) }
+    fn ft_contains(value: str, needle: str) -> bool { needle.len() == 0u64 || value.contains(needle) }
+    fn ft_rule(value: str, rule: str, arg: str) -> bool { validate_text_format(value, rule, arg) }
+}
+
+impl FieldText for Option<str> {
+    fn ft_oneof(value: Option<str>, list: str) -> bool {
+        match value { .Some(v) => v.ft_oneof(list), .None => true }
+    }
+    fn ft_email(value: Option<str>) -> bool {
+        match value { .Some(v) => v.ft_email(), .None => true }
+    }
+    fn ft_url(value: Option<str>) -> bool {
+        match value { .Some(v) => v.ft_url(), .None => true }
+    }
+    fn ft_regex(value: Option<str>, pattern: str) -> bool {
+        match value { .Some(v) => v.ft_regex(pattern), .None => true }
+    }
+    fn ft_prefix(value: Option<str>, prefix: str) -> bool {
+        match value { .Some(v) => v.ft_prefix(prefix), .None => true }
+    }
+    fn ft_suffix(value: Option<str>, suffix: str) -> bool {
+        match value { .Some(v) => v.ft_suffix(suffix), .None => true }
+    }
+    fn ft_contains(value: Option<str>, needle: str) -> bool {
+        match value { .Some(v) => v.ft_contains(needle), .None => true }
+    }
+    fn ft_rule(value: Option<str>, rule: str, arg: str) -> bool {
+        match value { .Some(v) => validate_text_format(v, rule, arg), .None => true }
+    }
+}
+/// Generated-code wrappers for [[FieldText]] rules.
+pub fn validate_text_oneof<T: FieldText>(value: T, list: str) -> bool { value.ft_oneof(list) }
+/// Generated-code wrapper for the email rule.
+pub fn validate_text_email<T: FieldText>(value: T) -> bool { value.ft_email() }
+/// Generated-code wrapper for the URL rule.
+pub fn validate_text_url<T: FieldText>(value: T) -> bool { value.ft_url() }
+/// Generated-code wrapper for the regex rule.
+pub fn validate_text_regex<T: FieldText>(value: T, pattern: str) -> bool { value.ft_regex(pattern) }
+/// Generated-code wrapper for the prefix rule.
+pub fn validate_text_prefix<T: FieldText>(value: T, prefix: str) -> bool { value.ft_prefix(prefix) }
+/// Generated-code wrapper for the suffix rule.
+pub fn validate_text_suffix<T: FieldText>(value: T, suffix: str) -> bool { value.ft_suffix(suffix) }
+/// Generated-code wrapper for the contains rule.
+pub fn validate_text_contains<T: FieldText>(value: T, needle: str) -> bool { value.ft_contains(needle) }
+/// Generated-code wrapper for named text format rules.
+pub fn validate_text_rule<T: FieldText>(value: T, rule: str, arg: str) -> bool { value.ft_rule(rule, arg) }
+
+/// Numeric checks used by validation rules on numeric fields and `Option` of numeric fields.
+pub trait FieldNumber {
+    /// Whether `value` is an exact multiple of `step` (a non-positive step never fails).
+    fn fn_multiple_of(value: Self, step: i64) -> bool;
+    /// Sign check: `1` positive, `2` non-negative, `3` negative, `4` non-positive.
+    fn fn_sign(value: Self, kind: i64) -> bool;
+}
+
+priv fn vf_unsigned_sign(value: u64, kind: i64) -> bool {
+    if kind == 1i64 { value > 0u64 } else if kind == 2i64 { true } else if kind == 3i64 { false } else if kind == 4i64 { value == 0u64 } else { true }
+}
+
+priv fn vf_signed_sign(value: i64, kind: i64) -> bool {
+    if kind == 1i64 {
+        value > 0i64
+    } else if kind == 2i64 {
+        value >= 0i64
+    } else if kind == 3i64 {
+        value < 0i64
+    } else if kind == 4i64 {
+        value <= 0i64
+    } else {
+        true
+    }
+}
+
+priv fn vf_float_sign(value: f64, kind: i64) -> bool {
+    if kind == 1i64 {
+        value > 0.0
+    } else if kind == 2i64 {
+        value >= 0.0
+    } else if kind == 3i64 {
+        value < 0.0
+    } else if kind == 4i64 {
+        value <= 0.0
+    } else {
+        true
+    }
+}
+
+impl FieldNumber for u8 {
+    fn fn_multiple_of(value: Self, step: i64) -> bool {
+        if step <= 0i64 { return true }
+        value.to_u64() % step.to_u64() == 0u64
+    }
+    fn fn_sign(value: Self, kind: i64) -> bool { vf_unsigned_sign(value.to_u64(), kind) }
+}
+
+impl FieldNumber for u16 {
+    fn fn_multiple_of(value: Self, step: i64) -> bool {
+        if step <= 0i64 { return true }
+        value.to_u64() % step.to_u64() == 0u64
+    }
+    fn fn_sign(value: Self, kind: i64) -> bool { vf_unsigned_sign(value.to_u64(), kind) }
+}
+
+impl FieldNumber for u32 {
+    fn fn_multiple_of(value: Self, step: i64) -> bool {
+        if step <= 0i64 { return true }
+        value.to_u64() % step.to_u64() == 0u64
+    }
+    fn fn_sign(value: Self, kind: i64) -> bool { vf_unsigned_sign(value.to_u64(), kind) }
+}
+
+impl FieldNumber for u64 {
+    fn fn_multiple_of(value: Self, step: i64) -> bool {
+        if step <= 0i64 { return true }
+        value % step.to_u64() == 0u64
+    }
+    fn fn_sign(value: Self, kind: i64) -> bool { vf_unsigned_sign(value, kind) }
+}
+
+impl FieldNumber for i8 {
+    fn fn_multiple_of(value: Self, step: i64) -> bool {
+        if step <= 0i64 { return true }
+        value.to_i64() % step == 0i64
+    }
+    fn fn_sign(value: Self, kind: i64) -> bool { vf_signed_sign(value.to_i64(), kind) }
+}
+
+impl FieldNumber for i16 {
+    fn fn_multiple_of(value: Self, step: i64) -> bool {
+        if step <= 0i64 { return true }
+        value.to_i64() % step == 0i64
+    }
+    fn fn_sign(value: Self, kind: i64) -> bool { vf_signed_sign(value.to_i64(), kind) }
+}
+
+impl FieldNumber for i32 {
+    fn fn_multiple_of(value: Self, step: i64) -> bool {
+        if step <= 0i64 { return true }
+        value.to_i64() % step == 0i64
+    }
+    fn fn_sign(value: Self, kind: i64) -> bool { vf_signed_sign(value.to_i64(), kind) }
+}
+
+impl FieldNumber for i64 {
+    fn fn_multiple_of(value: Self, step: i64) -> bool {
+        if step <= 0i64 { return true }
+        value % step == 0i64
+    }
+    fn fn_sign(value: Self, kind: i64) -> bool { vf_signed_sign(value, kind) }
+}
+
+impl FieldNumber for f32 {
+    fn fn_multiple_of(value: Self, step: i64) -> bool {
+        if step <= 0i64 { return true }
+        let q: f64 = value.to_f64() / step.to_f64()
+        q == std.f64.trunc(q)
+    }
+    fn fn_sign(value: Self, kind: i64) -> bool { vf_float_sign(value.to_f64(), kind) }
+}
+
+impl FieldNumber for f64 {
+    fn fn_multiple_of(value: Self, step: i64) -> bool {
+        if step <= 0i64 { return true }
+        let q: f64 = value / step.to_f64()
+        q == std.f64.trunc(q)
+    }
+    fn fn_sign(value: Self, kind: i64) -> bool { vf_float_sign(value, kind) }
+}
+
+impl<T: FieldNumber> FieldNumber for Option<T> {
+    fn fn_multiple_of(value: Self, step: i64) -> bool {
+        match value { .Some(v) => T.fn_multiple_of(v, step), .None => true }
+    }
+    fn fn_sign(value: Self, kind: i64) -> bool {
+        match value { .Some(v) => T.fn_sign(v, kind), .None => true }
+    }
+}
+
+/// Generated-code wrapper for the multiple_of rule.
+pub fn validate_field_multiple_of<T: FieldNumber>(value: T, step: i64) -> bool { value.fn_multiple_of(step) }
+/// Generated-code wrapper for positive / nonnegative / negative / nonpositive rules.
+pub fn validate_field_sign<T: FieldNumber>(value: T, kind: i64) -> bool { value.fn_sign(kind) }
+
+/// Element uniqueness check used by validation rules on `Vec` fields.
+pub trait FieldUnique {
+    /// Whether every element occurs at most once.
+    fn fu_unique(value: Self) -> bool;
+}
+
+impl<T: std.Eq> FieldUnique for Vec<T> {
+    fn fu_unique(value: Self) -> bool {
+        for i in 0..value.len() {
+            for j in i + 1u64..value.len() {
+                if value[i] == value[j] { return false }
+            }
+        }
+        true
+    }
+}
+
+impl<T: FieldUnique> FieldUnique for Option<T> {
+    fn fu_unique(value: Self) -> bool {
+        match value { .Some(v) => T.fu_unique(v), .None => true }
+    }
+}
+
+/// Generated-code wrapper for the unique rule.
+pub fn validate_field_unique<T: FieldUnique>(value: T) -> bool { value.fu_unique() }
+
+/// Per-type custom validation rule used by the `custom` validation attribute. Implement this for
+/// a newtype to attach arbitrary validation logic to a field.
+pub trait FieldRule {
+    /// Whether the value is acceptable.
+    fn fr_check(value: Self) -> bool;
+}
+
+impl<T: FieldRule> FieldRule for Option<T> {
+    fn fr_check(value: Self) -> bool {
+        match value { .Some(v) => T.fr_check(v), .None => true }
+    }
+}
+
+/// Generated-code wrapper for the custom rule.
+pub fn validate_field_custom<T: FieldRule>(value: T) -> bool { value.fr_check() }
+
+/// Equality check for `eq_field` / `ne_field` validation rules.
+pub fn validate_field_eq<T: std.Eq>(a: T, b: T) -> bool { a == b }
+/// Inequality check for `ne_field` validation rules.
+pub fn validate_field_ne<T: std.Eq>(a: T, b: T) -> bool { a != b }
+/// Whether an optional nested field is present.
+pub fn validate_option_present<T>(value: Option<T>) -> bool {
+    match value { .Some(_) => true, .None => false }
+}
+/// Validates a nested `Validate` struct field.
+pub fn validate_nested_direct<T: Validate>(value: T) -> Vec<FieldError> { value.validate() }
+/// Validates an optional nested `Validate` struct field.
+pub fn validate_nested_opt<T: Validate>(value: Option<T>) -> Vec<FieldError> {
+    match value {
+        .Some(v) => v.validate(),
+        .None => [],
+    }
+}
+/// Appends nested field errors to `errs`, prefixing each field with `prefix.`.
+pub fn validate_append_nested(errs: Vec<FieldError>, prefix: str, sub: Vec<FieldError>) -> Vec<FieldError> {
+    let out: Vec<FieldError> = errs.clone()
+    for e in sub {
+        out.push(FieldError { field: "${prefix}.${e.field}", message: e.message.clone() })
+    }
+    out
+}
+
 /// Attribute keys accepted inside `@vein.Validate(...)` on struct fields.
-@derive(Copy)
 pub struct Validate.Attrs {
     /// Must be present and non-empty (non-zero for numbers, `Some` for options).
     pub required: bool = false,
@@ -261,6 +583,94 @@ pub struct Validate.Attrs {
     pub min_len: i64 = 0i64,
     /// Maximum length for strings / lists (`0` leaves it unset).
     pub max_len: i64 = 0i64,
+    /// Text rule: comma-separated allowed values.
+    pub oneof: str = "",
+    /// Text rule: simple email address check.
+    pub email: bool = false,
+    /// Text rule: `http://` or `https://` URL check.
+    pub url: bool = false,
+    /// Text rule: regular expression full-match check.
+    pub regex: str = "",
+    /// Text rule: value must start with this prefix.
+    pub prefix: str = "",
+    /// Text rule: value must end with this suffix.
+    pub suffix: str = "",
+    /// Text rule: value must contain this substring.
+    pub contains: str = "",
+    /// Rule: value must equal another field of the same struct.
+    pub eq_field: str = "",
+    /// Rule: value must differ from another field of the same struct.
+    pub ne_field: str = "",
+    /// Validate a nested struct field (or `Option` of one) with its own `Validate` impl.
+    pub nested: bool = false,
+    /// Custom message used for every rule on this field instead of the default text.
+    pub message: str = "",
+    /// Exact length for strings, lists and `Option` of them (`0` leaves it unset).
+    pub length: i64 = 0i64,
+    /// Text rule: RFC 4122 / 9562 UUID (version 1 to 8, RFC variant).
+    pub uuid: bool = false,
+    /// Text rule: UUID of one version (`1` to `8`; `0` accepts any version).
+    pub uuid_version: i64 = 0i64,
+    /// Text rule: UUID layout (8-4-4-4-12 hex) without version or variant checks.
+    pub guid: bool = false,
+    /// Text rule: RFC 1123 hostname.
+    pub hostname: bool = false,
+    /// Text rule: `http://` or `https://` URL with a dotted domain host.
+    pub http_url: bool = false,
+    /// Text rule: dotted-quad IPv4 address.
+    pub ipv4: bool = false,
+    /// Text rule: IPv6 address (compressed or full, optional IPv4 tail).
+    pub ipv6: bool = false,
+    /// Text rule: IPv4 or IPv6 address.
+    pub ip: bool = false,
+    /// Text rule: IPv4 CIDR block.
+    pub cidrv4: bool = false,
+    /// Text rule: IPv6 CIDR block.
+    pub cidrv6: bool = false,
+    /// Text rule: IPv4 or IPv6 CIDR block.
+    pub cidr: bool = false,
+    /// Text rule: colon-delimited MAC address.
+    pub mac: bool = false,
+    /// Text rule: canonical padded base64.
+    pub base64: bool = false,
+    /// Text rule: unpadded base64url.
+    pub base64url: bool = false,
+    /// Text rule: non-empty hexadecimal string.
+    pub hex: bool = false,
+    /// Text rule: E.164 phone number.
+    pub e164: bool = false,
+    /// Text rule: ISO date (`YYYY-MM-DD`).
+    pub iso_date: bool = false,
+    /// Text rule: ISO time (`HH:MM[:SS[.fraction]]`).
+    pub iso_time: bool = false,
+    /// Text rule: RFC 3339 datetime with a `Z` or numeric offset.
+    pub iso_datetime: bool = false,
+    /// Text rule: credit card number (12 to 19 digits, Luhn checksum).
+    pub credit_card: bool = false,
+    /// Text rule: electronic IBAN with a valid mod-97 checksum.
+    pub iban: bool = false,
+    /// Text rule: compact JWT (three base64url segments with a JSON header).
+    pub jwt: bool = false,
+    /// Text rule: hexadecimal digest of `md5`, `sha1`, `sha256`, `sha384` or `sha512`.
+    pub hash: str = "",
+    /// Text rule: no lowercase ASCII letters.
+    pub uppercase: bool = false,
+    /// Text rule: no uppercase ASCII letters.
+    pub lowercase: bool = false,
+    /// Numeric rule: value must be an exact multiple of this step (`0` leaves it unset).
+    pub multiple_of: i64 = 0i64,
+    /// Numeric rule: value must be greater than zero.
+    pub positive: bool = false,
+    /// Numeric rule: value must be zero or greater.
+    pub nonnegative: bool = false,
+    /// Numeric rule: value must be less than zero.
+    pub negative: bool = false,
+    /// Numeric rule: value must be zero or less.
+    pub nonpositive: bool = false,
+    /// Collection rule: every element of a `Vec` field must be unique.
+    pub unique: bool = false,
+    /// Rule: call the field type's own `FieldRule` implementation.
+    pub custom: bool = false,
 }
 
 /// Struct validation derived from field attributes (`@derive(vein.Validate)`).
@@ -284,6 +694,24 @@ pub struct Validate.Attrs {
         validate_field_required,
         validate_field_range,
         validate_field_len,
+        validate_text_oneof,
+        validate_text_email,
+        validate_text_url,
+        validate_text_regex,
+        validate_text_prefix,
+        validate_text_suffix,
+        validate_text_contains,
+        validate_text_rule,
+        validate_field_multiple_of,
+        validate_field_sign,
+        validate_field_unique,
+        validate_field_custom,
+        validate_field_eq,
+        validate_field_ne,
+        validate_option_present,
+        validate_nested_direct,
+        validate_nested_opt,
+        validate_append_nested,
     ],
 )
 pub trait Validate {
@@ -298,6 +726,54 @@ pub fn Validate.errors_of<T: Validate>(value: T) -> Vec<FieldError> {
 
 priv fn v_refuse(field: str, reason: str) -> std.meta.Refused {
     std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+/// Whether `ty` is `str` or `Option<str>`.
+priv fn v_is_text_ty(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    let base: std.meta.Ty = match std.meta.instance_item(s, ty, "std.Option") {
+        .Some(inner) => inner,
+        .None => ty,
+    }
+    if base.id >= s.types.len() { return false }
+    match s.types[base.id] {
+        std.meta.TyNode.Str => true,
+        _ => false,
+    }
+}
+
+/// Nested kind for a `nested: true` field: 0 direct struct, 1 Option<struct>, 2 unsupported.
+priv fn v_nested_kind(s: std.meta.Schema, ty: std.meta.Ty) -> u8 {
+    let is_opt: bool = std.meta.instance_item(s, ty, "std.Option") is .Some(_)
+    let base: std.meta.Ty = match std.meta.instance_item(s, ty, "std.Option") {
+        .Some(inner) => inner,
+        .None => ty,
+    }
+    if base.id >= s.types.len() { return 2u8 }
+    match s.types[base.id] {
+        std.meta.TyNode.Named { def, .. } => match std.meta.def_info(s, def).shape {
+            std.meta.DefShape.Struct { linear: false, .. } => if is_opt { 1u8 } else { 0u8 },
+            _ => 2u8,
+        },
+        _ => 2u8,
+    }
+}
+
+/// Vec kind for a `unique: true` field: 0 `Vec<T>`, 1 `Option<Vec<T>>`, 2 unsupported.
+priv fn v_vec_kind(s: std.meta.Schema, ty: std.meta.Ty) -> u8 {
+    match std.meta.instance_item(s, ty, "std.Option") {
+        .Some(inner) => match std.meta.instance_item(s, inner, "std.Vec") {
+            .Some(_) => 1u8,
+            .None => 2u8,
+        },
+        .None => match std.meta.instance_item(s, ty, "std.Vec") {
+            .Some(_) => 0u8,
+            .None => 2u8,
+        },
+    }
+}
+
+priv fn v_msg(custom: str, default_text: str) -> str {
+    if custom.len() > 0u64 { custom.clone() } else { default_text.clone() }
 }
 
 priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
@@ -329,48 +805,348 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         let max: i64 = std.meta.attr_int(f.attrs, "max", 0i64)?
         let min_len: i64 = std.meta.attr_int(f.attrs, "min_len", 0i64)?
         let max_len: i64 = std.meta.attr_int(f.attrs, "max_len", 0i64)?
-        if min_len < 0i64 || max_len < 0i64 {
-            fail v_refuse(f.name, "`min_len` / `max_len` must not be negative")
+        let oneof: str = std.meta.attr_str(f.attrs, "oneof", "")?
+        let email: bool = std.meta.attr_bool(f.attrs, "email")?
+        let url_rule: bool = std.meta.attr_bool(f.attrs, "url")?
+        let regex_pat: str = std.meta.attr_str(f.attrs, "regex", "")?
+        let prefix: str = std.meta.attr_str(f.attrs, "prefix", "")?
+        let suffix: str = std.meta.attr_str(f.attrs, "suffix", "")?
+        let contains: str = std.meta.attr_str(f.attrs, "contains", "")?
+        let eq_field: str = std.meta.attr_str(f.attrs, "eq_field", "")?
+        let ne_field: str = std.meta.attr_str(f.attrs, "ne_field", "")?
+        let nested: bool = std.meta.attr_bool(f.attrs, "nested")?
+        let custom_msg: str = std.meta.attr_str(f.attrs, "message", "")?
+        let length: i64 = std.meta.attr_int(f.attrs, "length", 0i64)?
+        let uuid_rule: bool = std.meta.attr_bool(f.attrs, "uuid")?
+        let uuid_version: i64 = std.meta.attr_int(f.attrs, "uuid_version", 0i64)?
+        let guid_rule: bool = std.meta.attr_bool(f.attrs, "guid")?
+        let hostname_rule: bool = std.meta.attr_bool(f.attrs, "hostname")?
+        let http_url_rule: bool = std.meta.attr_bool(f.attrs, "http_url")?
+        let ipv4_rule: bool = std.meta.attr_bool(f.attrs, "ipv4")?
+        let ipv6_rule: bool = std.meta.attr_bool(f.attrs, "ipv6")?
+        let ip_rule: bool = std.meta.attr_bool(f.attrs, "ip")?
+        let cidrv4_rule: bool = std.meta.attr_bool(f.attrs, "cidrv4")?
+        let cidrv6_rule: bool = std.meta.attr_bool(f.attrs, "cidrv6")?
+        let cidr_rule: bool = std.meta.attr_bool(f.attrs, "cidr")?
+        let mac_rule: bool = std.meta.attr_bool(f.attrs, "mac")?
+        let base64_rule: bool = std.meta.attr_bool(f.attrs, "base64")?
+        let base64url_rule: bool = std.meta.attr_bool(f.attrs, "base64url")?
+        let hex_rule: bool = std.meta.attr_bool(f.attrs, "hex")?
+        let e164_rule: bool = std.meta.attr_bool(f.attrs, "e164")?
+        let iso_date_rule: bool = std.meta.attr_bool(f.attrs, "iso_date")?
+        let iso_time_rule: bool = std.meta.attr_bool(f.attrs, "iso_time")?
+        let iso_datetime_rule: bool = std.meta.attr_bool(f.attrs, "iso_datetime")?
+        let credit_card_rule: bool = std.meta.attr_bool(f.attrs, "credit_card")?
+        let iban_rule: bool = std.meta.attr_bool(f.attrs, "iban")?
+        let jwt_rule: bool = std.meta.attr_bool(f.attrs, "jwt")?
+        let hash_algo: str = std.meta.attr_str(f.attrs, "hash", "")?
+        let uppercase_rule: bool = std.meta.attr_bool(f.attrs, "uppercase")?
+        let lowercase_rule: bool = std.meta.attr_bool(f.attrs, "lowercase")?
+        let multiple_of: i64 = std.meta.attr_int(f.attrs, "multiple_of", 0i64)?
+        let positive_rule: bool = std.meta.attr_bool(f.attrs, "positive")?
+        let nonnegative_rule: bool = std.meta.attr_bool(f.attrs, "nonnegative")?
+        let negative_rule: bool = std.meta.attr_bool(f.attrs, "negative")?
+        let nonpositive_rule: bool = std.meta.attr_bool(f.attrs, "nonpositive")?
+        let unique_rule: bool = std.meta.attr_bool(f.attrs, "unique")?
+        let custom_rule: bool = std.meta.attr_bool(f.attrs, "custom")?
+        let text_format_rules: Vec<(str, str, str)> = []
+        if uuid_version != 0i64 {
+            if uuid_version < 1i64 || uuid_version > 8i64 {
+                fail v_refuse(f.name, "`uuid_version` must be 1 to 8 or 0")
+            }
+            let ver_s: str = ""
+            ver_s.push_u64(uuid_version.to_u64())
+            text_format_rules.push(("uuid", ver_s, "is not a valid UUID"))
+        } else if uuid_rule {
+            text_format_rules.push(("uuid", "0", "is not a valid UUID"))
         }
+        if guid_rule { text_format_rules.push(("guid", "", "is not a valid GUID")) }
+        if hostname_rule { text_format_rules.push(("hostname", "", "is not a valid hostname")) }
+        if http_url_rule { text_format_rules.push(("http_url", "", "is not a valid http URL")) }
+        if ipv4_rule { text_format_rules.push(("ipv4", "", "is not a valid IPv4 address")) }
+        if ipv6_rule { text_format_rules.push(("ipv6", "", "is not a valid IPv6 address")) }
+        if ip_rule { text_format_rules.push(("ip", "", "is not a valid IP address")) }
+        if cidrv4_rule { text_format_rules.push(("cidrv4", "", "is not a valid IPv4 CIDR block")) }
+        if cidrv6_rule { text_format_rules.push(("cidrv6", "", "is not a valid IPv6 CIDR block")) }
+        if cidr_rule { text_format_rules.push(("cidr", "", "is not a valid CIDR block")) }
+        if mac_rule { text_format_rules.push(("mac", "", "is not a valid MAC address")) }
+        if base64_rule { text_format_rules.push(("base64", "", "is not valid base64")) }
+        if base64url_rule { text_format_rules.push(("base64url", "", "is not valid base64url")) }
+        if hex_rule { text_format_rules.push(("hex", "", "is not valid hex")) }
+        if e164_rule { text_format_rules.push(("e164", "", "is not a valid E.164 phone number")) }
+        if iso_date_rule { text_format_rules.push(("iso_date", "", "is not a valid ISO date")) }
+        if iso_time_rule { text_format_rules.push(("iso_time", "", "is not a valid ISO time")) }
+        if iso_datetime_rule { text_format_rules.push(("iso_datetime", "", "is not a valid ISO datetime")) }
+        if credit_card_rule { text_format_rules.push(("credit_card", "", "is not a valid credit card number")) }
+        if iban_rule { text_format_rules.push(("iban", "", "is not a valid IBAN")) }
+        if jwt_rule { text_format_rules.push(("jwt", "", "is not a valid JWT")) }
+        if hash_algo.len() > 0u64 {
+            let algo_ok: bool = hash_algo == "md5" || hash_algo == "sha1" || hash_algo == "sha256" || hash_algo == "sha384" || hash_algo == "sha512"
+            if !algo_ok { fail v_refuse(f.name, "`hash` must be md5, sha1, sha256, sha384 or sha512") }
+            let hash_msg: str = "is not a valid ${hash_algo} hash"
+            text_format_rules.push(("hash", hash_algo.clone(), hash_msg))
+        }
+        if uppercase_rule { text_format_rules.push(("uppercase", "", "must be uppercase")) }
+        if lowercase_rule { text_format_rules.push(("lowercase", "", "must be lowercase")) }
+        let is_text: bool = v_is_text_ty(s, f.ty)
+        let has_text_rules: bool = oneof.len() > 0u64 || email || url_rule || regex_pat.len() > 0u64 || prefix.len() > 0u64 || suffix.len() > 0u64 || contains.len() > 0u64 || text_format_rules.len() > 0u64
+        if has_text_rules && !is_text {
+            fail v_refuse(f.name, "text rules (`oneof`, `email`, `url`, `regex`, `prefix`, `suffix`, `contains` and format rules) need a `str` or `Option<str>` field")
+        }
+        if min_len < 0i64 || max_len < 0i64 || length < 0i64 {
+            fail v_refuse(f.name, "`min_len` / `max_len` / `length` must not be negative")
+        }
+        if multiple_of < 0i64 {
+            fail v_refuse(f.name, "`multiple_of` must not be negative")
+        }
+        if unique_rule && v_vec_kind(s, f.ty) == 2u8 {
+            fail v_refuse(f.name, "`unique` needs a `Vec` field or `Option` of one")
+        }
+        let has_numeric_rules: bool = multiple_of != 0i64 || positive_rule || nonnegative_rule || negative_rule || nonpositive_rule
         if max != 0i64 && min != 0i64 && min > max {
             fail v_refuse(f.name, "`min` is greater than `max`")
         }
         if max_len != 0i64 && min_len != 0i64 && min_len > max_len {
             fail v_refuse(f.name, "`min_len` is greater than `max_len`")
         }
-        if !required && min == 0i64 && max == 0i64 && min_len == 0i64 && max_len == 0i64 {
+        let nested_kind: u8 = if nested { v_nested_kind(s, f.ty) } else { 0u8 }
+        if nested && nested_kind == 2u8 {
+            fail v_refuse(f.name, "`nested` needs a non-linear struct field or `Option` of one")
+        }
+        if nested && (min != 0i64 || max != 0i64 || min_len != 0i64 || max_len != 0i64 || length != 0i64 || has_text_rules || has_numeric_rules || unique_rule) {
+            fail v_refuse(f.name, "range, length, format and element rules do not apply to `nested` fields; put them on the nested struct")
+        }
+        if !required && !has_text_rules && !nested && !has_numeric_rules && !unique_rule && !custom_rule && min == 0i64 && max == 0i64 && min_len == 0i64 && max_len == 0i64 && length == 0i64 && eq_field.len() == 0u64 && ne_field.len() == 0u64 {
             continue
         }
         active_fields += 1u64
         let f_expr: std.meta.Expr = std.meta.field_expr(mut b, self_expr, f.name)
         let f_lit: std.meta.Expr = std.meta.str_lit(mut b, f.name)
         if required {
-            let msg: std.meta.Expr = std.meta.str_lit(mut b, "is required")
-            let step: std.meta.Expr = quote {
-                if !vein.validate_field_required($f_expr) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg)
+            if nested {
+                if nested_kind == 1u8 {
+                    let msg_req: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is required"))
+                    let step: std.meta.Expr = quote {
+                        if !vein.validate_option_present($f_expr) {
+                            $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_req)
+                        }
+                    }
+                    steps.push(std.meta.Step.Do { expr: step })
                 }
+            } else {
+                let msg_req: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is required"))
+                let step: std.meta.Expr = quote {
+                    if !vein.validate_field_required($f_expr) {
+                        $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_req)
+                    }
+                }
+                steps.push(std.meta.Step.Do { expr: step })
             }
-            steps.push(std.meta.Step.Do { expr: step })
         }
-        if min != 0i64 || max != 0i64 {
+        if !nested && (min != 0i64 || max != 0i64) {
             let min_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: min })
             let max_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: max })
-            let msg: std.meta.Expr = std.meta.str_lit(mut b, "is out of range")
+            let msg_range: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is out of range"))
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_range($f_expr, $min_e, $max_e) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg)
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_range)
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
         }
-        if min_len != 0i64 || max_len != 0i64 {
+        if !nested && (min_len != 0i64 || max_len != 0i64) {
             let min_l: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: min_len.to_u64() })
             let max_l: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: max_len.to_u64() })
-            let msg: std.meta.Expr = std.meta.str_lit(mut b, "length is out of range")
+            let msg_len: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "length is out of range"))
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_len($f_expr, $min_l, $max_l) {
-                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg)
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_len)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if !nested && length != 0i64 {
+            let len_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: length.to_u64() })
+            let msg_exact: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "length is invalid"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_len($f_expr, $len_e, $len_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_exact)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if !nested && multiple_of != 0i64 {
+            let step_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: multiple_of })
+            let msg_mult: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is not a multiple of the required step"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_multiple_of($f_expr, $step_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_mult)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if !nested && positive_rule {
+            let kind_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: 1i64 })
+            let msg_pos: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must be positive"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_sign($f_expr, $kind_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_pos)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if !nested && nonnegative_rule {
+            let kind_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: 2i64 })
+            let msg_pos: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must be zero or greater"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_sign($f_expr, $kind_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_pos)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if !nested && negative_rule {
+            let kind_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: 3i64 })
+            let msg_pos: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must be negative"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_sign($f_expr, $kind_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_pos)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if !nested && nonpositive_rule {
+            let kind_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: 4i64 })
+            let msg_pos: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must be zero or less"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_sign($f_expr, $kind_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_pos)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if nested {
+            let nested_step: std.meta.Expr = if nested_kind == 0u8 {
+                quote { $errs_expr = vein.validate_append_nested($errs_expr, $f_lit, vein.validate_nested_direct($f_expr)) }
+            } else {
+                quote { $errs_expr = vein.validate_append_nested($errs_expr, $f_lit, vein.validate_nested_opt($f_expr)) }
+            }
+            steps.push(std.meta.Step.Do { expr: nested_step })
+        }
+        if oneof.len() > 0u64 {
+            let list_e: std.meta.Expr = std.meta.str_lit(mut b, oneof)
+            let msg_one: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must be one of the allowed values"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_text_oneof($f_expr, $list_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_one)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if email {
+            let msg_email: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is not a valid email address"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_text_email($f_expr) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_email)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if url_rule {
+            let msg_url: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is not a valid URL"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_text_url($f_expr) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_url)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if regex_pat.len() > 0u64 {
+            let pat_e: std.meta.Expr = std.meta.str_lit(mut b, regex_pat)
+            let msg_re: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "does not match the required pattern"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_text_regex($f_expr, $pat_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_re)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if prefix.len() > 0u64 {
+            let pref_e: std.meta.Expr = std.meta.str_lit(mut b, prefix)
+            let msg_pref: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must start with the required prefix"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_text_prefix($f_expr, $pref_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_pref)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if suffix.len() > 0u64 {
+            let suf_e: std.meta.Expr = std.meta.str_lit(mut b, suffix)
+            let msg_suf: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must end with the required suffix"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_text_suffix($f_expr, $suf_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_suf)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if contains.len() > 0u64 {
+            let needle_e: std.meta.Expr = std.meta.str_lit(mut b, contains)
+            let msg_con: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must contain the required text"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_text_contains($f_expr, $needle_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_con)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        for fri in 0..text_format_rules.len() {
+            let fr: (str, str, str) = text_format_rules[fri].clone()
+            let rule_e: std.meta.Expr = std.meta.str_lit(mut b, fr.0)
+            let arg_e: std.meta.Expr = std.meta.str_lit(mut b, fr.1)
+            let msg_fmt: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, fr.2))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_text_rule($f_expr, $rule_e, $arg_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_fmt)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if unique_rule {
+            let msg_uniq: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "contains duplicate values"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_unique($f_expr) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_uniq)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if custom_rule {
+            let msg_custom: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is invalid"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_custom($f_expr) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_custom)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if eq_field.len() > 0u64 {
+            let other: std.meta.Expr = std.meta.field_expr(mut b, self_expr, eq_field)
+            let msg_eq: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must equal the other field"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_eq($f_expr, $other) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_eq)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if ne_field.len() > 0u64 {
+            let other_ne: std.meta.Expr = std.meta.field_expr(mut b, self_expr, ne_field)
+            let msg_ne: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "must differ from the other field"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_ne($f_expr, $other_ne) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_ne)
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })

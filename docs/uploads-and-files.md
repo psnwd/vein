@@ -59,6 +59,24 @@ written in that batch is removed), or `500` `failed to save uploaded file`. This
 `Exchange.handle` (`BodyPlan.Spool` / `CompletedBody.Spooled` are reserved in this compiler),
 vein no longer copies whole parts but the initial socket read is still buffered by `pkg/http`.
 
+**Temporary uploads (`TempFile`).** For scratch uploads that should disappear automatically:
+
+```blood
+fn scratch(mut c: vein.Context) {
+    let .Some(file) = c.form_file("doc") else { c.string(400u16, "doc required"); return }
+    let tmp: vein.TempFile = c.save_temp_upload(move file, "tmp")
+    // tmp.path, tmp.filename, tmp.size; the server writes the file after the handler chain
+    c.json(201u16, tmp)
+}
+```
+
+`save_temp_upload(move file, dir = "vein-tmp")` queues the part for writing under `dir` (created
+recursively when missing) as `vein-<random>-<sanitized name>` and schedules it for deletion after
+the response is built. Call `c.keep_temp_file(tmp.path)` before returning to keep the file. The
+returned `TempFile { path, filename, size }` is JSON-serializable, so it can be echoed as
+metadata. Deletion is skipped for the file being served by that response and happens on both
+`VeinApp` and `VeinExchange`.
+
 ## Serving files from handlers (`c.file`)
 
 `c.file(path)` and `c.file_attachment(path, filename)` queue a file to be served

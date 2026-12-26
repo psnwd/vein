@@ -20,7 +20,7 @@ impl vein.FromRequestParts for BearerToken {
 }
 
 fn me(mut c: vein.Context) {
-    let .Some(auth) = c.extract::<BearerToken>() else { return }   // 401 + abort on rejection
+    let .Some(auth) = c.extract<BearerToken>() else { return }   // 401 + abort on rejection
     c.string(200u16, auth.token)
 }
 ```
@@ -30,11 +30,13 @@ fn me(mut c: vein.Context) {
   `.unprocessable`, `.internal`, `.new(status, msg)`, builders `.with_field`, `.with_fields`,
   `.with_header`). `c.reject(rej)` writes `status` with JSON (`{"error":"..."}`, plus
   `"fields":[...]` when present), applies headers, and aborts the chain. Error catchers still run.
-- `c.try_extract::<E>()` / `c.try_extract_body::<E>()` return `Result<E, Rejection>` without
-  touching the response; `c.extract::<E>()` / `c.extract_body::<E>()` write the rejection,
+- `c.try_extract<E>()` / `c.try_extract_body<E>()` return `Result<E, Rejection>` without
+  touching the response; `c.extract<E>()` / `c.extract_body<E>()` write the rejection,
   abort, and return `Option<E>`.
 - Built-in wrappers (all with a `pub value: T` field):
   - `vein.Json<T>`: JSON body (`@derive(std.Json)`), `extract_body`;
+  - `vein.JsonLines<T>`: NDJSON body, a `Vec<T>` decoded one JSON value per line,
+    `extract_body`;
   - `vein.Query<T>`: query string (`@derive(http.Query)`);
   - `vein.FormBody<T>`: urlencoded body (`@derive(http.Query)`), `extract_body`;
   - `vein.Uri<T>`: route parameters (`@derive(http.Query)`);
@@ -48,6 +50,24 @@ fn me(mut c: vein.Context) {
     `401` with a realm challenge), `vein.HostHeader`, `vein.AcceptHeader`,
     `vein.ContentTypeHeader` (base media type; `400` when missing). `vein.parse_basic_credentials(header)`
     parses a Basic header to `(user, password)` for custom middleware.
+- Composition:
+  - `Option<E>` wraps any parts or body extractor and turns a rejection into `.None` without
+    writing a response (`c.extract<Option<vein.BearerToken>>()`).
+  - `vein.Either<A, B>` is `.Left(A)` when `A` succeeds, otherwise `.Right(B)`, for parts or
+    bodies (`c.extract<vein.Either<vein.BearerToken, vein.BasicCredentials>>()`).
+  - Tuples `(A, B)` and `(A, B, C)` implement both traits when their members do, so several
+    guards can be read in one call (`c.extract<(vein.BearerToken, vein.Query<Page>)>()`).
+  - `vein.WithRejection<E, M>` wraps a parts or body extractor and maps its rejection through
+    `M: vein.RejectionMap` (`fn map_rejection(rej: vein.Rejection) -> vein.Rejection`), for
+    example to change status, message or headers.
+- Request metadata guards: `vein.MatchedPath` (matched route pattern or `""`),
+  `vein.OriginalUri` (path plus `?query` when present), `vein.RawQuery` (query without `?`),
+  `vein.RawForm` (request body as UTF-8 text) and `vein.NestedPath` (always `""`, since Vein
+  flattens mounted routes).
+- `vein.CookieJar`: `get(name) -> Option<str>`, `has(name)`, `names()`, `add(cookie)`,
+  `remove(name, path = "/", domain = "")` and `commit(mut c)` (or `c.commit_cookies(jar)`)
+  queue cookie changes on the response. Reading a cookie after `add` sees the new value and
+  `remove` hides the deleted cookie from the jar's own view.
 - Custom guard rejections integrate with the catcher/lifecycle system below.
 
 ## Content negotiation

@@ -1,5 +1,55 @@
-/// Secure-by-default response headers middleware.
+/// Secure response headers middleware and a configurable security policy (HSTS, CSP,
+/// Permissions-Policy, COOP/COEP/CORP and the classic nosniff / frame / referrer headers).
 namespace vein
+
+/// Config key holding the frame options value (`DENY`, `SAMEORIGIN`, or empty for off).
+pub const SEC_FRAME_CONFIG: str = "vein.secure.frame_options"
+/// Config key holding the referrer policy (empty for off).
+pub const SEC_REFERRER_CONFIG: str = "vein.secure.referrer_policy"
+/// Config key holding the HSTS max age in seconds (`0` leaves HSTS off).
+pub const SEC_HSTS_MAX_AGE_CONFIG: str = "vein.secure.hsts_max_age"
+/// Config key holding `1` when HSTS includes subdomains.
+pub const SEC_HSTS_SUB_CONFIG: str = "vein.secure.hsts_subdomains"
+/// Config key holding `1` when HSTS requests preload.
+pub const SEC_HSTS_PRELOAD_CONFIG: str = "vein.secure.hsts_preload"
+/// Config key holding the Content-Security-Policy value (empty for off).
+pub const SEC_CSP_CONFIG: str = "vein.secure.csp"
+/// Config key holding the Permissions-Policy value (empty for off).
+pub const SEC_PERMISSIONS_CONFIG: str = "vein.secure.permissions_policy"
+/// Config key holding the Cross-Origin-Opener-Policy value (empty for off).
+pub const SEC_COOP_CONFIG: str = "vein.secure.coop"
+/// Config key holding the Cross-Origin-Embedder-Policy value (empty for off).
+pub const SEC_COEP_CONFIG: str = "vein.secure.coep"
+/// Config key holding the Cross-Origin-Resource-Policy value (empty for off).
+pub const SEC_CORP_CONFIG: str = "vein.secure.corp"
+
+/// Policy for `Engine.secure_headers_with`. Empty strings and zero HSTS age leave that header
+/// off. `nosniff`, `frame_options` and `referrer_policy` start enabled with the same defaults as
+/// `Engine.secure_headers`.
+pub struct SecurityPolicy {
+    /// `X-Content-Type-Options: nosniff` (on by default).
+    pub nosniff: bool = true,
+    /// `X-Frame-Options` value (`"DENY"` by default, `"SAMEORIGIN"`, or `""` for off).
+    pub frame_options: str = "DENY",
+    /// `Referrer-Policy` value (`"no-referrer"` by default, or `""` for off).
+    pub referrer_policy: str = "no-referrer",
+    /// `Strict-Transport-Security: max-age=N` in seconds (`0` leaves HSTS off).
+    pub hsts_max_age: u64 = 0u64,
+    /// Append `; includeSubDomains` to HSTS.
+    pub hsts_include_subdomains: bool = false,
+    /// Append `; preload` to HSTS.
+    pub hsts_preload: bool = false,
+    /// `Content-Security-Policy` value (empty for off).
+    pub content_security_policy: str = "",
+    /// `Permissions-Policy` value (empty for off).
+    pub permissions_policy: str = "",
+    /// `Cross-Origin-Opener-Policy` value (`"same-origin"`, `"same-origin-allow-popups"`, or off).
+    pub cross_origin_opener_policy: str = "",
+    /// `Cross-Origin-Embedder-Policy` value (`"require-corp"`, `"credentialless"`, or off).
+    pub cross_origin_embedder_policy: str = "",
+    /// `Cross-Origin-Resource-Policy` value (`"same-origin"`, `"same-site"`, `"cross-origin"`, or off).
+    pub cross_origin_resource_policy: str = "",
+}
 
 /// Adds secure-by-default response headers to the current middleware stack: sets
 /// `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`
@@ -8,16 +58,80 @@ pub fn Engine.secure_headers(mut e: Engine) {
     e.use(secure_headers_guard)
 }
 
-/// Secure headers middleware; see `Engine.secure_headers`.
+/// Adds the security headers described by `policy` (HSTS, CSP, Permissions-Policy,
+/// COOP/COEP/CORP plus the classic three headers) to the current middleware stack. Headers are
+/// only written when the handler did not set them already.
+pub fn Engine.secure_headers_with(mut e: Engine, policy: SecurityPolicy) {
+    e.set_config(SEC_FRAME_CONFIG, if policy.frame_options.len() > 0u64 { policy.frame_options.clone() } else { "-" })
+    e.set_config(SEC_REFERRER_CONFIG, if policy.referrer_policy.len() > 0u64 { policy.referrer_policy.clone() } else { "-" })
+    e.set_config("vein.secure.nosniff", if policy.nosniff { "1" } else { "0" })
+    e.set_config(SEC_HSTS_MAX_AGE_CONFIG, sec_decimal_u64(policy.hsts_max_age))
+    e.set_config(SEC_HSTS_SUB_CONFIG, if policy.hsts_include_subdomains { "1" } else { "0" })
+    e.set_config(SEC_HSTS_PRELOAD_CONFIG, if policy.hsts_preload { "1" } else { "0" })
+    e.set_config(SEC_CSP_CONFIG, policy.content_security_policy)
+    e.set_config(SEC_PERMISSIONS_CONFIG, policy.permissions_policy)
+    e.set_config(SEC_COOP_CONFIG, policy.cross_origin_opener_policy)
+    e.set_config(SEC_COEP_CONFIG, policy.cross_origin_embedder_policy)
+    e.set_config(SEC_CORP_CONFIG, policy.cross_origin_resource_policy)
+    e.use(secure_headers_guard)
+}
+
+/// Secure headers middleware; see `Engine.secure_headers` and `Engine.secure_headers_with`.
 pub fn secure_headers_guard(mut c: Context) {
     c.next()
-    if c.headers.get("X-Content-Type-Options") is .None {
-        c.header_set("X-Content-Type-Options", "nosniff")
+    let nosniff: str = cfg_or(c, "vein.secure.nosniff", "1")
+    if nosniff != "0" {
+        set_if_missing(mut c, "X-Content-Type-Options", "nosniff")
     }
-    if c.headers.get("X-Frame-Options") is .None {
-        c.header_set("X-Frame-Options", "DENY")
+    let frame: str = cfg_or(c, SEC_FRAME_CONFIG, "DENY")
+    if frame.len() > 0u64 && frame != "-" {
+        set_if_missing(mut c, "X-Frame-Options", frame)
     }
-    if c.headers.get("Referrer-Policy") is .None {
-        c.header_set("Referrer-Policy", "no-referrer")
+    let referrer: str = cfg_or(c, SEC_REFERRER_CONFIG, "no-referrer")
+    if referrer.len() > 0u64 && referrer != "-" {
+        set_if_missing(mut c, "Referrer-Policy", referrer)
     }
+    let hsts_age: u64 = parse_dec(cfg_or(c, SEC_HSTS_MAX_AGE_CONFIG, "0"), 0u64)
+    if hsts_age > 0u64 {
+        let hsts: str = "max-age=${hsts_age}"
+        if cfg_or(c, SEC_HSTS_SUB_CONFIG, "0") == "1" { hsts.push("; includeSubDomains") }
+        if cfg_or(c, SEC_HSTS_PRELOAD_CONFIG, "0") == "1" { hsts.push("; preload") }
+        set_if_missing(mut c, "Strict-Transport-Security", hsts)
+    }
+    set_cfg_header(mut c, SEC_CSP_CONFIG, "Content-Security-Policy")
+    set_cfg_header(mut c, SEC_PERMISSIONS_CONFIG, "Permissions-Policy")
+    set_cfg_header(mut c, SEC_COOP_CONFIG, "Cross-Origin-Opener-Policy")
+    set_cfg_header(mut c, SEC_COEP_CONFIG, "Cross-Origin-Embedder-Policy")
+    set_cfg_header(mut c, SEC_CORP_CONFIG, "Cross-Origin-Resource-Policy")
+}
+
+priv fn cfg_or(c: Context, key: str, fallback: str) -> str {
+    match c.config(key) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn set_cfg_header(mut c: Context, key: str, header_name: str) {
+    let value: str = cfg_or(c, key, "")
+    if value.len() > 0u64 {
+        set_if_missing(mut c, header_name, value)
+    }
+}
+
+priv fn set_if_missing(mut c: Context, name: str, value: str) {
+    if c.headers.get(name) is .None {
+        c.header_set(name, value)
+    }
+}
+
+priv fn parse_dec(raw: str, fallback: u64) -> u64 {
+    if raw.len() == 0u64 { return fallback }
+    std.num.parse_u64(raw.trim()) ?? fallback
+}
+
+priv fn sec_decimal_u64(n: u64) -> str {
+    let out: str = ""
+    out.push_u64(n)
+    out
 }

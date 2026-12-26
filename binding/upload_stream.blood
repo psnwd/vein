@@ -223,7 +223,7 @@ priv fn up_stream_to_disk(c: Context, cfg: UploadConfig) -> UploadBatch needs { 
             .Err(_) => fail UploadErr.Io,
         }
     }
-    let body: [u8] = c.req.body_bytes()
+    let body: [u8] = c.request_body_view()
     let db: [u8] = "--$boundary"
     let .Some(start) = find_sub(body, db, 0u64) else { fail UploadErr.BadRequest }
     let crlfcrlf: [u8] = b"\r\n\r\n"

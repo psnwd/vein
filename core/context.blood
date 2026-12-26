@@ -66,6 +66,12 @@ pub struct Context {
     priv catcher_status: u16 = 0u16,
     /// SSE events queued with `Context.publish_event`; the Exchange layer publishes and drains them.
     priv published: Vec<PublishedEvent> = [],
+    /// Effective request body after a middleware replaced it (for example request decompression).
+    priv body_override: Option<Vec<u8>> = .None,
+    /// Flash messages queued with `Context.flash`, written to the flash cookie by the middleware.
+    priv flashes_out: Vec<FlashMessage> = [],
+    /// Temporary upload paths queued with `Context.save_temp_upload`; removed after the response.
+    priv temp_paths: Vec<str> = [],
 }
 
 /// Builds a context in `priv` code (the `VeinApp` layer).
@@ -248,13 +254,33 @@ pub fn Context.client_ip(c: Context) -> str {
 /// A copy of the raw request body bytes.
 pub fn Context.raw_data(c: Context) -> Vec<u8> {
     let out: Vec<u8> = []
-    out.push_bytes(c.req.body_bytes())
+    out.push_bytes(c.request_body_view())
     out
+}
+
+/// Effective request body bytes as a borrowed view. This is the original request body, or the
+/// bytes stored with `Context.replace_body` (for example by request decompression middleware).
+pub fn Context.request_body_view(c: Context) -> [u8] from { c } {
+    match c.body_override {
+        .Some(v) => v.view_of(),
+        .None => c.req.body_bytes(),
+    }
+}
+
+/// Replaces the effective request body seen by handlers, binding and extractors. Content-Length
+/// in the request is left untouched; response headers are not affected.
+pub fn Context.replace_body(mut c: Context, move bytes: Vec<u8>) {
+    c.body_override = .Some(move bytes)
+}
+
+/// Whether a middleware or earlier handler replaced the request body.
+pub fn Context.has_replaced_body(c: Context) -> bool {
+    c.body_override is .Some(_)
 }
 
 /// The raw request body decoded as UTF-8, or `""` when it is not valid UTF-8.
 pub fn Context.body_str(c: Context) -> str {
-    std.bytes.to_str(c.req.body_bytes()) ?? ""
+    std.bytes.to_str(c.request_body_view()) ?? ""
 }
 
 /// Value of cookie `name`, or `None`.
@@ -626,7 +652,7 @@ pub fn Context.is_shutdown_requested(c: Context) -> bool {
 
 /// Decodes the request body as JSON `T` without touching the response; `None` on failure.
 pub fn Context.should_bind_json<T: std.Json>(c: Context) -> Option<T> {
-    let raw: str = std.bytes.to_str(c.req.body_bytes()) ?? ""
+    let raw: str = c.body_str()
     match try std.json.decode<T>(raw) {
         .Ok(v) => .Some(v),
         .Err(_) => .None,

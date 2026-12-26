@@ -1,0 +1,415 @@
+namespace vein.tests
+
+// Composable extractors (Option, Either, tuples, WithRejection), request metadata extractors,
+// CookieJar, named fairings, startup sentinels and multi-listener Engine.share.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PcItem {
+    pub name: str,
+}
+
+@derive(std.Json, std.Eq, std.Show, http.Query)
+pub struct PcQuery {
+    pub page: u64 = 1u64,
+    pub q: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show, http.Query)
+pub struct PcForm {
+    pub name: str,
+}
+
+// ---------------------------------------------------------------------------
+// Option, Either, tuple and WithRejection extractors
+// ---------------------------------------------------------------------------
+
+pub fn pc_opt_auth(mut c: vein.Context) {
+    let .Some(opt) = c.extract<Option<vein.BearerToken>>() else { return }
+    match opt {
+        .Some(t) => c.string(200u16, "tok:${t.token}"),
+        .None => c.string(200u16, "none"),
+    }
+}
+
+pub fn pc_opt_body(mut c: vein.Context) {
+    let .Some(maybe) = c.extract_body<Option<vein.Json<PcItem>>>() else { return }
+    match maybe {
+        .Some(item) => c.string(200u16, "item:${item.value.name}"),
+        .None => c.string(200u16, "no-item"),
+    }
+}
+
+pub fn pc_either_parts(mut c: vein.Context) {
+    let .Some(e) = c.extract<vein.Either<vein.BearerToken, vein.BasicCredentials>>() else { return }
+    match e {
+        .Left(t) => c.string(200u16, "bearer:${t.token}"),
+        .Right(b) => c.string(200u16, "basic:${b.user}"),
+    }
+}
+
+pub fn pc_either_body(mut c: vein.Context) {
+    let .Some(e) = c.extract_body<vein.Either<vein.Json<PcItem>, vein.FormBody<PcForm>>>() else { return }
+    match e {
+        .Left(j) => c.string(200u16, "json:${j.value.name}"),
+        .Right(f) => c.string(200u16, "form:${f.value.name}"),
+    }
+}
+
+pub fn pc_tuple_parts(mut c: vein.Context) {
+    let .Some(pair) = c.extract<(vein.BearerToken, vein.Query<PcQuery>)>() else { return }
+    let (tok, q) = pair
+    c.string(200u16, "tok:${tok.token}|page=${q.value.page}|q=${q.value.q}")
+}
+
+pub fn pc_tuple_three(mut c: vein.Context) {
+    let .Some(triple) = c.extract<(vein.BearerToken, vein.Query<PcQuery>, vein.HostHeader)>() else { return }
+    let (tok, q, host) = triple
+    c.string(200u16, "${tok.token}|${q.value.page}|${host.value}")
+}
+
+pub fn pc_tuple_body(mut c: vein.Context) {
+    let .Some(pair) = c.extract_body<(vein.Json<PcItem>, vein.JsonLines<PcItem>)>() else { return }
+    let (j, lines) = pair
+    c.string(200u16, "j:${j.value.name}|lines:${lines.value.len()}")
+}
+
+@derive(Copy)
+pub struct PcTeapot {}
+
+impl vein.RejectionMap for PcTeapot {
+    fn map_rejection(rej: vein.Rejection) -> vein.Rejection {
+        let _ = rej
+        vein.Rejection.new(418u16, "teapot")
+    }
+}
+
+pub fn pc_with_rej(mut c: vein.Context) {
+    let .Some(w) = c.extract_body<vein.WithRejection<vein.Json<PcItem>, PcTeapot>>() else { return }
+    c.string(200u16, "ok:${w.value.value.name}")
+}
+
+test "extractors: Option swallows rejections for parts and bodies" {
+    let e = vein.new()
+    e.get("/auth", pc_opt_auth)
+    e.post("/body", pc_opt_body)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let anon = vein.get("/auth")
+        assert anon.status == 200
+        assert anon.text() == "none"
+        let tok = vein.request("GET", "/auth", headers: "Authorization: Bearer abc")
+        assert tok.text() == "tok:abc"
+
+        let bad = vein.request("POST", "/body", headers: "Content-Type: application/json", body: "not json")
+        assert bad.status == 200
+        assert bad.text() == "no-item"
+        let good = vein.request_json("POST", "/body", r#"{"name":"Ada"}"#)
+        assert good.status == 200
+        assert good.text() == "item:Ada"
+    }
+}
+
+test "extractors: Either picks the first matching source for parts and bodies" {
+    let e = vein.new()
+    e.get("/either", pc_either_parts)
+    e.post("/either-body", pc_either_body)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let none = vein.get("/either")
+        assert none.status == 401
+        assert none.header("WWW-Authenticate") is .Some(_)
+        let tok = vein.request("GET", "/either", headers: "Authorization: Bearer abc")
+        assert tok.status == 200
+        assert tok.text() == "bearer:abc"
+        // "dXNlcjpwdw==" is base64 for "user:pw".
+        let basic = vein.request("GET", "/either", headers: "Authorization: Basic dXNlcjpwdw==")
+        assert basic.status == 200
+        assert basic.text() == "basic:user"
+
+        let j = vein.request_json("POST", "/either-body", r#"{"name":"Ada"}"#)
+        assert j.status == 200
+        assert j.text() == "json:Ada"
+        let f = vein.request("POST", "/either-body",
+            headers: "Content-Type: application/x-www-form-urlencoded", body: "name=Grace")
+        assert f.status == 200
+        assert f.text() == "form:Grace"
+    }
+}
+
+test "extractors: tuples compose two or three parts and two body extractors" {
+    let e = vein.new()
+    e.get("/tuple", pc_tuple_parts)
+    e.get("/triple", pc_tuple_three)
+    e.post("/body", pc_tuple_body)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request("GET", "/tuple?page=2&q=hi", headers: "Authorization: Bearer t1")
+        assert r.status == 200
+        assert r.text() == "tok:t1|page=2|q=hi"
+        let miss = vein.get("/tuple")
+        assert miss.status == 401
+
+        let t3 = vein.request("GET", "/triple?page=7", headers: "Authorization: Bearer t2\r\nHost: example.test")
+        assert t3.status == 200
+        assert t3.text() == "t2|7|example.test"
+
+        let body = vein.request("POST", "/body",
+            headers: "Content-Type: application/json", body: r#"{"name":"Ada"}"#)
+        assert body.status == 200
+        assert body.text() == "j:Ada|lines:1"
+        let bad = vein.request("POST", "/body",
+            headers: "Content-Type: application/json", body: "not json")
+        assert bad.status == 400
+    }
+}
+
+test "extractors: WithRejection maps rejection status and message" {
+    let e = vein.new()
+    e.post("/wrapped", pc_with_rej)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let ok = vein.request_json("POST", "/wrapped", r#"{"name":"Ada"}"#)
+        assert ok.status == 200
+        assert ok.text() == "ok:Ada"
+        let bad = vein.request("POST", "/wrapped", headers: "Content-Type: application/json", body: "not json")
+        assert bad.status == 418
+        assert bad.text() == r#"{"error":"teapot"}"#
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request metadata extractors and CookieJar
+// ---------------------------------------------------------------------------
+
+pub fn pc_meta(mut c: vein.Context) {
+    let .Some(mp) = c.extract<vein.MatchedPath>() else { return }
+    let .Some(orig) = c.extract<vein.OriginalUri>() else { return }
+    let .Some(rq) = c.extract<vein.RawQuery>() else { return }
+    let .Some(rf) = c.extract<vein.RawForm>() else { return }
+    let .Some(np) = c.extract<vein.NestedPath>() else { return }
+    c.string(200u16, "${mp.value}|${orig.value}|${rq.value}|${rf.value}|${np.value}")
+}
+
+pub fn pc_meta_pair(mut c: vein.Context) {
+    let .Some(pair) = c.extract<(vein.MatchedPath, vein.OriginalUri)>() else { return }
+    let (mp, orig) = pair
+    c.string(200u16, "${mp.value}|${orig.value}")
+}
+
+pub fn pc_jar(mut c: vein.Context) {
+    let .Some(jar) = c.extract<vein.CookieJar>() else { return }
+    let a: str = jar.get("a") ?? "missing"
+    let has_b: bool = jar.has("b")
+    let count: u64 = jar.names().len()
+    jar.add(vein.Cookie { name: "c", value: "3" })
+    jar.remove("a")
+    let gone: str = jar.get("a") ?? "gone"
+    jar.commit(mut c)
+    c.string(200u16, "a=${a}|hasb=${has_b}|has_zz=${jar.has("zz")}|names=${count}|now=${gone}")
+}
+
+priv fn pc_has_set_cookie(r: vein.TestResponse, prefix: str) -> bool {
+    for pair in r.headers {
+        if pair.0.eq_ignore_ascii_case("Set-Cookie") && pair.1.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+test "metadata extractors report matched path, original URI, raw query, raw body and nested path" {
+    let e = vein.new()
+    e.post("/meta/:id", pc_meta)
+    e.get("/pair/:id", pc_meta_pair)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request("POST", "/meta/42?a=1&b=two",
+            headers: "Content-Type: text/plain", body: "raw=body")
+        assert r.status == 200
+        assert r.text() == "/meta/:id|/meta/42?a=1&b=two|a=1&b=two|raw=body|"
+
+        let p = vein.get("/pair/9?x=1")
+        assert p.status == 200
+        assert p.text() == "/pair/:id|/pair/9?x=1"
+        // No query string means no trailing question mark.
+        let p2 = vein.get("/pair/9")
+        assert p2.text() == "/pair/:id|/pair/9"
+
+        // Unmatched requests keep empty metadata.
+        let nf = vein.get("/nowhere")
+        assert nf.status == 404
+    }
+}
+
+test "CookieJar reads request cookies and commits queued additions and removals" {
+    let e = vein.new()
+    e.get("/jar", pc_jar)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request("GET", "/jar", headers: "Cookie: a=1; b=2")
+        assert r.status == 200
+        assert r.text() == "a=1|hasb=true|has_zz=false|names=2|now=gone"
+        assert pc_has_set_cookie(r, "c=3")
+        assert pc_has_set_cookie(r, "a=;")
+        let deleted: bool = pc_has_set_cookie(r, "a=")
+        assert deleted
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Named fairings
+// ---------------------------------------------------------------------------
+
+pub fn pc_f_req_a(mut c: vein.Context) { c.header_add("X-Req-Order", "a") }
+pub fn pc_f_req_b(mut c: vein.Context) { c.header_add("X-Req-Order", "b") }
+pub fn pc_f_res_a(mut c: vein.Context) { c.header_add("X-Res-Order", "a") }
+pub fn pc_f_res_b(mut c: vein.Context) { c.header_add("X-Res-Order", "b") }
+pub fn pc_f_catcher(mut c: vein.Context) { c.header_set("X-Catcher-Fairing", "ran") }
+
+pub fn pc_ok(mut c: vein.Context) { c.string(200u16, "ok") }
+pub fn pc_catcher_404(mut c: vein.Context) { c.string(404u16, "custom 404") }
+
+priv fn pc_header_join(r: vein.TestResponse, name: str) -> str {
+    let out: str = ""
+    for pair in r.headers {
+        if pair.0.eq_ignore_ascii_case(name) {
+            if out.len() > 0u64 { out.push(",") }
+            out.push(pair.1)
+        }
+    }
+    out
+}
+
+test "fairings run request hooks in order, response hooks in reverse and catcher hooks after catchers" {
+    let e = vein.new()
+    e.attach_fairing(vein.Fairing.new("a").with_request(pc_f_req_a).with_response(pc_f_res_a).with_catcher(pc_f_catcher))
+    e.attach_fairing(vein.Fairing.new("b").with_request(pc_f_req_b).with_response(pc_f_res_b))
+    e.catcher(404u16, pc_catcher_404)
+    e.get("/ok", pc_ok)
+    assert e.fairing_count() == 2u64
+    let names: Vec<str> = e.fairing_names()
+    assert names.len() == 2u64 && names[0] == "a" && names[1] == "b"
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let ok = vein.get("/ok")
+        assert ok.status == 200
+        assert ok.text() == "ok"
+        assert pc_header_join(ok, "X-Req-Order") == "a,b"
+        assert pc_header_join(ok, "X-Res-Order") == "b,a"
+        assert ok.header("X-Catcher-Fairing") == .None
+
+        let nf = vein.get("/missing")
+        assert nf.status == 404
+        assert nf.text() == "custom 404"
+        assert nf.header("X-Catcher-Fairing") == .Some("ran")
+        assert pc_header_join(nf, "X-Req-Order") == "a,b"
+        assert pc_header_join(nf, "X-Res-Order") == "b,a"
+    }
+}
+
+test "fairings replace by name on attach and detach by name" {
+    let e = vein.new()
+    e.attach_fairing(vein.Fairing.new("a").with_request(pc_f_req_a))
+    e.attach_fairing(vein.Fairing.new("b").with_request(pc_f_req_b))
+    e.attach_fairing(vein.Fairing.new("a").with_response(pc_f_res_a))
+    assert e.fairing_count() == 2u64
+    let names: Vec<str> = e.fairing_names()
+    assert names[0] == "a" && names[1] == "b"
+    assert e.detach_fairing("b")
+    assert !e.detach_fairing("b")
+    assert e.fairing_count() == 1u64
+    assert e.fairing_names()[0] == "a"
+    e.get("/ok", pc_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let ok = vein.get("/ok")
+        assert ok.status == 200
+        assert ok.header("X-Req-Order") == .None
+        assert ok.header("X-Res-Order") == .Some("a")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup sentinels
+// ---------------------------------------------------------------------------
+
+pub fn pc_sent_ok() -> Option<str> { .None }
+pub fn pc_sent_bad() -> Option<str> { .Some("missing DATABASE_URL") }
+
+test "sentinels: checks run in order, replace by name and abort run with SentinelFailed" {
+    let e = vein.new()
+    e.sentinel("config", pc_sent_ok)
+    assert e.sentinel_count() == 1u64
+    assert e.check_sentinels() == .None
+    e.sentinel("database", pc_sent_bad)
+    assert e.sentinel_count() == 2u64
+    let failure: Option<vein.SentinelFailure> = e.check_sentinels()
+    assert failure == .Some(vein.SentinelFailure { name: "database", message: "missing DATABASE_URL" })
+    e.sentinel("database", pc_sent_ok)
+    assert e.sentinel_count() == 2u64
+    assert e.check_sentinels() == .None
+    // Registering a failing check under an existing name replaces the old pass-through check.
+    e.sentinel("config", pc_sent_bad)
+    assert e.check_sentinels() == .Some(vein.SentinelFailure { name: "config", message: "missing DATABASE_URL" })
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.MemFs() } {
+        let res: Result<(), vein.Error> = try vein.run(move e, "127.0.0.1:18099")
+        match res {
+            .Err(err) => match err {
+                vein.Error.SentinelFailed { name, message } => {
+                    assert name == "config"
+                    assert message == "missing DATABASE_URL"
+                },
+                _ => assert false,
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine.share: multiple serve handles over one application
+// ---------------------------------------------------------------------------
+
+pub fn pc_share_set(mut c: vein.Context) {
+    let body: str = c.body_str()
+    c.store_set<str>("shared_key", body.clone())
+    c.string(200u16, "set:${body}")
+}
+
+pub fn pc_share_get(mut c: vein.Context) {
+    let value: str = c.store_get<str>("shared_key") ?? "missing"
+    c.string(200u16, "get:${value}")
+}
+
+test "Engine.share clones routes and hooks and shares store, config and shutdown flag" {
+    let e = vein.new()
+    e.set_config("mode", "shared")
+    e.attach_fairing(vein.Fairing.new("tag").with_request(pc_f_req_a))
+    e.sentinel("ok", pc_sent_ok)
+    e.post("/set", pc_share_set)
+    e.get("/get", pc_share_get)
+    let e2 = vein.Engine.share(e)
+    assert e2.route_list().len() == e.route_list().len()
+    assert e2.config("mode") == .Some("shared")
+    assert e2.fairing_count() == 1u64
+    assert e2.sentinel_count() == 1u64
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let s = vein.request("POST", "/set", headers: "Content-Type: text/plain", body: "hello")
+        assert s.status == 200
+        assert s.text() == "set:hello"
+        assert s.header("X-Req-Order") == .Some("a")
+    }
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e2) } {
+        let g = vein.get("/get")
+        assert g.status == 200
+        assert g.text() == "get:hello"
+        assert g.header("X-Req-Order") == .Some("a")
+    }
+
+    // Shutdown flag handles are shared between the two engines.
+    let a = vein.new()
+    let b = vein.Engine.share(a)
+    assert !vein.Engine.is_shutdown_requested(a)
+    vein.Engine.request_shutdown(b)
+    assert vein.Engine.is_shutdown_requested(a)
+    assert vein.Engine.is_shutdown_requested(b)
+    let h1: vein.Shutdown = vein.Engine.shutdown_handle(a)
+    let h2: vein.Shutdown = vein.Engine.shutdown_handle(b)
+    assert h1.is_requested()
+    vein.Shutdown.release(move h1)
+    vein.Shutdown.release(move h2)
+    vein.close(move b)
+    vein.close(move a)
+}

@@ -127,7 +127,9 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
                 .Some(root) => {
                     let rel: str = static_relative_path(r.static_prefix, r.static_raw, raw_path)
                     let root_path: std.path.OsPath = std.path.OsPath.from_str(root)
-                    file_base = .Some(http.serve_file(root_path, rel, req, http.FileOptions {}))
+                    let _ = root_path
+                    let accept_enc: str = req.header("Accept-Encoding") ?? ""
+                    file_base = .Some(serve_static_with(root, rel, req, accept_enc, r.static_fallback, r.static_listing, r.static_precompressed))
                 },
                 .None => {},
             }
@@ -165,6 +167,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
         } else if unmatched_status == 404u16 {
             c.string(404u16, "404 page not found")
         }
+        run_request_fairings(engine, mut c)
         c.next()
         let write_ok: bool = flush_pending_writes(mut c)
         if !write_ok {
@@ -173,11 +176,13 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
         }
         let _ = process_pending_uploads(mut c)
         apply_catcher(mut c, engine)
+        run_response_fairings(engine, mut c)
         sse_flush_published(engine, mut c)
         if engine.store_autosave {
             store_flush_quiet(engine)
         }
         let was_aborted: bool = c.is_aborted()
+        let temp_paths: Vec<str> = c.temp_paths.clone()
         // --- reverse-proxy pipe (`Context.proxy` / `Context.proxy_with`) ---
         if matched && !was_aborted && c.send_file_path.len() == 0u64 && !c.stream_mode
             && c.proxy_request is .Some(_)
@@ -188,6 +193,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
                     .Some(upstream) => {
                         let (req_back, _resp): (http.Request, http.Response) = into_response(move c)
                         req = req_back
+                        let _ = cleanup_temp_paths(temp_paths)
                         return http.Outcome.Pipe { upstream, flight: http.FlightId.new(meta.request_id) }
                     },
                     .None => {
@@ -213,6 +219,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
             let sse_cfg: http.SseConfig = sse_config_from_context(c)
             let (req_back, _resp): (http.Request, http.Response) = into_response(move c)
             req = req_back
+            let _ = cleanup_temp_paths(temp_paths)
             return http.Outcome.Sse {
                 head,
                 config: sse_cfg,
@@ -248,6 +255,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
                     })
                     let (req_back, _resp): (http.Request, http.Response) = into_response(move c)
                     req = req_back
+                    let _ = cleanup_temp_paths(temp_paths)
                     return http.Outcome.Upgrade { head, flight: http.FlightId.new(conn_key) }
                 },
                 .None => {
@@ -259,6 +267,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
         if c.send_file_path.len() > 0u64 {
             let (req_back, resp): (http.Request, http.Response) = serve_pending_file(move c)
             req = req_back
+            let _ = cleanup_temp_paths(temp_paths)
             return http.Outcome.Reply(resp)
         }
         // --- lazily produced stream (`Engine.route_stream` / `Engine.get_stream`) ---
@@ -278,6 +287,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
                 })
                 let (req_back, _resp): (http.Request, http.Response) = into_response(move c)
                 req = req_back
+                let _ = cleanup_temp_paths(temp_paths)
                 return http.Outcome.Pull { head, flight: http.FlightId.new(fid) }
             }
         }
@@ -291,6 +301,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
             })
             let (req_back, _resp): (http.Request, http.Response) = into_response(move c)
             req = req_back
+            let _ = cleanup_temp_paths(temp_paths)
             return http.Outcome.Pull { head, flight: http.FlightId.new(fid) }
         }
         // --- ordinary buffered reply (or a static file) ---
@@ -305,6 +316,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
             .None => into_response(move c),
         }
         req = done.0
+        let _ = cleanup_temp_paths(temp_paths)
         http.Outcome.Reply(done.1)
     }
 
@@ -1040,6 +1052,13 @@ priv fn run_exchange_app(move e: Engine, addr: str, on_tick: |u64| -> http.TickA
             fail err
         },
     }
+    let s_fail: Option<SentinelFailure> = e.check_sentinels()
+    if s_fail is .Some(sf) {
+        let s_name: str = sf.name.clone()
+        let s_msg: str = sf.message.clone()
+        drop_engine(move e)
+        fail Error.SentinelFailed { name: s_name, message: s_msg }
+    }
     let options: http.ServeOptions = serve_options(e, bind_any)
     let pipe_cfg: http.PipeConfig = match e.pipe_config {
         .Some(c) => c,
@@ -1070,6 +1089,13 @@ priv fn run_exchange_app_signals(move e: Engine, addr: str, on_tick: |u64| -> ht
             drop_engine(move e)
             fail err
         },
+    }
+    let s_fail: Option<SentinelFailure> = e.check_sentinels()
+    if s_fail is .Some(sf) {
+        let s_name: str = sf.name.clone()
+        let s_msg: str = sf.message.clone()
+        drop_engine(move e)
+        fail Error.SentinelFailed { name: s_name, message: s_msg }
     }
     let options: http.ServeOptions = serve_options(e, bind_any)
     let pipe_cfg: http.PipeConfig = match e.pipe_config {

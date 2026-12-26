@@ -26,6 +26,84 @@ pub fn Context.save_uploaded_file(mut c: Context, move file: FormPart, dest_path
     c.pending_writes.push((dest_path.clone(), move data))
 }
 
+/// Handle to an upload queued for writing into a temporary directory by
+/// `Context.save_temp_upload`. The server removes `path` after the response has been built unless
+/// `Context.keep_temp_file` was called for it.
+@derive(std.Json, std.Eq, std.Show)
+pub struct TempFile {
+    /// Full location the file is written to (`dir/name`).
+    pub path: str,
+    /// Generated file name inside `dir`.
+    pub filename: str,
+    /// Number of bytes in the uploaded part.
+    pub size: u64,
+}
+
+/// Sanitized base name used when naming a temporary upload.
+priv fn temp_base_name(raw: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == '/' || b == '\\' { start = i + 1u64 }
+    }
+    let base: str = raw[start..].clone()
+    let out: str = ""
+    for i in 0..base.len() {
+        let b: u8 = base.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '-'
+        if ok { out.push_byte(b) } else { out.push_byte('_') }
+    }
+    if out.len() == 0u64 || out == "." || out == ".." { return "upload.bin" }
+    out
+}
+
+/// Queues `file` to be written to `dir` under a generated unique name (`vein-<random>-<name>`)
+/// and schedules it for deletion once the response is built. The directory is created on demand.
+/// Call `Context.keep_temp_file` with the returned path to keep the file after the response.
+///
+///     fn upload(mut c: vein.Context) {
+///         let .Some(file) = c.form_file("doc") else { c.string(400, "doc required"); return }
+///         let tmp: vein.TempFile = c.save_temp_upload(move file, "tmp")
+///         c.json(201, tmp)
+///     }
+pub fn Context.save_temp_upload(mut c: Context, move file: FormPart, dir: str = "vein-tmp") -> TempFile {
+    let size: u64 = file.data.len()
+    let base: str = temp_base_name(file.filename)
+    let name: str = "${c.random_hex(8u64)}-${base}"
+    let clean_dir: str = if dir.len() == 0u64 { "vein-tmp" } else { dir.clone() }
+    let path: str = if clean_dir.ends_with("/") { "${clean_dir}${name}" } else { "${clean_dir}/${name}" }
+    let FormPart { data, .. } = move file
+    c.pending_writes.push((path.clone(), move data))
+    c.temp_paths.push(path.clone())
+    TempFile { path, filename: name, size }
+}
+
+/// Marks `path` (from `Context.save_temp_upload`) as kept, so the server does not delete it
+/// after the response.
+pub fn Context.keep_temp_file(mut c: Context, path: str) {
+    let kept: Vec<str> = []
+    for existing in c.temp_paths {
+        if existing != path { kept.push(existing.clone()) }
+    }
+    c.temp_paths = move kept
+}
+
+/// Deletes the temporary upload files listed in `paths`, ignoring missing files. Called by the
+/// server layers after the response is built.
+pub fn cleanup_temp_paths(paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    let all_removed: bool = true
+    for i in 0..paths.len() {
+        let ok: bool = try {
+            std.sys.Fs.remove(paths[i].clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { all_removed = false }
+    }
+    all_removed
+}
 /// First uploaded file part named `name` (a part with a non-empty `filename`), or `None`.
 pub fn Context.form_file(c: Context, name: str) -> Option<FormPart> {
     let parts: Vec<FormPart> = multipart_parts(c)
@@ -90,7 +168,7 @@ priv fn multipart_parts(c: Context) -> Vec<FormPart> {
     match boundary {
         .Some(b) => {
             if b.len() == 0u64 { return [] }
-            parse_multipart(c.req.body_bytes(), b)
+            parse_multipart(c.request_body_view(), b)
         },
         .None => [],
     }

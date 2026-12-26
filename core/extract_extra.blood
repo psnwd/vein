@@ -1,0 +1,315 @@
+/// Composable extractors and request-metadata guards: `Option<E>`, `Either<A, B>`, tuple
+/// extractors, `WithRejection<E, M>`, `MatchedPath`, `OriginalUri`, `RawQuery`, `RawForm` and
+/// `CookieJar`.
+namespace vein
+
+// ---------------------------------------------------------------------------
+// Optional, choice and tuple extractors
+// ---------------------------------------------------------------------------
+
+impl<E: FromRequestParts> FromRequestParts for Option<E> {
+    fn from_request_parts(c: Context) -> Result<Option<E>, Rejection> {
+        match E.from_request_parts(c) {
+            .Ok(v) => .Ok(.Some(v)),
+            .Err(_) => .Ok(.None),
+        }
+    }
+}
+
+impl<E: FromRequest> FromRequest for Option<E> {
+    fn from_request(c: Context) -> Result<Option<E>, Rejection> {
+        match E.from_request(c) {
+            .Ok(v) => .Ok(.Some(v)),
+            .Err(_) => .Ok(.None),
+        }
+    }
+}
+
+/// Value of one of two extractors: `Left(A)` when the first succeeds, otherwise `Right(B)`.
+@derive(Copy)
+pub enum Either<A, B> {
+    Left(A),
+    Right(B),
+}
+
+impl<A: FromRequestParts, B: FromRequestParts> FromRequestParts for Either<A, B> {
+    fn from_request_parts(c: Context) -> Result<Either<A, B>, Rejection> {
+        match A.from_request_parts(c) {
+            .Ok(v) => .Ok(Either.Left(v)),
+            .Err(_) => match B.from_request_parts(c) {
+                .Ok(v) => .Ok(Either.Right(v)),
+                .Err(rej) => .Err(rej),
+            },
+        }
+    }
+}
+
+impl<A: FromRequest, B: FromRequest> FromRequest for Either<A, B> {
+    fn from_request(c: Context) -> Result<Either<A, B>, Rejection> {
+        match A.from_request(c) {
+            .Ok(v) => .Ok(Either.Left(v)),
+            .Err(_) => match B.from_request(c) {
+                .Ok(v) => .Ok(Either.Right(v)),
+                .Err(rej) => .Err(rej),
+            },
+        }
+    }
+}
+
+impl<A: FromRequestParts, B: FromRequestParts> FromRequestParts for (A, B) {
+    fn from_request_parts(c: Context) -> Result<(A, B), Rejection> {
+        let a: A = match A.from_request_parts(c) {
+            .Ok(v) => v,
+            .Err(rej) => return .Err(rej),
+        }
+        let b: B = match B.from_request_parts(c) {
+            .Ok(v) => v,
+            .Err(rej) => return .Err(rej),
+        }
+        .Ok((a, b))
+    }
+}
+
+impl<A: FromRequest, B: FromRequest> FromRequest for (A, B) {
+    fn from_request(c: Context) -> Result<(A, B), Rejection> {
+        let a: A = match A.from_request(c) {
+            .Ok(v) => v,
+            .Err(rej) => return .Err(rej),
+        }
+        let b: B = match B.from_request(c) {
+            .Ok(v) => v,
+            .Err(rej) => return .Err(rej),
+        }
+        .Ok((a, b))
+    }
+}
+
+impl<A: FromRequestParts, B: FromRequestParts, C: FromRequestParts> FromRequestParts for (A, B, C) {
+    fn from_request_parts(c: Context) -> Result<(A, B, C), Rejection> {
+        let a: A = match A.from_request_parts(c) {
+            .Ok(v) => v,
+            .Err(rej) => return .Err(rej),
+        }
+        let b: B = match B.from_request_parts(c) {
+            .Ok(v) => v,
+            .Err(rej) => return .Err(rej),
+        }
+        let third: C = match C.from_request_parts(c) {
+            .Ok(v) => v,
+            .Err(rej) => return .Err(rej),
+        }
+        .Ok((a, b, third))
+    }
+}
+
+impl<A: FromRequest, B: FromRequest, C: FromRequest> FromRequest for (A, B, C) {
+    fn from_request(c: Context) -> Result<(A, B, C), Rejection> {
+        let a: A = match A.from_request(c) {
+            .Ok(v) => v,
+            .Err(rej) => return .Err(rej),
+        }
+        let b: B = match B.from_request(c) {
+            .Ok(v) => v,
+            .Err(rej) => return .Err(rej),
+        }
+        let third: C = match C.from_request(c) {
+            .Ok(v) => v,
+            .Err(rej) => return .Err(rej),
+        }
+        .Ok((a, b, third))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WithRejection: map an extractor's rejection through a mapper type
+// ---------------------------------------------------------------------------
+
+/// Transforms a rejection into another rejection (for example to change status or message).
+pub trait RejectionMap {
+    fn map_rejection(rej: Rejection) -> Rejection;
+}
+
+/// Wraps extractor `E` and maps its rejection through `M: RejectionMap`.
+/// Usage: `c.extract::<vein.WithRejection<vein.Json<T>, MyMapper>>()`.
+@derive(Copy)
+pub struct WithRejection<E, M> {
+    pub value: E,
+    priv marker: Option<M> = .None,
+}
+
+impl<E: FromRequestParts, M: RejectionMap> FromRequestParts for WithRejection<E, M> {
+    fn from_request_parts(c: Context) -> Result<WithRejection<E, M>, Rejection> {
+        match E.from_request_parts(c) {
+            .Ok(v) => .Ok(WithRejection<E, M> { value: v }),
+            .Err(rej) => .Err(M.map_rejection(rej)),
+        }
+    }
+}
+
+impl<E: FromRequest, M: RejectionMap> FromRequest for WithRejection<E, M> {
+    fn from_request(c: Context) -> Result<WithRejection<E, M>, Rejection> {
+        match E.from_request(c) {
+            .Ok(v) => .Ok(WithRejection<E, M> { value: v }),
+            .Err(rej) => .Err(M.map_rejection(rej)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request metadata extractors
+// ---------------------------------------------------------------------------
+
+/// The matched route pattern (for example `"/users/:id"`), or `""` when no route matched.
+@derive(std.Eq, std.Show)
+pub struct MatchedPath {
+    pub value: str,
+}
+
+impl FromRequestParts for MatchedPath {
+    fn from_request_parts(c: Context) -> Result<MatchedPath, Rejection> {
+        .Ok(MatchedPath { value: c.route_pattern() })
+    }
+}
+
+/// The request target as received: path plus `?query` when a query string is present.
+@derive(std.Eq, std.Show)
+pub struct OriginalUri {
+    pub value: str,
+}
+
+impl FromRequestParts for OriginalUri {
+    fn from_request_parts(c: Context) -> Result<OriginalUri, Rejection> {
+        let path: str = c.full_path()
+        let query: str = std.bytes.to_str(c.req.query()) ?? ""
+        if query.len() > 0u64 {
+            let out: str = "${path}?${query}"
+            return .Ok(OriginalUri { value: out })
+        }
+        .Ok(OriginalUri { value: path })
+    }
+}
+
+/// The raw query string without the leading `?` (empty when absent).
+@derive(std.Eq, std.Show)
+pub struct RawQuery {
+    pub value: str,
+}
+
+impl FromRequestParts for RawQuery {
+    fn from_request_parts(c: Context) -> Result<RawQuery, Rejection> {
+        .Ok(RawQuery { value: std.bytes.to_str(c.req.query()) ?? "" })
+    }
+}
+
+/// The request body decoded as UTF-8 text (`""` when it is not valid UTF-8).
+@derive(std.Eq, std.Show)
+pub struct RawForm {
+    pub value: str,
+}
+
+impl FromRequestParts for RawForm {
+    fn from_request_parts(c: Context) -> Result<RawForm, Rejection> {
+        .Ok(RawForm { value: c.body_str() })
+    }
+}
+
+/// Nested mount prefix. Vein flattens mounted routes into the engine route table, so this value
+/// is always `""`; it exists for extractor compatibility with nested routers.
+@derive(std.Eq, std.Show)
+pub struct NestedPath {
+    pub value: str,
+}
+
+impl FromRequestParts for NestedPath {
+    fn from_request_parts(c: Context) -> Result<NestedPath, Rejection> {
+        let _ = c
+        let out: NestedPath = NestedPath { value: "" }
+        .Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CookieJar
+// ---------------------------------------------------------------------------
+
+/// Request cookies read once, plus response cookies queued with `add` / `remove`. Commit the jar
+/// with `CookieJar.commit(c, jar)` or `jar.commit(mut c)` before the handler returns.
+pub struct CookieJar {
+    priv values: Map<str, str>,
+    priv outgoing: Vec<Cookie>,
+}
+
+impl FromRequestParts for CookieJar {
+    fn from_request_parts(c: Context) -> Result<CookieJar, Rejection> {
+        let values: Map<str, str> = Map.new()
+        let header: str = c.get_header("Cookie")
+        for part in header.split(";") {
+            let pair: str = part.trim()
+            if pair.len() == 0u64 { continue }
+            match try pair.find("=") {
+                .Ok(eq) => {
+                    let name: str = pair[..eq].trim().clone()
+                    let value: str = pair[eq + 1u64..].trim().clone()
+                    if name.len() > 0u64 && !values.contains(name) {
+                        values.insert(name, value)
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        .Ok(CookieJar { values: move values, outgoing: [] })
+    }
+}
+
+/// Value of request cookie `name`, or `None` when absent.
+pub fn CookieJar.get(jar: CookieJar, name: str) -> Option<str> {
+    match jar.values.get_view(name) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Whether request cookie `name` was present.
+pub fn CookieJar.has(jar: CookieJar, name: str) -> bool {
+    jar.values.contains(name)
+}
+
+/// Non-empty request cookie names.
+pub fn CookieJar.names(jar: CookieJar) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in jar.values.keys() {
+        out.push(name.clone())
+    }
+    out
+}
+
+/// Queues `cookie` on the response, replacing any earlier outgoing cookie with the same name.
+pub fn CookieJar.add(mut jar: CookieJar, cookie: Cookie) {
+    let kept: Vec<Cookie> = []
+    for existing in jar.outgoing {
+        if existing.name != cookie.name { kept.push(existing.clone()) }
+    }
+    jar.outgoing = move kept
+    jar.outgoing.push(cookie.clone())
+    jar.values.insert(cookie.name.clone(), cookie.value.clone())
+}
+
+/// Queues deletion of cookie `name` and removes it from the jar's view of request cookies.
+pub fn CookieJar.remove(mut jar: CookieJar, name: str, path: str = "/", domain: str = "") {
+    CookieJar.add(mut jar, Cookie.deleted(name, path, domain))
+    let _ = jar.values.remove(name)
+}
+
+/// Writes every outgoing cookie in `jar` onto the response.
+pub fn CookieJar.commit(jar: CookieJar, mut c: Context) {
+    for cookie in jar.outgoing {
+        let _ = c.set_cookie_with(cookie.clone())
+    }
+}
+
+/// Writes every outgoing cookie in `jar` onto the response (dot-call order helper).
+pub fn Context.commit_cookies(mut c: Context, jar: CookieJar) {
+    for cookie in jar.outgoing {
+        let _ = c.set_cookie_with(cookie.clone())
+    }
+}

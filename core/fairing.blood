@@ -1,0 +1,121 @@
+/// Named fairings: request, response and catcher hooks with attach/detach management (Rocket
+/// fairings adapted to Vein's synchronous handlers). Request and response hooks run on every
+/// request including 404/405; catcher hooks run after an error catcher wrote its response.
+namespace vein
+
+/// One named fairing with optional lifecycle hooks.
+pub struct Fairing {
+    /// Unique fairing name used by `Engine.detach_fairing`.
+    pub name: str,
+    /// Runs before the middleware chain (attach order). It may inspect the request, set keys or
+    /// headers, or abort the chain with `c.abort...`.
+    pub on_request: Option<fn(mut Context) -> ()> = .None,
+    /// Runs after the handler chain and catchers (reverse attach order).
+    pub on_response: Option<fn(mut Context) -> ()> = .None,
+    /// Runs after an error catcher ran (attach order).
+    pub on_catcher: Option<fn(mut Context) -> ()> = .None,
+}
+
+/// Creates an empty fairing with only a name; add hooks with `with_request`, `with_response` and
+/// `with_catcher`.
+pub fn Fairing.new(name: str) -> Fairing {
+    Fairing { name: name.clone(), on_request: .None, on_response: .None, on_catcher: .None }
+}
+
+/// Returns a copy of `f` with `h` as its request hook.
+pub fn Fairing.with_request(f: Fairing, h: fn(mut Context) -> ()) -> Fairing {
+    let out: Fairing = f.clone()
+    out.on_request = .Some(h)
+    out
+}
+
+/// Returns a copy of `f` with `h` as its response hook.
+pub fn Fairing.with_response(f: Fairing, h: fn(mut Context) -> ()) -> Fairing {
+    let out: Fairing = f.clone()
+    out.on_response = .Some(h)
+    out
+}
+
+/// Returns a copy of `f` with `h` as its catcher hook.
+pub fn Fairing.with_catcher(f: Fairing, h: fn(mut Context) -> ()) -> Fairing {
+    let out: Fairing = f.clone()
+    out.on_catcher = .Some(h)
+    out
+}
+
+/// Attaches `f` to the engine. A fairing with the same name is replaced in place.
+pub fn Engine.attach_fairing(mut e: Engine, f: Fairing) {
+    let kept: Vec<Fairing> = []
+    let placed: bool = false
+    for existing in e.fairings {
+        if existing.name == f.name {
+            kept.push(f.clone())
+            placed = true
+        } else {
+            kept.push(existing.clone())
+        }
+    }
+    if !placed { kept.push(f.clone()) }
+    e.fairings = move kept
+}
+
+/// Detaches fairings named `name`; returns `true` when at least one was removed.
+pub fn Engine.detach_fairing(mut e: Engine, name: str) -> bool {
+    let kept: Vec<Fairing> = []
+    let removed: bool = false
+    for existing in e.fairings {
+        if existing.name == name {
+            removed = true
+        } else {
+            kept.push(existing.clone())
+        }
+    }
+    e.fairings = move kept
+    removed
+}
+
+/// Number of attached fairings.
+pub fn Engine.fairing_count(e: Engine) -> u64 {
+    e.fairings.len()
+}
+
+/// Names of attached fairings in attach order.
+pub fn Engine.fairing_names(e: Engine) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in e.fairings { out.push(f.name.clone()) }
+    out
+}
+
+/// Runs every attached request hook in attach order (used by the serving layers).
+pub fn run_request_fairings(e: Engine, mut c: Context) {
+    let n: u64 = e.fairings.len()
+    for i in 0..n {
+        match e.fairings[i].on_request {
+            .Some(h) => h(mut c),
+            .None => {},
+        }
+    }
+}
+
+/// Runs every attached response hook in reverse attach order.
+pub fn run_response_fairings(e: Engine, mut c: Context) {
+    let i: u64 = e.fairings.len()
+    while i > 0u64 {
+        i -= 1u64
+        match e.fairings[i].on_response {
+            .Some(h) => h(mut c),
+            .None => {},
+        }
+    }
+}
+
+/// Runs every attached catcher hook in attach order.
+pub fn run_catcher_fairings(e: Engine, mut c: Context) {
+    let n: u64 = e.fairings.len()
+    for i in 0..n {
+        match e.fairings[i].on_catcher {
+            .Some(h) => h(mut c),
+            .None => {},
+        }
+    }
+}

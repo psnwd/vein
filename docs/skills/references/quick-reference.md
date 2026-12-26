@@ -18,7 +18,8 @@ named in each section.
 - Mounting: `e.mount("/prefix", move sub_engine)`.
 - Metadata: `e.describe_route(...)`, `e.route_info(name)`, `e.route_list()`.
 - Redirects: `set_redirect_trailing_slash(true)`, `set_redirect_fixed_path(true)`.
-- Static files: `e.static_dir("/assets", "public")`, `e.static_file("/favicon.ico", "favicon.ico")`.
+- Static files: `e.static_dir("/assets", "public")`, `e.static_file("/favicon.ico", "favicon.ico")`,
+  `e.static_dir_with(prefix, dir, vein.StaticOptions { directory_listing, spa_fallback, precompressed })`.
 
 ## Context
 
@@ -34,10 +35,12 @@ Response: `status`, `header_set`, `header_add`, `json`, `json_ok`, `json_pretty`
 `set_cookie_with`, `delete_cookie`, `set_cookie_signed`, `set_cookie_private`,
 `set_cookie_signed_ring`, `set_cookie_private_ring`, `render_html`, `render_template`,
 `set_etag`, `send_not_modified`, `xml_value`, `yaml_value`, `toml`, `csv`, `msgpack`,
-`protobuf`, `bson`.
+`protobuf`, `bson`, `ndjson`.
 
 Flow: `next`, `abort`, `is_aborted`, `abort_with_status`, `abort_with_json`,
-`abort_with_error`, `reject`, `catcher_status`, `catcher_ran`, `catcher_json`.
+`abort_with_error`, `reject`, `catcher_status`, `catcher_ran`, `catcher_json`,
+`request_body_view`, `replace_body`, `has_replaced_body`, `take_flash`, `has_flash`, `flash`,
+`flash_redirect`.
 
 State: `set`, `get`, `must_get`, `set_u64`, `get_u64`, `config`, `store_set`, `store_get`,
 `store_get_or`, `store_delete`, `store_has`, `store_keys`, `store_count`, `store_clear_prefix`,
@@ -59,40 +62,64 @@ Per format (each has a `should_bind_*` twin that returns `None` instead of abort
   `bind_header<Q>`, `bind_xml<T>`, `bind_yaml<T>`, `bind_toml<T>`, `bind_msgpack<T>`,
   `bind_bson<T>`.
 - `bind_plain()` returns `Option<str>`.
+- `bind_ndjson<T>()` / `should_bind_ndjson<T>()` decode one JSON value per line;
+  `c.ndjson(code, items)` renders NDJSON; `vein.ndjson_line(value)` encodes one line.
 - `bind_protobuf()` returns `Option<ProtoMessage>` with `field_count`, `fields`,
   `field_numbers`, `first`, `all`, `has`, `varint`, `varints`, `fixed32`, `fixed64`, `bytes`,
   `bytes_all`, `string`, `strings`, `packed_varints`, `to_json_text`.
 - Rich mapping: `bind_form_mapped<F>`, `bind_multipart_mapped<F>`, `bind_query_mapped<F>`,
   `bind_uri_mapped<F>`, `bind_header_mapped<F>` for `@derive(vein.Form)` structs.
 - Validation: `c.validate(value) -> bool`, `c.bind_validated<T>() -> Option<T>`, `value.validate()`
-  returns `Vec<FieldError>`.
+  returns `Vec<FieldError>`. Format helpers: `is_valid_email`, `is_valid_uuid`,
+  `is_valid_uuid_version`, `is_valid_guid`, `is_valid_hostname`, `is_valid_http_url`,
+  `is_valid_ipv4`, `is_valid_ipv6`, `is_valid_ip`, `is_valid_cidrv4`, `is_valid_cidrv6`,
+  `is_valid_cidr`, `is_valid_mac`, `is_valid_base64`, `is_valid_base64url`, `is_valid_hex`,
+  `is_valid_e164`, `is_valid_iso_date`, `is_valid_iso_time`, `is_valid_iso_datetime`,
+  `is_valid_credit_card`, `is_valid_iban`, `is_valid_jwt`, `is_valid_hash`,
+  `is_uppercase_text`, `is_lowercase_text`.
 
 Derives:
 
 - `@derive(std.Json)` for JSON bodies.
 - `@derive(http.Query)` with `@http.Query(name: "...", last_wins)` on fields.
-- `@derive(vein.Form)` with `@vein.Form(name: "...", nested, flat, skip)`. Scalars use
-  `vein.FormValue`. Built-ins: `str`, `bool`, integers, `f32`/`f64`, `std.time.Duration`
+- `@derive(vein.Form)` with `@vein.Form(name: "...", nested, flat, skip)` on fields. Scalars
+  use `vein.FormValue`. Built-ins: `str`, `bool`, integers, `f32`/`f64`, `std.time.Duration`
   (`1h30m`), `std.time.Timestamp` (RFC 3339), `std.time.Date` (`YYYY-MM-DD`). Files use
-  `vein.FormPart`.
-- `@derive(vein.Validate)` with `@vein.Validate(required, min, max, min_len, max_len)` on fields.
+  `vein.FormPart`. Struct header `@vein.Form(rename_all: "...", strict)` renames fields
+  (`camelCase`, `snake_case`, `kebab-case`, `PascalCase`) and rejects unknown keys; field
+  `collection_format` (`multi`, `csv`, `ssv`/`space`, `tsv`, `psv`/`pipe`) splits repeated
+  `Vec<T>` values. `F.form_keys()` lists accepted keys.
+- `@derive(vein.Validate)` with `@vein.Validate(required, min, max, min_len, max_len, length,
+  oneof, email, url, http_url, regex, prefix, suffix, contains, uuid, uuid_version, guid,
+  hostname, ipv4, ipv6, ip, cidrv4, cidrv6, cidr, mac, base64, base64url, hex, e164, iso_date,
+  iso_time, iso_datetime, credit_card, iban, jwt, hash, uppercase, lowercase, multiple_of,
+  positive, nonnegative, negative, nonpositive, unique, eq_field, ne_field, nested, custom,
+  message)` on fields. Traits: `FieldCheck`, `FieldText`, `FieldNumber`, `FieldUnique`,
+  `FieldRule`.
 
 ## Extractors
 
 Traits: `vein.FromRequestParts` (non-body guards), `vein.FromRequest` (body-consuming guards).
-Built-ins: `Json<T>`, `Query<T>`, `FormBody<T>`, `Uri<T>`, `Headers<T>`, `MappedForm<F>`,
-`Validated<T>`, `BearerToken`, `BasicCredentials`, `HostHeader`, `AcceptHeader`,
-`ContentTypeHeader`. Use `c.extract::<E>()` / `c.extract_body::<E>()` or the `try_` variants.
+Built-ins: `Json<T>`, `JsonLines<T>`, `Query<T>`, `FormBody<T>`, `Uri<T>`, `Headers<T>`,
+`MappedForm<F>`, `Validated<T>`, `BearerToken`, `BasicCredentials`, `HostHeader`,
+`AcceptHeader`, `ContentTypeHeader`. Use `c.extract<E>()` / `c.extract_body<E>()` or the
+`try_` variants (type arguments attach directly, no `::`).
+Composition: `Option<E>`, `vein.Either<A, B>` (`.Left`/`.Right`), tuples `(A, B)` and
+`(A, B, C)`, `vein.WithRejection<E, M>` with `vein.RejectionMap`.
+Metadata guards: `MatchedPath`, `OriginalUri`, `RawQuery`, `RawForm`, `NestedPath`.
+Cookies: `CookieJar` (`get`, `has`, `names`, `add`, `remove`, `commit`), `c.commit_cookies(jar)`.
 Rejections: `c.reject(vein.Rejection.bad_request("..."))` and friends; statuses 400, 401, 403,
 404, 413, 415, 422, 500.
 
 ## Middleware
 
 `logger`, `structured_logger`, `basic_auth`, `basic_accounts`, `api_keys`, `api_keys_header`,
-`jwt_hs256`, `jwt_auth`, `cors`, `cors_with`, `gzip`, `gzip_with`, `body_limit`, `timeout_ms`,
+`jwt_hs256`, `jwt_auth`, `cors`, `cors_with`, `gzip`, `gzip_with`, `compress`, `compress_with`,
+`request_decompression`, `request_decompression_with`, `body_limit`, `timeout_ms`,
 `rate_limit`, `rate_limit_global`, `csrf`, `csrf_with`, `set_trusted_proxies`, `request_id`,
-`secure_headers`, `metrics`, `tracing`. A custom middleware is `fn(mut c: vein.Context)` that
-calls `c.next()`.
+`secure_headers`, `secure_headers_with`, `flash`, `metrics`, `tracing`. A custom middleware is
+`fn(mut c: vein.Context)` that calls `c.next()`. `vein.chosen_encoding(accept)` and
+`vein.encoding_quality(accept, coding)` expose compression negotiation.
 
 ## Cookies, sessions, state
 
@@ -100,7 +127,10 @@ Cookie attributes live in `vein.Cookie` / `Context.set_cookie_with`. Signed cook
 `set_cookie_signed` / `cookie_signed`; private (encrypted) cookies use `set_cookie_private` /
 `cookie_private`; key rotation uses the `_ring` variants. Sessions: `e.sessions(...)`,
 `c.session_get`, `c.session_set`, `c.session_remove`, `c.session_clear`, `c.session_regenerate`,
-`c.session_destroy`, `c.session_active`, `c.session_is_new`.
+`c.session_destroy`, `c.session_active`, `c.session_is_new`. Flash messages: `e.flash()`,
+`c.flash`, `c.flash_redirect`, `c.take_flash`, `c.has_flash`, `vein.FlashMessage`.
+Uploads: `c.save_temp_upload(file, dir)` returns `vein.TempFile { path, filename, size }` and
+deletes it after the response; `c.keep_temp_file(path)` keeps it.
 
 Engine state: `e.manage(key, value)`, `e.managed(key)`, `e.set_store_file(path)`,
 `e.set_store_autosave(on)`, `e.store_snapshot_json()`, `e.store_restore_json(text)`,
@@ -114,6 +144,11 @@ Jobs and cron: `e.job_queue()` returns a `JobQueue`; `c.enqueue_job(...)`; `e.cr
 - `e.catcher(status, h)` registers a catcher for one 4xx/5xx status; `e.catcher_default(h)`
   covers the rest. Inside a catcher read `c.catcher_status()` and reply with `c.catcher_json(value)`.
 - `e.on_startup(h)`, `e.on_shutdown(h)` where `h: fn(mut vein.Lifecycle)`.
+- Named fairings: `vein.Fairing.new(name).with_request(h).with_response(h).with_catcher(h)`,
+  `e.attach_fairing(f)`, `e.detach_fairing(name)`, `e.fairing_count()`, `e.fairing_names()`.
+- Startup sentinels: `e.sentinel(name, check)` with `fn() -> Option<str>`,
+  `e.check_sentinels() -> Option<vein.SentinelFailure>`, `e.sentinel_count()`; `run*` fails with
+  `vein.Error.SentinelFailed { name, message }` when a check returns `.Some(msg)`.
 - `e.apply_config_options(opts)`, `e.load_config_toml(text, profile = "")`,
   `e.load_config_file(path, profile = "")` (needs `std.sys.Fs`), `e.apply_env_config()` (needs
   `std.sys.Env`). Config keys are read with `c.config("key")`.
@@ -129,6 +164,8 @@ Jobs and cron: `e.job_queue()` returns a `JobQueue`; `c.enqueue_job(...)`; `e.cr
 App (buffered) server: `run`, `run_with`, `run_on_signals`, `run_on_signals_with`.
 Exchange (streaming, SSE, WebSocket) server: the same names with `run_exchange_`.
 Transports: `run_tls*`, `run_unix*`, `run_h2`, `run_h2_tls` (plus top-level `vein.` forms).
+Multiple listeners: `vein.Engine.share(e)` clones routes/hooks/config and shares store,
+shutdown, telemetry and cron state; each linear handle needs its own `run*` call or `close`.
 
 `ServerConfig`: `max_conns`, `drain_ms`, `tick_ms`, `max_body`, `max_chunked_wire`, `idle_ms`,
 `read_progress_ms`, `write_ms`, `linger_ms`, `linger_max_bytes`, `max_requests`,

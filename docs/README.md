@@ -28,19 +28,20 @@ find things in the source. The short versions are:
 3. [Context, state and binding basics](context.md): request accessors, response helpers,
    middleware flow, per-request keys, shared store, typed managed state and extensions.
 4. [Request binding](binding.md): content-type binding for JSON, form, multipart, XML, YAML,
-   TOML, MessagePack, BSON, protobuf and plain text, plus `@derive(vein.Form)` and
-   `@derive(vein.Validate)`.
+   TOML, MessagePack, BSON, protobuf, plain text and NDJSON, plus `@derive(vein.Form)` extras
+   and `@derive(vein.Validate)` rules.
 5. [Extractors, rejections and content negotiation](extractors.md): `FromRequestParts` and
-   `FromRequest`, built-in wrappers (`Json`, `Query`, `FormBody`, `Uri`, `Headers`,
+   `FromRequest`, built-in wrappers (`Json`, `JsonLines`, `Query`, `FormBody`, `Uri`, `Headers`,
    `MappedForm`, `Validated`, `BearerToken`, `BasicCredentials`, typed header guards),
+   `Option` / `Either` / tuple / `WithRejection` composition, metadata guards, `CookieJar`,
    `Rejection`, and `Accept` negotiation.
 6. [Error catchers, lifecycle hooks and config files](errors-lifecycle-config.md): status and
-   default catchers, `on_startup` / `on_shutdown`, TOML config with profiles, `VEIN_*` env
-   overlays, and the `Lifecycle` handle.
+   default catchers, `on_startup` / `on_shutdown`, named fairings, TOML config with profiles,
+   `VEIN_*` env overlays, and the `Lifecycle` handle.
 7. [Uploads and file responses](uploads-and-files.md): `FormPart`, multipart fields and files,
-   `save_uploaded_file`, chunked `save_uploads`, `c.file`, and attachments.
+   `save_uploaded_file`, chunked `save_uploads`, `TempFile`, `c.file`, and attachments.
 8. [Cookies and sessions](cookies-and-sessions.md): cookie attributes, signed cookies, key
-   rings, encrypted cookies, `Engine.sessions`, and session helpers.
+   rings, encrypted cookies, flash messages, `Engine.sessions`, and session helpers.
 9. [Templates and structured renderers](templates-and-renderers.md): template syntax with
    layouts, partials, loops, conditionals and escaping, loading or reloading templates from
    disk, and XML/YAML/TOML/CSV/MessagePack/protobuf/BSON renderers.

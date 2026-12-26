@@ -65,6 +65,14 @@ priv fn run_tls_app(move e: Engine, addr: str, move server: tls.TlsServer, use_s
             fail err
         },
     }
+    let s_fail: Option<SentinelFailure> = e.check_sentinels()
+    if s_fail is .Some(sf) {
+        let s_name: str = sf.name.clone()
+        let s_msg: str = sf.message.clone()
+        tls.TlsServer.close(move server)
+        drop_engine(move e)
+        fail Error.SentinelFailed { name: s_name, message: s_msg }
+    }
     let sc: http.ServerConfig = bound_config(e, bind_any, port)
     let pipe_cfg: http.PipeConfig = transport_pipe_config(e)
     let sig_opt: Option<std.sys.SignalWatcher> = if use_signals { open_stop_signals() } else { .None }
@@ -162,6 +170,13 @@ pub fn run_tls_on_signals(move e: Engine, addr: str, move server: tls.TlsServer)
 priv fn run_unix_app(move e: Engine, path: str, use_signals: bool, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     let stop: Shutdown = e.shutdown_handle()
     defer Shutdown.release(move stop)
+    let s_fail: Option<SentinelFailure> = e.check_sentinels()
+    if s_fail is .Some(sf) {
+        let s_name: str = sf.name.clone()
+        let s_msg: str = sf.message.clone()
+        drop_engine(move e)
+        fail Error.SentinelFailed { name: s_name, message: s_msg }
+    }
     let sc: http.ServerConfig = bound_config(e, false, 0u16)
     let pipe_cfg: http.PipeConfig = transport_pipe_config(e)
     let sig_opt: Option<std.sys.SignalWatcher> = if use_signals { open_stop_signals() } else { .None }
@@ -413,6 +428,13 @@ pub fn Engine.run_h2(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Pol
             fail err
         },
     }
+    let s_fail: Option<SentinelFailure> = e.check_sentinels()
+    if s_fail is .Some(sf) {
+        let s_name: str = sf.name.clone()
+        let s_msg: str = sf.message.clone()
+        drop_engine(move e)
+        fail Error.SentinelFailed { name: s_name, message: s_msg }
+    }
     let options: http.ServeOptions = serve_options(e, bind_any)
     let shutdown: Shutdown = e.shutdown_handle()
     defer Shutdown.release(move shutdown)
@@ -521,6 +543,13 @@ pub fn Engine.run_h2_tls(move e: Engine, addr: str, move server: tls.TlsServer) 
             drop_engine(move e)
             fail err
         },
+    }
+    let s_fail: Option<SentinelFailure> = e.check_sentinels()
+    if s_fail is .Some(sf) {
+        let s_name: str = sf.name.clone()
+        let s_msg: str = sf.message.clone()
+        drop_engine(move e)
+        fail Error.SentinelFailed { name: s_name, message: s_msg }
     }
     let options: http.ServeOptions = serve_options(e, bind_any)
     let shutdown: Shutdown = e.shutdown_handle()

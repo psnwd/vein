@@ -8,10 +8,11 @@ vein.run_with(move e, ":8080", tick)       // + tick hook every ServerConfig.tic
 vein.run_on_signals_with(move e, ":8080", tick)   // both
 ```
 
-`run` / `e.run(addr)` need `std.sys.Net`, `std.sys.Poll`, `std.sys.Clock`, and `std.sys.Stdio`
-(provide `std.sys.Host` in `main`) and fail with `vein.Error` (`Error.BadAddr`,
-`Error.RouteConflict`, `Error.ServeFailed`). The `_on_signals` variants also need
-`std.sys.Signals` (also part of `std.sys.Host`) and watch `SIGINT` + `SIGTERM`.
+`run` / `e.run(addr)` need `std.sys.Net`, `std.sys.Poll`, `std.sys.Clock`, `std.sys.Stdio`, and
+`std.sys.Fs` (provide `std.sys.Host` in `main`) and fail with `vein.Error` (`Error.BadAddr`,
+`Error.RouteConflict`, `Error.ServeFailed`, `Error.SentinelFailed { name, message }`). The
+`_on_signals` variants also need `std.sys.Signals` (also part of `std.sys.Host`) and watch
+`SIGINT` + `SIGTERM`.
 `Engine.run_exchange*` has the same four forms (`run_exchange`, `run_exchange_with`,
 `run_exchange_on_signals`, `run_exchange_on_signals_with`) for SSE/WebSocket/streaming servers.
 When providing services for `main`, `std.sys.Host` already bundles `Fs`, `Clock`, `Net`, `Env`,
@@ -103,3 +104,40 @@ promptly; while WebSocket sessions are live it services them every few milliseco
 Route-table errors (duplicate routes, ambiguous patterns, malformed patterns) surface when the
 `VeinApp` layer compiles the router at startup: `run` returns `Error.RouteConflict`; in tests
 the request returns status `500` with `TestResponse.error` set to the `RouteConflict` text.
+
+## Startup sentinels
+
+Sentinels are named preflight checks that run before a server binds its address:
+
+```blood
+fn check_database() -> Option<str> {
+    if std.sys.Env.var("DATABASE_URL") is .None { .Some("DATABASE_URL is not set") } else { .None }
+}
+
+e.sentinel("database", check_database)
+```
+
+A check returns `.None` to pass or `.Some(message)` to fail. Sentinels run in registration
+order; re-registering the same name replaces the check in place. `e.check_sentinels()` returns
+the first failure as `Option<vein.SentinelFailure { name, message }>` (or `.None`), and
+`e.sentinel_count()` reports how many are registered. Every `run*` variant (app, exchange, TLS,
+Unix, HTTP/2) runs the checks before binding and fails with
+`Error.SentinelFailed { name, message }` without starting the server. Checks are plain
+`fn() -> Option<str>` values, so effectful checks that need services must run in `main` and
+store their result before registration, or be called from a tick hook.
+
+## Sharing one engine across listeners
+
+`Engine.share(e)` creates a second linear `Engine` handle for the same application:
+
+```blood
+let tls_engine = vein.Engine.share(e)
+let tls_server = fork { vein.run_tls(move tls_engine, "127.0.0.1:8443", tls_cfg) }
+vein.run_on_signals(move e, "127.0.0.1:8080")?
+```
+
+The new handle gets its own copies of routes, middleware, config, catchers, lifecycle hooks,
+fairings and sentinels, and shares the state store, shutdown flag, telemetry state and cron
+state with the original. A shutdown request through either handle drains both servers, and
+state written by a handler on one listener is visible to handlers on the other. Each handle is
+linear and must be consumed by its own `run*` call (or `e.close()`).
