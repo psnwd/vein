@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/vein-logo-horizontal-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/vein-logo-horizontal-light.svg">
+    <img src="assets/brand/vein-logo-horizontal-light.svg" alt="Vein" width="520">
+  </picture>
+</p>
+
 # Vein
 
 A Gin-style HTTP framework for [Blood](https://github.com/anomalyco/blood), built on Blood's
@@ -99,6 +107,7 @@ Full guides live in [`docs/`](docs/README.md):
 | [Streaming, SSE & WebSockets](docs/streaming.md) | Chunked streams, SSE rooms/replay, WebSocket routes, proxying, Exchange testing |
 | [Testing](docs/testing.md) | In-memory clients, Exchange helpers, live server/SSE/WebSocket testkit |
 | [Examples](docs/examples.md) | All example programs and benchmarks |
+| [Brand and logo](docs/brand.md) | Master SVGs/PNGs, palette, clear space, favicons and app icons |
 | [Cookbook](docs/cookbook.md) | Copy-paste recipes for common API tasks |
 | [Differences from Gin](docs/differences-from-gin.md) | API mapping and intentional divergences |
 

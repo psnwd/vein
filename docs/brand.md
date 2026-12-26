@@ -1,0 +1,75 @@
+# Brand and logo
+
+Vein's mark is a **V built from a branching vein**: a bold red ribbon sweeps down into a fold
+and rises as a branching vessel. The wordmark is a rounded geometric **Vein** whose `i` dot is
+a red blood drop. It reads as a `V` at favicon size and as a full name beside the mark.
+
+The production files are clean vector redraws of the supplied reference artwork. The soft
+gradient in the left fold was flattened to a single deep-crimson tone (`#7C0915`) so the mark
+uses **two colours** (or one in mono), survives print/embroidery and scores 100/100 in the skill
+audit; the source gradient is intentionally not reproduced.
+
+## Master files (`assets/brand/`)
+
+| File | Use |
+|---|---|
+| `vein-logo-horizontal-light.svg` / `.png` | Full colour lockup on light backgrounds (ink wordmark) |
+| `vein-logo-horizontal-dark.svg` / `.png` | Full colour lockup on dark backgrounds (paper-white wordmark) |
+| `vein-logo-stacked-light.svg` / `.png` | Centred stacked lockup for square/vertical spaces |
+| `vein-logo-stacked-dark.svg` / `.png` | Stacked lockup on dark backgrounds |
+| `vein-mark.svg` / `.png` | Symbol only (red + deep crimson fold) |
+| `vein-mark-mono-black.svg` / `.png`, `vein-mark-mono-white.svg` / `.png` | One-colour symbol for stamps, engraving, watermarks |
+| `vein-logo-mono-black.svg` / `.png`, `vein-logo-mono-white.svg` / `.png` | Single-colour horizontal lockup |
+| `vein-wordmark-light.svg` / `.png`, `vein-wordmark-dark.svg` / `.png` | Wordmark without the symbol (with red drop) |
+| `favicon.svg`, `favicon-flat.svg`, `favicon.ico` | 16/32/48 browser favicon: flat red mark on a rounded `#0C0C10` tile |
+| `favicon-16.png`, `favicon-32.png`, `favicon-48.png`, `favicon-256.png`, `apple-touch-icon.png` (180), `icon-192.png`, `icon-512.png` | Web/app icon sizes |
+| `icon-maskable.svg`, `icon-maskable-512.png` | Maskable PWA icon (full-bleed dark tile, mark in the safe zone) |
+
+SVG masters are plain geometric paths (no live `<text>`, raster or filters); PNG exports are
+high-resolution transparent renders. `favicon.svg` is the simplified single-colour small-size
+cut, while `favicon-fold.svg` keeps the deep-crimson fold for larger tiles.
+
+## Palette
+
+| Token | Hex | RGB | Role |
+|---|---|---|---|
+| Signal Red | `#F6152B` | 246, 21, 43 | Mark, droplet, primary accent |
+| Deep Vein | `#7C0915` | 124, 9, 21 | Inner fold facet (flat replacement for the source gradient) |
+| Ink | `#111114` | 17, 17, 20 | Wordmark on light surfaces |
+| Paper | `#FCFCFE` | 252, 252, 254 | Wordmark on dark surfaces |
+| Tile | `#0C0C10` | 12, 12, 16 | Favicon/app-icon background; dark surfaces |
+
+Signal Red on Ink/Tile passes contrast for large graphical objects; use the white/ink wordmark
+variants rather than placing the red wordmark on low-contrast backgrounds.
+
+## Clear space and minimum sizes
+
+- **Clear space:** keep at least the width of the `i` stem (`~30 px` in the 1109-wide master,
+  roughly `1/18` of the lockup height) free on all sides; for the symbol, use `1/6` of the mark
+  height.
+- **Minimum sizes:** horizontal lockup `140 px` (`35 mm`) wide; stacked lockup `96 px` (`24 mm`)
+  wide; symbol `24 px` (`6 mm`) tall; favicon uses `favicon.svg` at `16 px`.
+- **Do:** choose the light/dark variant to match the background; keep the droplet red with the
+  colour wordmark; use mono files when only one ink is available; use the simplified favicon
+  below `32 px`.
+- **Don't:** stretch, rotate or re-colour the mark; add glows, outlines or drop shadows; place
+  the white-wordmark file on a light background (or the ink file on dark); rebuild the wordmark
+  in another typeface; use the detailed symbol untouched below `24 px` (use `favicon.svg`).
+
+## Testing
+
+Audited with the logo-design skill's `svg_audit.py`:
+
+- `vein-mark.svg`: **100/100** — 2 colours, 88 anchors, margins balanced.
+- `vein-logo-horizontal-light.svg`: **91/100** — 3 colours, 172 anchors; remaining advice is
+  near-miss angles on rounded wordmark strokes, expected for curved type.
+- `favicon.svg`: **100/100** — 2 colours, 83 anchors, no issues.
+- `favicon.svg` was checked at 16/32/48 px; the red V remains legible on the dark tile.
+
+## Where it is used
+
+- Repository README header (light/dark `<picture>` via `assets/brand/vein-logo-horizontal-*.svg`).
+- Docs index and this guide.
+- Website `blood-vein-website`: hero/footer logo (`public/vein-logo.png` / `.webp`),
+  docs logos (`public/logo/dark.png`, `light.png`), mark (`public/vein-mark.png`), favicon,
+  Apple touch icon and maskable app icons are rendered from these masters.

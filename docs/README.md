@@ -45,9 +45,10 @@ what you are building. The [README](../README.md) has the feature overview and q
 15. [Cookbook](cookbook.md) — short recipes: JSON API with validation/state, auth, cookie
     sessions, uploads/downloads, streaming/SSE/WS, static files/templates, shutdown/tuning, HTTPS,
     testing handlers.
-16. [Differences from Gin](differences-from-gin.md) — API mapping table and intentional
+16. [Brand and logo](brand.md) — master SVGs/PNGs, palette, clear space, favicons and app icons.
+17. [Differences from Gin](differences-from-gin.md) — API mapping table and intentional
     divergences.
-17. [Deferred work (TODO_LATER.md)](../TODO_LATER.md) — items blocked outside this package
+18. [Deferred work (TODO_LATER.md)](../TODO_LATER.md) — items blocked outside this package
     (async handlers, socket-level streaming, generic layers, HTTP/3, …).
 
 ## Runnable examples
