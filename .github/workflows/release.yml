@@ -25,6 +25,8 @@ jobs:
         uses: anomalyco/blood/.github/actions/setup-blood@v0.0.23
         with:
           version: "0.0.23"
+      - name: Fetch locked packages
+        run: blood pkg fetch
       - run: blood check
       - run: blood test
       - name: Create GitHub release
