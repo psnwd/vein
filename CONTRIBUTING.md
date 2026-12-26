@@ -54,6 +54,28 @@ blood bench -k context
   public APIs or behaviour change.
 - Keep examples in `examples/` runnable and tested.
 
+## Releases
+
+Releases are created from version tags and take their release notes from
+[`CHANGELOG.md`](./CHANGELOG.md).
+
+1. Move the entries for the release from `[Unreleased]` under a version heading in
+   `CHANGELOG.md`, for example `## [0.1.0] - 2026-12-26`.
+2. Set the matching `version` in `package.blood`.
+3. Commit, then tag and push the tag:
+
+   ```sh
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+The release workflow runs `blood pkg fetch`, `blood check` and `blood test`,
+extracts the section for the tag from `CHANGELOG.md` with
+`.github/scripts/release-notes.py`, and creates or updates the GitHub release
+with that section as its notes. A missing or empty section fails the workflow,
+so update the changelog before tagging. You can also run the workflow from the
+Actions tab with the `tag` input to refresh notes for an existing tag.
+
 ## Commits and pull requests
 
 - Use clear commit messages describing the change and why it was made.
