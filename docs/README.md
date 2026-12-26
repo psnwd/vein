@@ -10,11 +10,11 @@ If an AI assistant or coding agent is writing Vein code, point it at
 [LLM guide](llm-guide.md) first. It covers the mental model, common tasks, gotchas and where to
 find things in the source. The short versions are:
 
-- [`skills/vein/SKILL.md`](../skills/vein/SKILL.md): an installable agent skill with the rules
+- [`skills/SKILL.md`](skills/SKILL.md): an installable agent skill with the rules
   and a compact API map.
-- [`skills/vein/references/quick-reference.md`](../skills/vein/references/quick-reference.md):
+- [`skills/references/quick-reference.md`](skills/references/quick-reference.md):
   the public API grouped by area.
-- [`skills/vein/references/troubleshooting.md`](../skills/vein/references/troubleshooting.md):
+- [`skills/references/troubleshooting.md`](skills/references/troubleshooting.md):
   fixes for common Blood compiler errors and Vein runtime problems.
 - [`llms.txt`](../llms.txt): a compact link index for LLM tooling.
 - [`AGENTS.md`](../AGENTS.md): repository rules and verification steps for coding agents.

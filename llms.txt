@@ -2,12 +2,12 @@
 
 > Vein is an HTTP web framework for Blood, built on pkg/http. It gives Blood projects routing, middleware, typed extraction and binding, validation, sessions, templates, streaming, SSE, WebSockets, graceful shutdown, TLS and HTTP/2, plus in-memory and live test helpers.
 
-Use this file as a compact map of the repository. For a single starting point suited to LLMs, read `docs/llm-guide.md`. For an installable agent skill, read `skills/vein/SKILL.md`.
+Use this file as a compact map of the repository. For a single starting point suited to LLMs, read `docs/llm-guide.md`. For an installable agent skill, read `docs/skills/SKILL.md`.
 
 ## Start here
 
 - [LLM guide](docs/llm-guide.md): practical guide for AI assistants, with core concepts, recipes, gotchas and file map
-- [Agent skill](skills/vein/SKILL.md): skill instructions, quick API map and troubleshooting links
+- [Agent skill](docs/skills/SKILL.md): skill instructions, quick API map and troubleshooting links
 - [README](README.md): overview, install manifest, feature list and docs index
 - [Getting started](docs/getting-started.md): project layout, dependencies, capabilities, first server
 - [Cookbook](docs/cookbook.md): short copy-paste recipes for common tasks
@@ -29,8 +29,8 @@ Use this file as a compact map of the repository. For a single starting point su
 
 ## Reference and project files
 
-- [Quick reference](skills/vein/references/quick-reference.md): public API grouped by area
-- [Troubleshooting](skills/vein/references/troubleshooting.md): common compiler and runtime problems
+- [Quick reference](docs/skills/references/quick-reference.md): public API grouped by area
+- [Troubleshooting](docs/skills/references/troubleshooting.md): common compiler and runtime problems
 - [Examples](examples/README.md): runnable Blood programs and walkthroughs
 - [Brand and logo](docs/brand.md): logo files, palette and usage
 - [Documentation index](docs/README.md): all guides in reading order

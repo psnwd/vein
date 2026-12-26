@@ -3,7 +3,7 @@
 This page is a practical guide for AI assistants working on a codebase that uses Vein. It is
 short on purpose: read this first, then open the specific guide you need from
 [`docs/README.md`](README.md). For an installable agent skill, see
-[`skills/vein/SKILL.md`](../skills/vein/SKILL.md). For a compact link index, see
+[`skills/SKILL.md`](skills/SKILL.md). For a compact link index, see
 [`llms.txt`](../llms.txt).
 
 ## The 60 second version

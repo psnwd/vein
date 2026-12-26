@@ -165,9 +165,9 @@ Vein ships a guide and a skill so coding assistants can start without reading ev
 | File | Purpose |
 |---|---|
 | [LLM guide](docs/llm-guide.md) | Core ideas, common tasks, gotchas and a map of the source files |
-| [Agent skill](skills/vein/SKILL.md) | Installable skill with rules, a quick API map and links to references |
-| [Quick reference](skills/vein/references/quick-reference.md) | Public API grouped by area |
-| [Troubleshooting](skills/vein/references/troubleshooting.md) | Common Blood compiler errors and Vein runtime fixes |
+| [Agent skill](docs/skills/SKILL.md) | Installable skill with rules, a quick API map and links to references |
+| [Quick reference](docs/skills/references/quick-reference.md) | Public API grouped by area |
+| [Troubleshooting](docs/skills/references/troubleshooting.md) | Common Blood compiler errors and Vein runtime fixes |
 | [`llms.txt`](llms.txt) | Compact link index for LLM tooling |
 | [Agent notes](AGENTS.md) | Repository rules and verification steps for coding agents |
 
