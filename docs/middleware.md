@@ -1,0 +1,94 @@
+# Built-in middleware
+
+- `vein.logger` — access logger; `vein.default()` installs it for you. It measures the chain with
+  `std.perf.now_ns` and logs `[vein] METHOD PATH -> STATUS (Nus)` through the layer's stderr
+  flush.
+- `e.basic_auth(user, password)` — adds HTTP Basic auth to the current (group-scoped) middleware
+  stack. Accepted requests get the username in `c.must_get("user")` (Gin's `AuthUserKey`);
+  failures answer `401` with `WWW-Authenticate: Basic realm="Authorization Required"`.
+- `e.cors(allow_origins)` — CORS middleware. `allow_origins` is a comma-separated list of allowed
+  origins or `"*"`. Allowed `Origin` requests get `Access-Control-Allow-Origin` (and
+  `Vary: Origin` for explicit lists); `OPTIONS` preflight requests (carrying
+  `Access-Control-Request-Method`) get allowed methods, the requested headers echoed back,
+  `Access-Control-Max-Age: 600`, and are answered `204` without running the handler. Use it at
+  engine level so preflight for every path (including unknown ones) is answered.
+- `e.request_id()` — echoes a valid incoming `X-Request-ID` (1..=128 bytes) or assigns
+  `req-<n>`, sets it as the `X-Request-ID` response header, and stores it under the
+  `"request_id"` context key.
+- `e.secure_headers()` — sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
+  `Referrer-Policy: no-referrer` unless the handler already set each header.
+- `e.gzip()` / `e.gzip_with(level, min_size)` — gzip response compression (`std.compress.gzip`).
+  Compresses buffered responses only when the client accepts gzip (`Accept-Encoding: gzip`, honoring
+  `q=0` and `*`), the body is at least `min_size` bytes (default `512`), the content type is
+  compressible, and no `Content-Encoding` is already set. Adds `Content-Encoding: gzip` and
+  `Vary: Accept-Encoding`; `HEAD`, `204`/`304`, `c.file`, and chunked streams are left alone.
+- `e.body_limit(bytes)` — per-route/per-group request body limit. Requests whose
+  `Content-Length` or buffered body exceeds `bytes` get `413` `{"error":"request body too large"}`
+  without running the handler. The server-level `Engine.set_max_body` limit still applies first.
+- `e.timeout_ms(ms)` — cooperative request timeout: if the handler chain runs longer than `ms`,
+  the buffered response is replaced with `504` `{"error":"request timeout"}`. Handlers run
+  synchronously on the reactor thread and cannot be preempted mid-run, so a slow handler finishes
+  and its result is discarded. The budget is stored under `timeout_ms`; handlers can check
+  `c.timeout_remaining_ms()`.
+- `e.rate_limit(requests_per_second, burst)` / `e.rate_limit_global(...)` — token-bucket rate
+  limiting backed by `pkg/ratelimit`, keyed by `c.real_client_ip()` (or one global bucket).
+  Rejected requests get `429`, `Retry-After`, and `{"error":"rate limit exceeded"}`. Limiter state
+  lives in the engine's shared telemetry table and is capped at 4096 buckets (cleared when full).
+  When no trusted proxy is configured `c.real_client_ip()` returns `""`, so forwarding headers
+  cannot be rotated to open fresh buckets; all such requests share the limiter's `"unknown"`
+  bucket. Configure `set_trusted_proxies` when (and only when) the server sits behind proxies that
+  overwrite/append `X-Forwarded-For` and cannot be reached directly by clients.
+- `e.basic_accounts([BasicAccount { user, password }, ...])` — HTTP Basic auth that accepts any
+  configured account; sets `"user"` and `"auth_method": "basic"`. `e.basic_auth(user, password)`
+  still guards a single account.
+- `e.api_keys([...])` / `e.api_keys_header(header_name, [...])` — API-key auth (`X-API-Key` by
+  default), constant-time key comparison; failures answer `401` `{"error":"unauthorized"}`.
+  Accepted requests get `"api_key"` and `"auth_method": "api_key"`.
+- `e.jwt_hs256(secret, issuer, audience)` / `e.jwt_auth(JwtAuthConfig { ... })` — JWT Bearer auth
+  backed by `pkg/jwt` (HMAC `HS256`/`HS384`/`HS512` or `EdDSA` with a Base64 Ed25519 public key).
+  Verifies signature, algorithm allowlist, `exp`, optional `iss`/`aud`/`typ`, and leeway; sets
+  `"user"` (the `sub`), `"jwt.sub"`, `"jwt.iss"`, `"jwt.aud"`, `"jwt.jti"`, and
+  `"auth_method": "bearer"`. Failures answer `401` with a `WWW-Authenticate: Bearer ...` challenge.
+  JWT verification uses the wall-clock time sampled when the request started (`c.now_unix()`).
+- `e.csrf()` / `e.csrf_with(CsrfConfig { ... })` — double-submit-cookie CSRF protection. Safe
+  methods (`GET`/`HEAD`/`OPTIONS`/`TRACE`) ensure a token cookie (readable by JavaScript,
+  `SameSite=Lax`) and expose it through `c.csrf_token()`. Unsafe methods must echo the cookie in
+  the configured header (`X-CSRF-Token` by default) or form field (`_csrf`); otherwise they get
+  `403` `{"error":"invalid csrf token"}`.
+- `e.set_trusted_proxies("127.0.0.1,10.0.0.0/8")` - configures trusted proxy IPs/CIDRs (IPv4 and
+  IPv6, or `"*"`). `c.real_client_ip()` walks `X-Forwarded-For` right to left and returns the first
+  address that is not a trusted proxy, so client-spoofed leftmost entries are ignored (falling
+  back to `X-Real-IP` when `X-Forwarded-For` is absent). **Without trusted proxies
+  `c.real_client_ip()` returns `""`** and ignores forwarding headers completely, because they are
+  client-controlled. `c.client_ip()` still returns the leftmost `X-Forwarded-For` entry (or
+  `X-Real-IP`) for display/legacy use; do not key security decisions on it when directly
+  exposed. (`pkg/http`'s buffered request has no peer address, so resolution is header-derived:
+  configure trusted proxies only when the service sits behind them and is not directly
+  reachable.)
+- `e.structured_logger()` — JSON access log through `c.log`: one `AccessLogRecord` per request
+  (`ts_unix_ms`, `method`, `path`, `route`, `status`, `duration_us`, `duration_ms`, `client_ip`,
+  `request_id`, `user`, `user_agent`, `bytes`). `vein.access_log_record(c, elapsed_ns)` builds the
+  record for custom sinks.
+- `e.metrics("/metrics")` — Prometheus metrics via `pkg/metrics`: instrumented routes (registered
+  after `e.metrics`) record `http_requests_total{method,route,status}` and
+  `http_request_duration_seconds{method,route}`; `GET /metrics` serves Prometheus text exposition
+  (`text/plain; version=0.0.4; charset=utf-8`). `e.metrics_middleware()` adds instrumentation
+  without the scrape route; `e.metrics_text()` and `c.metrics_scrape()` expose the text directly.
+- `e.tracing("service-name")` — OpenTelemetry server spans via `pkg/otel`: extracts W3C
+  `traceparent`/`tracestate`, starts a `.Server` span `"METHOD route"` with HTTP attributes, sets
+  `.Error` on `5xx` (else `.Ok`), writes the finished span's `traceparent` to the response, and
+  buffers spans in an in-memory `otel.BatchProcessor` (`Engine.take_spans` / `Context.take_spans`
+  drain them for tests or a custom OTLP exporter).
+- `e.cors_with(CorsConfig { ... })` — full CORS policy: `allow_origins`, `allow_methods`
+  (default `GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS`, or `["*"]`), `allow_headers` (default
+  echoes `Access-Control-Request-Headers`, fallback `Content-Type, Authorization`; `["*"]` echoes),
+  `expose_headers`, `allow_credentials` (wildcard origins are reflected as the request `Origin`
+  when credentials are enabled), and `max_age_secs` (`0` omits `Access-Control-Max-Age`). Disallowed
+  preflight methods answer `204` without CORS headers. `e.cors(origins)` remains the shorthand with
+  default methods/headers.
+- **Recovery has no counterpart.** Blood runtime traps (bounds, overflow, ...) are not
+  recoverable and exit the process; handlers have no `fails` clause, so vein avoids trapping on
+  request data and answers `4xx` responses instead (`bind_json`, `param`, ...).
+
+Writing your own middleware is just a function `fn(mut c: vein.Context)` passed to `e.use(...)`,
+`g.use(...)`, or `e.handle(method, path, [mw, ..., handler])`.
