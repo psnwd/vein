@@ -42,12 +42,8 @@ pub struct Route {
     priv static_prefix: str = "",
     /// Fixed relative path for a single-file route (empty for directory mounts).
     priv static_raw: str = "",
-    /// SPA fallback file relative to `static_root` (empty for none).
-    priv static_fallback: str = "",
-    /// Whether directories without an index file answer an HTML listing.
-    priv static_listing: bool = false,
-    /// Whether `.br` / `.gz` siblings are selected from `Accept-Encoding`.
-    priv static_precompressed: bool = false,
+    /// Static-file mount options (`Engine.static_dir_with` / `Engine.static_file`).
+    priv static_options: StaticOptions = StaticOptions {},
     /// Route name for `Engine.url` / `Engine.url_with` URL building (`""` = unnamed).
     pub name: str = "",
     /// Free-form route description (`Engine.describe_route`).
@@ -103,6 +99,8 @@ pub struct Engine {
     priv redirect_trailing_slash: bool = false,
     priv redirect_fixed_path: bool = false,
     priv ws_max_message: u64 = 1_048_576u64,
+    /// Whether automatic `OPTIONS` responses list allowed methods for a path.
+    priv auto_options: bool = false,
     /// Proxy lane configuration for `Engine.run_exchange*` (`None` uses the proxy default).
     priv pipe_config: Option<http.PipeConfig> = .None,
     /// Status-code error catchers registered with `Engine.catcher` (`(status, handler)`).
@@ -150,6 +148,7 @@ pub fn Engine.new() -> Engine {
         redirect_trailing_slash: false,
         redirect_fixed_path: false,
         ws_max_message: 1_048_576u64,
+        auto_options: false,
         pipe_config: .None,
         status_catchers: [],
         default_catcher: .None,
@@ -208,6 +207,7 @@ pub fn Engine.share(e: Engine) -> Engine {
         redirect_trailing_slash: e.redirect_trailing_slash,
         redirect_fixed_path: e.redirect_fixed_path,
         ws_max_message: e.ws_max_message,
+        auto_options: e.auto_options,
         pipe_config: e.pipe_config,
         status_catchers: e.status_catchers.clone(),
         default_catcher: e.default_catcher,
@@ -450,15 +450,44 @@ priv fn static_noop(mut _c: Context) {
 ///
 /// Path traversal, symlinks, directory index (`index.html`), ETag/Last-Modified, conditional and
 /// Range requests are handled by `pkg/http`'s `serve_file`.
-/// Options for `Engine.static_dir_with`: SPA fallback, precompressed siblings and directory listing.
+/// Options for `Engine.static_dir_with` and `Engine.static_file`: SPA fallback, precompressed and
+/// dynamically compressed responses, directory listing and the underlying `http.FileOptions`.
+@derive(std.Eq, std.Show)
 pub struct StaticOptions {
     /// Serve an HTML directory listing for directories without an index file.
     pub directory_listing: bool = false,
+    /// Sort directory listing entries alphabetically (case-sensitive by code point).
+    pub listing_sort: bool = true,
+    /// Include entries flagged hidden by the filesystem layer in directory listings.
+    pub listing_include_hidden: bool = false,
     /// File served (relative to the static root) for missing paths, for example `"index.html"`
     /// for a single-page app (GET/HEAD only). Empty leaves 404 responses untouched.
     pub spa_fallback: str = "",
     /// Serve `<path>.br` or `<path>.gz` siblings when the client accepts `br` or `gzip`.
     pub precompressed: bool = true,
+    /// Compress uncompressed static files on the fly when no sibling matched (gzip, deflate or
+    /// zstd negotiated from `Accept-Encoding`).
+    pub dynamic_compression: bool = true,
+    /// Compression level for dynamic static compression (`1..9`, clamped).
+    pub compression_level: u8 = 6u8,
+    /// Minimum uncompressed body size for dynamic static compression.
+    pub compression_min_size: u64 = 512u64,
+    /// Directory index file name (empty disables index lookup and leaves directory handling to
+    /// `directory_listing` or the SPA fallback).
+    pub index: str = "index.html",
+    /// `Cache-Control` value sent with static files (empty omits the header).
+    pub cache_control: str = "",
+    /// Symlink policy passed to `http.serve_file` (`.Forbid` by default, `.WithinRoot` follows
+    /// links that stay inside the root).
+    pub symlinks: http.SymlinkPolicy = .Forbid,
+    /// Redirect directory requests without a trailing slash.
+    pub redirect_trailing_slash: bool = true,
+    /// Maximum file size buffered by `http.serve_file` (`0` uses the `pkg/http` default).
+    pub max_buffered_bytes: u64 = 16_777_216u64,
+    /// Send `X-Content-Type-Options: nosniff` with static files.
+    pub nosniff: bool = true,
+    /// Sniff `Content-Type` when the extension is unknown.
+    pub sniff_content_type: bool = true,
 }
 
 /// Serves `dir` under `url_prefix` (Gin's `Static`). Middleware runs as for normal routes; path
@@ -487,9 +516,7 @@ pub fn Engine.static_dir_with(mut e: Engine, url_prefix: str, dir: str, options:
         static_root: .Some(dir.clone()),
         static_prefix: mount.clone(),
         static_raw: "",
-        static_fallback: options.spa_fallback.clone(),
-        static_listing: options.directory_listing,
-        static_precompressed: options.precompressed,
+        static_options: options.clone(),
     }
     e.route_table.push(move r)
     if mount.len() > 0u64 {
@@ -508,9 +535,7 @@ pub fn Engine.static_dir_with(mut e: Engine, url_prefix: str, dir: str, options:
             static_root: .Some(dir.clone()),
             static_prefix: mount,
             static_raw: "/",
-            static_fallback: options.spa_fallback.clone(),
-            static_listing: options.directory_listing,
-            static_precompressed: options.precompressed,
+            static_options: options.clone(),
         }
         e.route_table.push(move exact)
     }
@@ -534,6 +559,7 @@ pub fn Engine.static_file(mut e: Engine, url_path: str, file_path: str) {
         static_root: .Some(dir),
         static_prefix: full,
         static_raw: "/$name",
+        static_options: StaticOptions {},
     }
     e.route_table.push(move r)
 }
@@ -552,6 +578,41 @@ pub fn Engine.config(e: Engine, key: str) -> Option<str> {
     }
 }
 
+/// Reads a configuration entry as a boolean (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`).
+pub fn Engine.config_bool(e: Engine, key: str) -> Option<bool> {
+    let .Some(raw) = e.config(key) else { return .None }
+    let lower: str = std.text.ascii_lower_str(raw.trim().clone())
+    if lower == "1" || lower == "true" || lower == "yes" || lower == "on" { return .Some(true) }
+    if lower == "0" || lower == "false" || lower == "no" || lower == "off" { return .Some(false) }
+    .None
+}
+
+/// Reads a configuration entry as an unsigned integer.
+pub fn Engine.config_u64(e: Engine, key: str) -> Option<u64> {
+    let .Some(raw) = e.config(key) else { return .None }
+    try { .Some(std.num.parse_u64(raw.trim())?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Enables automatic `OPTIONS` responses: an `OPTIONS` request for a path with registered
+/// routes but no explicit `OPTIONS` route answers `204 No Content` with `Allow` listing the
+/// path's methods (`GET` implies `HEAD`, and `OPTIONS` is always included). Middleware still
+/// runs first, so CORS preflight keeps its own response.
+pub fn Engine.auto_options(mut e: Engine) {
+    e.auto_options = true
+}
+
+/// Turns automatic `OPTIONS` handling on or off (`Engine.auto_options`).
+pub fn Engine.set_auto_options(mut e: Engine, on: bool) {
+    e.auto_options = on
+}
+
+/// Whether automatic `OPTIONS` handling is enabled.
+pub fn Engine.auto_options_enabled(e: Engine) -> bool {
+    e.auto_options
+}
 /// Sets the largest accepted request body in bytes (`0` keeps the server default of 1 MiB).
 /// Used by `Engine.run`.
 pub fn Engine.set_max_body(mut e: Engine, bytes: u64) {

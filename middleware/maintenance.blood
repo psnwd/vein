@@ -1,0 +1,43 @@
+/// Maintenance-mode middleware: answers every request in its scope with `503 Service
+/// Unavailable`, a `Retry-After` header and a small JSON error body.
+namespace vein
+
+/// Config key holding the `Retry-After` seconds value while maintenance mode is active.
+pub const MAINTENANCE_RETRY_CONFIG: str = "vein.maintenance.retry_after"
+/// Config key holding the optional custom JSON error message.
+pub const MAINTENANCE_MESSAGE_CONFIG: str = "vein.maintenance.message"
+
+/// Adds maintenance mode to the current middleware stack: every request reaching the route
+/// answers `503` with `Retry-After: <retry_after_secs>` and
+/// `{"error":"service unavailable"}` without running the handler. Register it at engine level
+/// (or inside a group for partial maintenance); routes registered after a group ends are
+/// unaffected.
+pub fn Engine.maintenance(mut e: Engine, retry_after_secs: u64) {
+    let secs: str = ""
+    secs.push_u64(retry_after_secs)
+    e.set_config(MAINTENANCE_RETRY_CONFIG, secs)
+    e.set_config(MAINTENANCE_MESSAGE_CONFIG, "")
+    e.use(maintenance_guard)
+}
+
+/// Like `Engine.maintenance`, with a custom JSON `error` message.
+pub fn Engine.maintenance_with(mut e: Engine, retry_after_secs: u64, message: str) {
+    let secs: str = ""
+    secs.push_u64(retry_after_secs)
+    e.set_config(MAINTENANCE_RETRY_CONFIG, secs)
+    e.set_config(MAINTENANCE_MESSAGE_CONFIG, message)
+    e.use(maintenance_guard)
+}
+
+/// Maintenance middleware; see `Engine.maintenance`.
+pub fn maintenance_guard(mut c: Context) {
+    let retry: str = c.config(MAINTENANCE_RETRY_CONFIG) ?? ""
+    if retry.len() == 0u64 {
+        c.next()
+        return
+    }
+    c.header_set("Retry-After", retry)
+    let custom: str = c.config(MAINTENANCE_MESSAGE_CONFIG) ?? ""
+    let message: str = if custom.len() > 0u64 { custom } else { "service unavailable" }
+    c.abort_with_json<BindError>(503u16, BindError { error: message })
+}

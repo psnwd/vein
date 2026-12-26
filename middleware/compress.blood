@@ -220,6 +220,11 @@ priv fn compress_bytes(coding: str, level: u8, data: [u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Compresses `data` with the named encoding (`gzip`, `deflate` or `zstd`) at `level`, or
+/// returns `None` when the encoding is unsupported or compression fails.
+pub fn compress_payload(coding: str, level: u8, data: [u8]) -> Option<Vec<u8>> {
+    compress_bytes(coding, level, data)
+}
 /// Quality assigned to `coding` by an `Accept-Encoding` header, or `0.0` when it is not acceptable.
 pub fn encoding_quality(value: str, coding: str) -> f64 {
     let explicit: f64 = -1.0

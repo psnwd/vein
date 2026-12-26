@@ -501,6 +501,108 @@ pub fn live_request(srv: LiveServer, method: str, target: str, headers: Vec<(str
     LiveResponse { status, headers: move response_headers, body: move decoded, error: .None }
 }
 
+/// Sends a live request with a raw byte body; `Content-Length` is added when `body` is non-empty.
+pub fn live_request_bytes(
+    srv: LiveServer,
+    method: str,
+    target: str,
+    headers: Vec<(str, str)> = [],
+    body: [u8] = b"",
+) -> LiveResponse needs { std.sys.Net } {
+    let fd_opt: Option<std.os.Fd> = live_connect(srv.port)
+    let .Some(fd) = fd_opt else { return live_failed("connect failed") }
+    defer std.sys.Net.close_quiet(move fd)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(method)
+    out.push_str(" ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+    out.push_u64(srv.port.to_u64())
+    out.push_str("\r\nConnection: close\r\n")
+    for i in 0..headers.len() {
+        out.push_str(headers[i].0)
+        out.push_str(": ")
+        out.push_str(headers[i].1)
+        out.push_str("\r\n")
+    }
+    if body.len > 0u64 {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if body.len > 0u64 { out.push_bytes(body) }
+    match try std.sys.Net.send(fd, out.view_of()) {
+        .Ok(_) => {},
+        .Err(_) => return live_failed("send failed"),
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !live_read_all(fd, mut raw) { return live_failed("recv failed") }
+    let bytes: [u8] = raw.view_of()
+    let head_opt: Option<LiveHead> = live_parse_head(bytes)
+    let .Some(head) = head_opt else { return live_failed("malformed HTTP response") }
+    let LiveHead { status, headers: response_headers, body_start } = head
+    let body_bytes: [u8] = bytes[body_start..bytes.len]
+    let chunked: bool = false
+    for pair in response_headers {
+        if pair.0.eq_ignore_ascii_case("Transfer-Encoding") && live_contains_ci(pair.1, "chunked") {
+            chunked = true
+        }
+    }
+    let decoded: Vec<u8> = []
+    if chunked {
+        let decoded_opt: Option<Vec<u8>> = live_decode_chunked(body_bytes)
+        let .Some(v) = decoded_opt else { return live_failed("malformed chunked body") }
+        decoded = move v
+    } else {
+        decoded.push_bytes(body_bytes)
+    }
+    LiveResponse { status, headers: move response_headers, body: move decoded, error: .None }
+}
+
+/// Sends a live `POST target` request with raw `body` bytes and `content_type`.
+pub fn live_post_bytes(srv: LiveServer, target: str, content_type: str, body: [u8]) -> LiveResponse needs { std.sys.Net } {
+    let headers: Vec<(str, str)> = [("Content-Type", content_type.clone())]
+    live_request_bytes(srv, "POST", target, headers, body)
+}
+
+/// One file part for `vein.live_post_multipart`.
+pub struct LiveFile {
+    pub field: str,
+    pub filename: str,
+    pub content_type: str = "application/octet-stream",
+    pub data: Vec<u8> = [],
+}
+
+priv fn live_mp_push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_str(text)
+}
+
+/// Builds a `multipart/form-data` body from plain text `fields` and `files`.
+pub fn live_multipart_body(boundary: str, fields: Vec<(str, str)>, files: Vec<LiveFile>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..fields.len() {
+        live_mp_push_text(mut out, "--${boundary}\r\nContent-Disposition: form-data; name=\"${fields[i].0}\"\r\n\r\n${fields[i].1}\r\n")
+    }
+    for i in 0..files.len() {
+        let f: LiveFile = files[i].clone()
+        live_mp_push_text(mut out, "--${boundary}\r\nContent-Disposition: form-data; name=\"${f.field}\"; filename=\"${f.filename}\"\r\nContent-Type: ${f.content_type}\r\n\r\n")
+        out.push_bytes(f.data.view_of())
+        live_mp_push_text(mut out, "\r\n")
+    }
+    live_mp_push_text(mut out, "--${boundary}--\r\n")
+    let raw: [u8] = out.view_of()
+    let copy: Vec<u8> = []
+    copy.push_bytes(raw)
+    move copy
+}
+
+/// Sends a live multipart `POST` request to `target`.
+pub fn live_post_multipart(srv: LiveServer, target: str, boundary: str, fields: Vec<(str, str)>, files: Vec<LiveFile>) -> LiveResponse needs { std.sys.Net } {
+    let body: Vec<u8> = live_multipart_body(boundary, fields, files)
+    let headers: Vec<(str, str)> = [("Content-Type", "multipart/form-data; boundary=${boundary}")]
+    live_request_bytes(srv, "POST", target, headers, body.view_of())
+}
 /// Sends a live `GET target` request to `srv`.
 pub fn live_get(srv: LiveServer, target: str) -> LiveResponse needs { std.sys.Net } {
     live_request(srv, "GET", target)
@@ -512,6 +614,162 @@ pub fn live_post_json(srv: LiveServer, target: str, json: str) -> LiveResponse n
     live_request(srv, "POST", target, headers, json)
 }
 
+/// Stateful live HTTP client with a cookie jar and redirect following. Create it with
+/// `vein.live_client(srv)`; cookies received through `Set-Cookie` are stored and sent on later
+/// requests (use `set_cookie` / `clear_cookies` to manage them manually).
+pub struct LiveClient {
+    priv srv: LiveServer,
+    priv cookies: Vec<(str, str)>,
+    /// Maximum redirects followed per request (default `5`; `0` disables following).
+    pub max_redirects: u64 = 5u64,
+}
+
+/// Creates a `LiveClient` for `srv` with an empty cookie jar and up to 5 redirects followed.
+pub fn live_client(srv: LiveServer) -> LiveClient {
+    LiveClient { srv, cookies: [], max_redirects: 5u64 }
+}
+
+/// Current cookie value for `name`, or `None`.
+pub fn LiveClient.cookie(cl: LiveClient, name: str) -> Option<str> {
+    for i in 0..cl.cookies.len() {
+        if cl.cookies[i].0 == name { return .Some(cl.cookies[i].1.clone()) }
+    }
+    .None
+}
+
+/// Sets (or replaces) a cookie in the client's jar.
+pub fn LiveClient.set_cookie(mut cl: LiveClient, name: str, value: str) {
+    for i in 0..cl.cookies.len() {
+        if cl.cookies[i].0 == name {
+            cl.cookies[i] = (name.clone(), value.clone())
+            return
+        }
+    }
+    cl.cookies.push((name.clone(), value.clone()))
+}
+
+/// Removes every cookie from the client's jar.
+pub fn LiveClient.clear_cookies(mut cl: LiveClient) {
+    cl.cookies = []
+}
+
+/// Number of cookies currently stored.
+pub fn LiveClient.cookie_count(cl: LiveClient) -> u64 {
+    cl.cookies.len()
+}
+
+priv fn live_client_absorb_cookies(mut cl: LiveClient, headers: Vec<(str, str)>) {
+    for i in 0..headers.len() {
+        if !headers[i].0.eq_ignore_ascii_case("Set-Cookie") { continue }
+        let raw: str = headers[i].1.trim().clone()
+        let semi: u64 = match try raw.find(";") {
+            .Ok(v) => v,
+            .Err(_) => raw.len(),
+        }
+        let pair: str = raw[..semi].trim().clone()
+        let eq: u64 = match try pair.find("=") {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let name: str = pair[..eq].trim().clone()
+        let value: str = pair[eq + 1u64..].trim().clone()
+        if name.len() == 0u64 { continue }
+        let lower: str = std.text.ascii_lower_str(raw)
+        let deleted: bool = lower.contains("max-age=0") || value.len() == 0u64
+        if deleted {
+            let kept: Vec<(str, str)> = []
+            for j in 0..cl.cookies.len() {
+                if cl.cookies[j].0 != name { kept.push((cl.cookies[j].0.clone(), cl.cookies[j].1.clone())) }
+            }
+            cl.cookies = move kept
+        } else {
+            cl.set_cookie(name, value)
+        }
+    }
+}
+
+priv fn live_client_location_target(srv: LiveServer, loc: str) -> str {
+    let target: str = loc.trim().clone()
+    if target.starts_with("http://") || target.starts_with("https://") {
+        if target.starts_with(srv.url("/")) {
+            let base: str = srv.url("/")
+            return "/${target[base.len()..]}"
+        }
+        let scheme_end: u64 = match try target.find("://") {
+            .Ok(v) => v + 3u64,
+            .Err(_) => 0u64,
+        }
+        match try target.find_from("/", scheme_end) {
+            .Ok(at) => return target[at..].clone(),
+            .Err(_) => return "/",
+        }
+    }
+    target
+}
+
+/// Performs a request with the jar's cookies (unless the caller passed a `Cookie` header) and
+/// follows up to `max_redirects` `3xx` redirects. `301`/`302` responses to non-GET requests and
+/// `303` switches to `GET` with an empty body; `307`/`308` preserve method and body.
+pub fn LiveClient.request(mut cl: LiveClient, method: str, target: str, headers: Vec<(str, str)>, body: str = "") -> LiveResponse needs { std.sys.Net } {
+    return cl.request_bytes(method, target, headers, std.bytes.of_str(body).view_of())
+}
+
+/// Like `LiveClient.request`, with a raw byte body.
+pub fn LiveClient.request_bytes(mut cl: LiveClient, method: str, target: str, headers: Vec<(str, str)>, body: [u8]) -> LiveResponse needs { std.sys.Net } {
+    let cur_method: str = method.clone()
+    let cur_target: str = target.clone()
+    let cur_body: Vec<u8> = []
+    cur_body.push_bytes(body)
+    let hops: u64 = cl.max_redirects + 1u64
+    for hop in 0..hops {
+        let send_headers: Vec<(str, str)> = []
+        let has_cookie: bool = false
+        for i in 0..headers.len() {
+            send_headers.push((headers[i].0.clone(), headers[i].1.clone()))
+            if headers[i].0.eq_ignore_ascii_case("Cookie") { has_cookie = true }
+        }
+        if !has_cookie && cl.cookies.len() > 0u64 {
+            let ck: str = ""
+            for i in 0..cl.cookies.len() {
+                if i > 0u64 { ck.push("; ") }
+                ck.push(cl.cookies[i].0)
+                ck.push("=")
+                ck.push(cl.cookies[i].1)
+            }
+            send_headers.push(("Cookie", ck))
+        }
+        let resp: LiveResponse = live_request_bytes(cl.srv, cur_method, cur_target, send_headers, cur_body.view_of())
+        live_client_absorb_cookies(mut cl, resp.headers)
+        let redirect: bool = resp.status == 301u16 || resp.status == 302u16 || resp.status == 303u16 || resp.status == 307u16 || resp.status == 308u16
+        if !redirect || cl.max_redirects == 0u64 || hop + 1u64 >= hops { return resp }
+        let loc_opt: Option<str> = resp.header("Location")
+        let .Some(loc) = loc_opt else { return resp }
+        cur_target = live_client_location_target(cl.srv, loc)
+        if resp.status == 303u16 || ((resp.status == 301u16 || resp.status == 302u16) && cur_method != "GET" && cur_method != "HEAD") {
+            cur_method = "GET"
+            cur_body = []
+        }
+    }
+    live_failed("too many redirects")
+}
+
+/// `LiveClient.request` for `GET target`.
+pub fn LiveClient.get(mut cl: LiveClient, target: str) -> LiveResponse needs { std.sys.Net } {
+    cl.request("GET", target, [])
+}
+
+/// `LiveClient.request` for `POST target` with a JSON body.
+pub fn LiveClient.post_json(mut cl: LiveClient, target: str, json: str) -> LiveResponse needs { std.sys.Net } {
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    cl.request("POST", target, headers, json)
+}
+
+/// `LiveClient.request_bytes` for a multipart `POST`.
+pub fn LiveClient.post_multipart(mut cl: LiveClient, target: str, boundary: str, fields: Vec<(str, str)>, files: Vec<LiveFile>) -> LiveResponse needs { std.sys.Net } {
+    let body: Vec<u8> = live_multipart_body(boundary, fields, files)
+    let headers: Vec<(str, str)> = [("Content-Type", "multipart/form-data; boundary=${boundary}")]
+    cl.request_bytes("POST", target, headers, body.view_of())
+}
 // ---------------------------------------------------------------------------
 // Live SSE client
 // ---------------------------------------------------------------------------

@@ -129,7 +129,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
                     let root_path: std.path.OsPath = std.path.OsPath.from_str(root)
                     let _ = root_path
                     let accept_enc: str = req.header("Accept-Encoding") ?? ""
-                    file_base = .Some(serve_static_with(root, rel, req, accept_enc, r.static_fallback, r.static_listing, r.static_precompressed))
+                    file_base = .Some(serve_static_with(root, rel, req, accept_enc, r.static_options))
                 },
                 .None => {},
             }
@@ -142,6 +142,11 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
             unmatched_status = 404u16
             for mw in engine.middleware { handlers.push(mw) }
             for h in engine.no_route_handlers { handlers.push(h) }
+        }
+        let auto_allow: str = if !matched && method is .Options && engine.auto_options {
+            auto_options_allow(engine, raw_path)
+        } else {
+            ""
         }
         let empty_rx: std.bytes.Bytes = std.bytes.Bytes.new()
         let wire: http.WireRequest = req.wire()
@@ -175,6 +180,12 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
             c.string(500u16, "failed to save uploaded file")
         }
         let _ = process_pending_uploads(mut c)
+        if auto_allow.len() > 0u64 && c.status == 404u16 && !c.stream_mode && c.send_file_path.len() == 0u64 {
+            c.status = 204u16
+            c.body.clear()
+            let _ = c.headers.remove("Content-Type")
+            c.header_set("Allow", auto_allow)
+        }
         apply_catcher(mut c, engine)
         run_response_fairings(engine, mut c)
         sse_flush_published(engine, mut c)

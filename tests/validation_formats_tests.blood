@@ -131,6 +131,35 @@ test "format helpers accept valid samples and reject malformed ones" {
     assert !vein.is_uppercase_text("Abc")
     assert vein.is_lowercase_text("abc 123")
     assert !vein.is_lowercase_text("aBc")
+
+    // Additional Zod formats: emoji, IDs, currency, custom MAC delimiter and ISO precision
+    assert vein.is_valid_emoji("😀")
+    assert vein.is_valid_emoji("👨‍👩‍👧")
+    assert vein.is_valid_emoji("🇺🇸")
+    assert !vein.is_valid_emoji("ab")
+    assert !vein.is_valid_emoji("😀😀")
+    assert vein.is_valid_nanoid("V1StGXR8_Z5jdHi6B-myT")
+    assert !vein.is_valid_nanoid("short")
+    assert vein.is_valid_cuid("cjld2cjxh0000qzrmn831i7rn")
+    assert !vein.is_valid_cuid("cABC123456")
+    assert vein.is_valid_cuid2("tz4a98xxat96iws9zmbrgj3a")
+    assert !vein.is_valid_cuid2("ABC123")
+    assert vein.is_valid_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    assert !vein.is_valid_ulid("81ARZ3NDEKTSV4RRFFQ69G5FAV")
+    assert !vein.is_valid_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAI")
+    assert vein.is_valid_currency_code("USD")
+    assert !vein.is_valid_currency_code("usd")
+    assert !vein.is_valid_currency_code("ANG")
+    assert vein.is_valid_mac_with("00-1A-2B-3C-4D-5E", "-")
+    assert !vein.is_valid_mac("00:1a:2B:3C:4D:5E")
+    assert vein.is_valid_iso_time_precision("03:15:00.123", 3i64)
+    assert !vein.is_valid_iso_time_precision("03:15:00", 3i64)
+    assert vein.is_valid_iso_time_precision("03:15", -1i64)
+    assert !vein.is_valid_iso_time_precision("03:15:00", -1i64)
+    assert vein.is_valid_iso_datetime_opts("2020-01-01T06:15:00", -2i64, true)
+    assert !vein.is_valid_iso_datetime_opts("2020-01-01T06:15:00", -2i64, false)
+    assert vein.is_valid_iso_datetime_opts("2020-01-01T06:15Z", -1i64, false)
+    assert !vein.is_valid_iso_datetime_opts("2020-01-01T06:15:00Z", -1i64, false)
 }
 
 @derive(std.Json, std.Eq, std.Show, http.Query, vein.Validate)
@@ -280,5 +309,149 @@ test "validate derive enforces numeric sign, multiple_of, unique, custom FieldRu
         let bad_neg = vein.request_json("POST", "/numbers",
             r#"{"tags":[],"codes":[],"tag":{"raw":"ok-0"},"maybe_tag":null,"pin":"123"}"#)
         assert bad_neg.status == 200
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show, http.Query, vein.Validate)
+pub struct ZvMoreFormats {
+    @vein.Validate(emoji) pub emoji: Option<str> = .None,
+    @vein.Validate(nanoid) pub nano: Option<str> = .None,
+    @vein.Validate(cuid) pub cuid: Option<str> = .None,
+    @vein.Validate(cuid2) pub cuid2: Option<str> = .None,
+    @vein.Validate(ulid) pub ulid: Option<str> = .None,
+    @vein.Validate(currency_code) pub cur: Option<str> = .None,
+    @vein.Validate(mac, mac_delimiter: "-") pub dash_mac: Option<str> = .None,
+    @vein.Validate(iso_time, iso_precision: 3) pub t3: Option<str> = .None,
+    @vein.Validate(iso_datetime, iso_datetime_local) pub local_dt: Option<str> = .None,
+    @vein.Validate(iso_datetime, iso_precision: -1) pub minute_dt: Option<str> = .None,
+    @vein.Validate(length: 1) pub one: Option<str> = .None,
+}
+
+pub fn zv_bind_more_formats(mut c: vein.Context) {
+    let .Some(v) = c.bind_validated<ZvMoreFormats>() else { return }
+    c.string(200u16, "ok:${v.cur ?? ""}")
+}
+
+test "validate derive covers extra formats, custom MAC delimiter, ISO precision and Unicode length" {
+    let e = vein.new()
+    e.post("/more", zv_bind_more_formats)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let ok = vein.request_json("POST", "/more",
+            r#"{"emoji":"😀","nano":"V1StGXR8_Z5jdHi6B-myT","cuid":"cjld2cjxh0000qzrmn831i7rn","cuid2":"tz4a98xxat96iws9zmbrgj3a","ulid":"01ARZ3NDEKTSV4RRFFQ69G5FAV","cur":"USD","dash_mac":"00-1A-2B-3C-4D-5E","t3":"03:15:00.123","local_dt":"2020-01-01T06:15:00","minute_dt":"2020-01-01T06:15Z","one":"😀"}"#)
+        assert ok.status == 200
+        assert ok.text() == "ok:USD"
+
+        let bad = vein.request_json("POST", "/more",
+            r#"{"emoji":"ab","nano":"short","cuid":"cABC123456","cuid2":"ABC123","ulid":"81ARZ3NDEKTSV4RRFFQ69G5FAV","cur":"ANG","dash_mac":"00:1A:2B:3C:4D:5E","t3":"03:15:00","local_dt":"2020-01-01T06:15:00+0200","minute_dt":"2020-01-01T06:15:00Z","one":"😀😀"}"#)
+        assert bad.status == 400
+        assert zv_count_field_errors(bad.text()) == 11u64
+        assert bad.text().contains(r#"{"field":"emoji","message":"must be a single emoji"}"#)
+        assert bad.text().contains(r#"{"field":"nano","message":"is not a valid Nano ID"}"#)
+        assert bad.text().contains(r#"{"field":"cuid","message":"is not a valid CUID"}"#)
+        assert bad.text().contains(r#"{"field":"cur","message":"is not a valid currency code"}"#)
+        assert bad.text().contains(r#"{"field":"dash_mac","message":"is not a valid MAC address"}"#)
+        assert bad.text().contains(r#"{"field":"t3","message":"is not a valid ISO time"}"#)
+        assert bad.text().contains(r#"{"field":"local_dt","message":"is not a valid ISO datetime"}"#)
+        assert bad.text().contains(r#"{"field":"one","message":"length is invalid"}"#)
+    }
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show, vein.Validate)
+pub struct ZvFloatRules {
+    @vein.Validate(min_f: "0.5", max_f: "2.5") pub ratio: f64 = 1.0,
+    @vein.Validate(multiple_of_f: "0.25") pub step: f32 = 0.5,
+    @vein.Validate(min_f: "0", max_f: "1") pub maybe: Option<f64> = .None,
+}
+
+pub fn zv_validate_floats(mut c: vein.Context) {
+    let .Some(wrapped) = c.extract_body<vein.Json<ZvFloatRules>>() else { return }
+    if !c.validate(wrapped.value) { return }
+    c.string(200u16, "ok")
+}
+
+test "validate derive enforces fractional bounds and fractional steps" {
+    let e = vein.new()
+    e.post("/floats", zv_validate_floats)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let ok = vein.request_json("POST", "/floats", r#"{"ratio":1.25,"step":0.75,"maybe":1.0}"#)
+        assert ok.status == 200
+        let ok_none = vein.request_json("POST", "/floats", r#"{"ratio":0.5,"step":0.5}"#)
+        assert ok_none.status == 200
+        let bad = vein.request_json("POST", "/floats", r#"{"ratio":0.25,"step":0.3,"maybe":1.5}"#)
+        assert bad.status == 400
+        let want: str = r#"{"error":"validation failed","fields":[{"field":"ratio","message":"is out of range"},{"field":"step","message":"is not a multiple of the required step"},{"field":"maybe","message":"is out of range"}]}"#
+        assert bad.text() == want
+    }
+}
+
+@derive(vein.Form, std.Eq, std.Show)
+pub struct ZvTransforms {
+    @vein.Form(trim, lowercase) pub email: str,
+    @vein.Form(trim, uppercase) pub code: str,
+    @vein.Form(trim, collection_format: "csv", lowercase) pub tags: Vec<str> = [],
+    @vein.Form(trim) pub age: u64 = 0u64,
+}
+
+pub fn zv_form_transforms(mut c: vein.Context) {
+    let .Some(f) = c.bind_form_mapped<ZvTransforms>() else { return }
+    let tags: str = ""
+    for t in f.tags { tags.push(t); tags.push(",") }
+    c.string(200u16, "${f.email}|${f.code}|${tags}|${f.age}")
+}
+
+@derive(vein.Form, std.Eq, std.Show, vein.Validate)
+pub struct ZvSignup {
+    @vein.Form(trim, lowercase)
+    @vein.Validate(required, email)
+    pub email: str,
+    @vein.Validate(required, min_len: 3)
+    pub name: str,
+}
+
+pub fn zv_form_validated(mut c: vein.Context) {
+    let .Some(f) = c.bind_form_mapped_validated<ZvSignup>() else { return }
+    c.string(200u16, "ok:${f.email}")
+}
+
+pub fn zv_form_validated_extract(mut c: vein.Context) {
+    let .Some(v) = c.extract_body<vein.ValidatedForm<ZvSignup>>() else { return }
+    c.string(200u16, "extract:${v.value.email}")
+}
+
+test "Form transforms trim/lowercase/uppercase values and validate mapped forms" {
+    let e = vein.new()
+    e.post("/xf", zv_form_transforms)
+    e.post("/signup", zv_form_validated)
+    e.post("/signup-extract", zv_form_validated_extract)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let h: str = "Content-Type: application/x-www-form-urlencoded"
+        let r = vein.request("POST", "/xf", headers: h.clone(),
+            body: "email=%20Ada%40Example.COM%20&code=%20ab-12%20&tags=%20One%20,%20TWO%20&age=%2042%20")
+        assert r.status == 200
+        assert r.text() == "ada@example.com|AB-12|one,two,|42"
+
+        let bad_num = vein.request("POST", "/xf", headers: h.clone(),
+            body: "email=a%40b.co&code=X&age=abc")
+        assert bad_num.status == 400
+        assert bad_num.text().contains("invalid form body")
+
+        let good = vein.request("POST", "/signup", headers: h.clone(),
+            body: "email=%20Ada%40Example.COM%20&name=Ada")
+        assert good.status == 200
+        assert good.text() == "ok:ada@example.com"
+
+        let bad = vein.request("POST", "/signup", headers: h.clone(), body: "email=nope&name=Al")
+        assert bad.status == 400
+        let want: str = r#"{"error":"validation failed","fields":[{"field":"email","message":"is not a valid email address"},{"field":"name","message":"length is out of range"}]}"#
+        assert bad.text() == want
+
+        let ex = vein.request("POST", "/signup-extract", headers: h.clone(), body: "email=User%40Example.com&name=Ada")
+        assert ex.status == 200
+        assert ex.text() == "extract:user@example.com"
+
+        let ex_bad = vein.request("POST", "/signup-extract", headers: h.clone(), body: "email=nope&name=Al")
+        assert ex_bad.status == 422
+        assert ex_bad.text().contains(r#""error":"validation failed""#)
+        assert ex_bad.text().contains(r#"{"field":"email","message":"is not a valid email address"}"#)
     }
 }

@@ -53,13 +53,20 @@ e.group("/api") { mut g =>
   register ordinary routes with the current middleware stack, so auth/logger/CORS/secure headers
   still run and may abort before a file is sent. `pkg/http`'s `serve_file` handles path traversal,
   symlinks, `index.html`, ETag/Last-Modified, conditional requests, `Range`/`206`, and `HEAD`.
-  `e.static_dir_with("/app", "./dist", vein.StaticOptions { spa_fallback: "index.html",
-  directory_listing: true, precompressed: true })` adds three extras: precompressed `.br` and
-  `.gz` siblings selected from `Accept-Encoding` (and served with the original file's
-  `Content-Type`, `Content-Encoding` and `Vary: Accept-Encoding`), an SPA fallback file for
-  missing `GET`/`HEAD` paths that are not directories, and an HTML directory listing with
-  relative links for directories without an index file. `precompressed` is on by default; the
-  fallback and listing are off by default, and `static_dir` leaves them off.
+  `e.static_dir_with("/app", "./dist", vein.StaticOptions { ... })` adds precompressed `.br`
+  and `.gz` siblings selected from `Accept-Encoding`, dynamic compression of uncompressed files
+  (gzip, deflate or zstd; `dynamic_compression`, `compression_level`, `compression_min_size`),
+  an SPA fallback (`spa_fallback`) for missing `GET`/`HEAD` paths that are not directories, and
+  a sorted HTML directory listing with relative links (`directory_listing`, `listing_sort`,
+  `listing_include_hidden`). File policy is passed through to `http.FileOptions`:
+  `index` (`"index.html"`, empty disables), `cache_control`, `symlinks` (`.Forbid` by default,
+  `.WithinRoot` follows links under the root), `redirect_trailing_slash`, `max_buffered_bytes`,
+  `nosniff` and `sniff_content_type`. `precompressed` and `dynamic_compression` are on by
+  default; the fallback and listing are off by default, and `static_dir` leaves them off.
+- **Automatic OPTIONS:** `e.auto_options()` answers `OPTIONS` requests for paths with registered
+  routes but no explicit `OPTIONS` route with `204` and an `Allow` header listing the path's
+  methods (`GET` implies `HEAD`, `OPTIONS` is always included). Middleware runs first, so CORS
+  preflight keeps its own response; an explicit `e.options(...)` route always wins.
 - **HEAD:** `GET` routes automatically answer `HEAD` through the underlying router.
 - **Introspection:** `e.route_list()` returns `RouteInfo` entries (`method`, `path`, `kind`,
   `name`, `host`, `summary`, `params`, `constraints`); `e.route_count()` returns the number of

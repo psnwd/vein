@@ -93,7 +93,11 @@ fn me(mut c: vein.Context) {
 `e.set_config(key, value)` stores a string on the engine. Each route captures a snapshot of the
 config map when it is registered, so a group can override values for its own routes; the
 previous map is restored when the group block exits. Read it with `c.config(key)` and
-`Engine.config(e, key)`.
+`Engine.config(e, key)`. Typed readers return `Option` and `None` for missing or malformed
+values: `c.config_u64`, `c.config_i64`, `c.config_f64`, `c.config_bool` (booleans accept
+`1/0`, `true/false`, `yes/no`, `on/off`, ASCII case-insensitive), plus `Engine.config_u64` and
+`Engine.config_bool`. Response helpers `c.cache_control(value)`, `c.csp_nonce()`,
+`c.csp_nonce_attr()` and `c.set_etag(etag)` cover common header and CSP nonce needs.
 
 ## Shared state
 

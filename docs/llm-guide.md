@@ -153,7 +153,14 @@ Available built-ins include `basic_auth`, `basic_accounts`, `api_keys`, `jwt_aut
 `structured_logger`, `metrics` and `tracing`. Routes can also use the `BearerToken` and
 `BasicCredentials` extractors directly. `Engine.compress` negotiates gzip, deflate and zstd
 from `Accept-Encoding`; `Engine.request_decompression` decodes gzip, deflate or zstd request
-bodies before handlers and binding read them.
+bodies before handlers and binding read them. Other built-ins: `etag` / `etag_with` and
+`cache_control` / `cache_policy` for response caching, `rate_limit_with` for API-key / user /
+session / route / header buckets, `allowed_hosts` for Host allowlists, `maintenance` /
+`maintenance_with` for 503 mode, and `structured_logger_with` for sampling and redaction.
+`e.auto_options()` adds automatic `OPTIONS` + `Allow` replies; `e.openapi()` and
+`e.schema<T>("Name")` export OpenAPI 3 / JSON Schema. Security policy CSP values replace
+`{nonce}` with `c.csp_nonce()`; typed config reads use `c.config_u64`, `config_i64`,
+`config_f64` and `config_bool`.
 
 ### File upload
 
@@ -286,13 +293,16 @@ See [testing.md](testing.md) and `server/testkit.blood`.
   `core/cron.blood`, `core/runtime.blood`, `core/telemetry.blood`, `core/http_extra.blood`,
   `core/negotiate.blood`, `core/streaming.blood`, `core/routing.blood`, `core/extract_extra.blood`
   (composed extractors, metadata guards, `CookieJar`), `core/fairing.blood`, `core/sentinel.blood`,
-  `core/flash.blood`.
-- `binding/`: every decoder plus `form_mapping.blood`, `validate.blood` and `jsonl.blood`.
-- `middleware/`: each built-in has its own file.
+  `core/flash.blood`, `core/negotiate_extra.blood` (language/charset negotiation).
+- `binding/`: every decoder plus `form_mapping.blood`, `validate.blood`, `validate_formats.blood`
+  (string format validators), `validate_schema.blood` (JSON Schema generation) and `jsonl.blood`.
+- `middleware/`: each built-in has its own file (including `cache.blood`, `hosts.blood` and
+  `maintenance.blood`).
 - `render/`: renderers, formats and the template engine.
 - `server/`: `app.blood` (`VeinApp`), `exchange.blood` (`VeinExchange`), `config.blood`
   (`ServerConfig`, `Shutdown`), `transport.blood` (TLS, Unix, HTTP/2), `proxy.blood`,
-  `static_ext.blood` (SPA fallback, directory listing, precompressed static files), `testkit.blood`.
+  `static_ext.blood` (static options, dynamic compression, SPA fallback, listings),
+  `openapi.blood` (OpenAPI export) and `testkit.blood`.
 - `websocket/`: connection handler API and the non-blocking driver.
 - `examples/`: runnable apps. `examples/notes_api/` is the best reference for a
   production-shaped service.

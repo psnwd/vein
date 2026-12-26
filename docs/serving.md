@@ -141,3 +141,23 @@ fairings and sentinels, and shares the state store, shutdown flag, telemetry sta
 state with the original. A shutdown request through either handle drains both servers, and
 state written by a handler on one listener is visible to handlers on the other. Each handle is
 linear and must be consumed by its own `run*` call (or `e.close()`).
+
+## OpenAPI and JSON Schema export
+
+`Engine.openapi()` (default title `Vein API`, version `1.0.0`) and
+`Engine.openapi_with(title, version)` return an OpenAPI 3.0 JSON document built from the route
+table and registered schemas:
+
+```blood
+e.schema<NewUser>("NewUser")        // components.schemas.NewUser from @derive(vein.Validate)
+let doc: str = e.openapi_with("Users API", "1.2.0")
+```
+
+Each route contributes a path (Vein `:id` and `*rest` parameters become `{id}` and `{rest}`),
+an operation with `operationId` (the route name, or a generated `method_path` id), `summary`
+from `Engine.describe_route`, path `parameters` (`u64`/`uint`/`int` constraints map to
+`integer`, `uuid` to `string`/`uuid`, `re:...` to `string` with `pattern`, others to `string`)
+and a default `200` response. `Engine.schema<T>("Name")` stores `vein.json_schema_of<T>()`
+under `components.schemas.Name`; `Engine.schema_json("Name")` reads it back. The same JSON
+Schema is available directly as `vein.json_schema_of<T>()` for request/response documentation.
+`vein.openapi_path("/users/:id<u64>")` exposes the path conversion helper.

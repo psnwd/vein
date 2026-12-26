@@ -48,7 +48,16 @@ the working knowledge needed to write or change Vein code without reading every 
 - For `@derive(vein.Form)`, struct fields are scalars by default. Mark nested structs with
   `@vein.Form(nested)` or `@vein.Form(flat)`. Header `@vein.Form(rename_all: "...", strict)`
   renames fields and rejects unknown keys; `@vein.Form(collection_format: "csv")` (or `ssv`,
-  `tsv`, `psv`, `multi`) splits repeated `Vec<T>` values.
+  `tsv`, `psv`, `multi`) splits repeated `Vec<T>` values; `@vein.Form(trim, lowercase,
+  uppercase)` transforms text before parsing. `c.bind_form_mapped_validated<F>()` and
+  `vein.ValidatedForm<F>` combine mapped form binding with `Validate` rules.
+- Responses and caching: `c.cache_control(value)`, `e.cache_policy(CachePolicy { ... })`,
+  `e.etag()` / `e.etag_with(weak)`, `c.csp_nonce()` for CSP `{nonce}` values, typed config
+  readers `c.config_u64/i64/f64/bool`. Templates support filters (`trim`, `upper`, `lower`,
+  `default`, `join`, `length`, `reverse`) and `{{#with expr}}`.
+- Live testing: `live_request_bytes`, `live_post_bytes`, `live_post_multipart`, and
+  `vein.live_client(srv)` (cookie jar and redirect following). `e.openapi()` exports OpenAPI 3
+  from route metadata plus `e.schema<T>("Name")` JSON Schemas.
 - Type arguments attach directly: `c.extract<E>()`, `c.extract_body<E>()`, `c.extension<T>(key)`.
 - `Engine.share(e)` returns a second linear `Engine` over the same state for another listener.
   Named fairings use `e.attach_fairing(vein.Fairing.new("name").with_request(h)...)`, and

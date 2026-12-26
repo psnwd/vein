@@ -61,7 +61,7 @@ impl FieldCheck for str {
         true
     }
     fn fc_len(value: Self, min: u64, max: u64) -> bool {
-        let n: u64 = value.len()
+        let n: u64 = std.text.char_count(value)
         let lo: bool = min == 0u64 || n >= min
         let hi: bool = max == 0u64 || n <= max
         lo && hi
@@ -503,6 +503,119 @@ pub fn validate_field_multiple_of<T: FieldNumber>(value: T, step: i64) -> bool {
 /// Generated-code wrapper for positive / nonnegative / negative / nonpositive rules.
 pub fn validate_field_sign<T: FieldNumber>(value: T, kind: i64) -> bool { value.fn_sign(kind) }
 
+/// Fractional numeric checks used by `min_f`, `max_f` and `multiple_of_f` validation rules.
+pub trait FieldFloatRule {
+    /// Inclusive fractional range check; bounds are IEEE-754 bit patterns at f64 precision.
+    fn ff_range(value: Self, min_bits: u64, max_bits: u64, has_min: bool, has_max: bool) -> bool;
+    /// Whether `value` is an exact multiple of the f64 step whose bits are `step_bits`.
+    fn ff_multiple_of(value: Self, step_bits: u64) -> bool;
+}
+
+priv fn ff_range_f64(v: f64, min_bits: u64, max_bits: u64, has_min: bool, has_max: bool) -> bool {
+    let lo_ok: bool = if has_min {
+        let lo: f64 = std.f64.from_bits(min_bits)
+        v >= lo
+    } else {
+        true
+    }
+    let hi_ok: bool = if has_max {
+        let hi: f64 = std.f64.from_bits(max_bits)
+        v <= hi
+    } else {
+        true
+    }
+    lo_ok && hi_ok
+}
+
+priv fn ff_multiple_f64(v: f64, step_bits: u64) -> bool {
+    let step: f64 = std.f64.from_bits(step_bits)
+    if !(step > 0.0) { return true }
+    let q: f64 = v / step
+    q == std.f64.trunc(q)
+}
+
+impl FieldFloatRule for f32 {
+    fn ff_range(value: Self, min_bits: u64, max_bits: u64, has_min: bool, has_max: bool) -> bool {
+        ff_range_f64(value.to_f64(), min_bits, max_bits, has_min, has_max)
+    }
+    fn ff_multiple_of(value: Self, step_bits: u64) -> bool { ff_multiple_f64(value.to_f64(), step_bits) }
+}
+
+impl FieldFloatRule for f64 {
+    fn ff_range(value: Self, min_bits: u64, max_bits: u64, has_min: bool, has_max: bool) -> bool {
+        ff_range_f64(value, min_bits, max_bits, has_min, has_max)
+    }
+    fn ff_multiple_of(value: Self, step_bits: u64) -> bool { ff_multiple_f64(value, step_bits) }
+}
+
+impl FieldFloatRule for u8 {
+    fn ff_range(value: Self, min_bits: u64, max_bits: u64, has_min: bool, has_max: bool) -> bool {
+        ff_range_f64(value.to_f64(), min_bits, max_bits, has_min, has_max)
+    }
+    fn ff_multiple_of(value: Self, step_bits: u64) -> bool { ff_multiple_f64(value.to_f64(), step_bits) }
+}
+impl FieldFloatRule for u16 {
+    fn ff_range(value: Self, min_bits: u64, max_bits: u64, has_min: bool, has_max: bool) -> bool {
+        ff_range_f64(value.to_f64(), min_bits, max_bits, has_min, has_max)
+    }
+    fn ff_multiple_of(value: Self, step_bits: u64) -> bool { ff_multiple_f64(value.to_f64(), step_bits) }
+}
+impl FieldFloatRule for u32 {
+    fn ff_range(value: Self, min_bits: u64, max_bits: u64, has_min: bool, has_max: bool) -> bool {
+        ff_range_f64(value.to_f64(), min_bits, max_bits, has_min, has_max)
+    }
+    fn ff_multiple_of(value: Self, step_bits: u64) -> bool { ff_multiple_f64(value.to_f64(), step_bits) }
+}
+impl FieldFloatRule for u64 {
+    fn ff_range(value: Self, min_bits: u64, max_bits: u64, has_min: bool, has_max: bool) -> bool {
+        ff_range_f64(value.to_f64(), min_bits, max_bits, has_min, has_max)
+    }
+    fn ff_multiple_of(value: Self, step_bits: u64) -> bool { ff_multiple_f64(value.to_f64(), step_bits) }
+}
+impl FieldFloatRule for i8 {
+    fn ff_range(value: Self, min_bits: u64, max_bits: u64, has_min: bool, has_max: bool) -> bool {
+        ff_range_f64(value.to_f64(), min_bits, max_bits, has_min, has_max)
+    }
+    fn ff_multiple_of(value: Self, step_bits: u64) -> bool { ff_multiple_f64(value.to_f64(), step_bits) }
+}
+impl FieldFloatRule for i16 {
+    fn ff_range(value: Self, min_bits: u64, max_bits: u64, has_min: bool, has_max: bool) -> bool {
+        ff_range_f64(value.to_f64(), min_bits, max_bits, has_min, has_max)
+    }
+    fn ff_multiple_of(value: Self, step_bits: u64) -> bool { ff_multiple_f64(value.to_f64(), step_bits) }
+}
+impl FieldFloatRule for i32 {
+    fn ff_range(value: Self, min_bits: u64, max_bits: u64, has_min: bool, has_max: bool) -> bool {
+        ff_range_f64(value.to_f64(), min_bits, max_bits, has_min, has_max)
+    }
+    fn ff_multiple_of(value: Self, step_bits: u64) -> bool { ff_multiple_f64(value.to_f64(), step_bits) }
+}
+impl FieldFloatRule for i64 {
+    fn ff_range(value: Self, min_bits: u64, max_bits: u64, has_min: bool, has_max: bool) -> bool {
+        ff_range_f64(value.to_f64(), min_bits, max_bits, has_min, has_max)
+    }
+    fn ff_multiple_of(value: Self, step_bits: u64) -> bool { ff_multiple_f64(value.to_f64(), step_bits) }
+}
+
+impl<T: FieldFloatRule> FieldFloatRule for Option<T> {
+    fn ff_range(value: Self, min_bits: u64, max_bits: u64, has_min: bool, has_max: bool) -> bool {
+        match value { .Some(v) => T.ff_range(v, min_bits, max_bits, has_min, has_max), .None => true }
+    }
+    fn ff_multiple_of(value: Self, step_bits: u64) -> bool {
+        match value { .Some(v) => T.ff_multiple_of(v, step_bits), .None => true }
+    }
+}
+
+/// Generated-code wrapper for `min_f` / `max_f` fractional range rules.
+pub fn validate_field_f64_range<T: FieldFloatRule>(value: T, min_bits: u64, max_bits: u64, bound_flags: u64) -> bool {
+    value.ff_range(min_bits, max_bits, (bound_flags & 1u64) != 0u64, (bound_flags & 2u64) != 0u64)
+}
+
+/// Generated-code wrapper for `multiple_of_f` fractional step rules.
+pub fn validate_field_multiple_of_f64<T: FieldFloatRule>(value: T, step_bits: u64) -> bool {
+    value.ff_multiple_of(step_bits)
+}
+
 /// Element uniqueness check used by validation rules on `Vec` fields.
 pub trait FieldUnique {
     /// Whether every element occurs at most once.
@@ -653,12 +766,36 @@ pub struct Validate.Attrs {
     pub jwt: bool = false,
     /// Text rule: hexadecimal digest of `md5`, `sha1`, `sha256`, `sha384` or `sha512`.
     pub hash: str = "",
+    /// Text rule: a single emoji or emoji sequence.
+    pub emoji: bool = false,
+    /// Text rule: 21-character Nano ID.
+    pub nanoid: bool = false,
+    /// Text rule: CUID v1 (`c` plus lowercase alphanumerics).
+    pub cuid: bool = false,
+    /// Text rule: CUID2 (lowercase alphanumerics).
+    pub cuid2: bool = false,
+    /// Text rule: 26-character Crockford base32 ULID.
+    pub ulid: bool = false,
+    /// Text rule: active ISO 4217 currency code.
+    pub currency_code: bool = false,
+    /// MAC delimiter character (default `:`); use with `mac`.
+    pub mac_delimiter: str = ":",
+    /// ISO time/datetime precision: `-2` default, `-1` minutes, `0` seconds, `n > 0` fraction digits.
+    pub iso_precision: i64 = -2i64,
+    /// ISO datetime rule: also allow a local datetime with no `Z` or numeric offset.
+    pub iso_datetime_local: bool = false,
     /// Text rule: no lowercase ASCII letters.
     pub uppercase: bool = false,
     /// Text rule: no uppercase ASCII letters.
     pub lowercase: bool = false,
     /// Numeric rule: value must be an exact multiple of this step (`0` leaves it unset).
     pub multiple_of: i64 = 0i64,
+    /// Inclusive fractional lower bound as a decimal string (empty leaves it unset).
+    pub min_f: str = "",
+    /// Inclusive fractional upper bound as a decimal string (empty leaves it unset).
+    pub max_f: str = "",
+    /// Fractional step as a decimal string (empty leaves it unset).
+    pub multiple_of_f: str = "",
     /// Numeric rule: value must be greater than zero.
     pub positive: bool = false,
     /// Numeric rule: value must be zero or greater.
@@ -704,6 +841,8 @@ pub struct Validate.Attrs {
         validate_text_rule,
         validate_field_multiple_of,
         validate_field_sign,
+        validate_field_f64_range,
+        validate_field_multiple_of_f64,
         validate_field_unique,
         validate_field_custom,
         validate_field_eq,
@@ -717,11 +856,18 @@ pub struct Validate.Attrs {
 pub trait Validate {
     /// Returns one `FieldError` per failed rule (empty when the value is valid).
     fn validate(value: Self) -> Vec<FieldError>;
+    /// Returns a JSON Schema document describing the struct fields and declared rules.
+    fn json_schema() -> str;
 }
 
 /// Validates `value` and returns its errors (empty when valid).
 pub fn Validate.errors_of<T: Validate>(value: T) -> Vec<FieldError> {
     value.validate()
+}
+
+/// Returns the JSON Schema document generated for `T` by `@derive(vein.Validate)`.
+pub fn json_schema_of<T: Validate>() -> str {
+    T.json_schema()
 }
 
 priv fn v_refuse(field: str, reason: str) -> std.meta.Refused {
@@ -789,6 +935,7 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let vec_def: std.meta.Def = std.meta.declared_use(s, "std.Vec")?
     let vec_new: std.meta.Def = std.meta.declared_use(s, "std.Vec.new")?
 
+    let schema_json: str = vs_object_schema(s, s.target, 0u64)?
     let b: std.meta.Builder = std.meta.builder(s)
     let target: std.meta.Def = s.target
     let self_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
@@ -840,9 +987,21 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         let iban_rule: bool = std.meta.attr_bool(f.attrs, "iban")?
         let jwt_rule: bool = std.meta.attr_bool(f.attrs, "jwt")?
         let hash_algo: str = std.meta.attr_str(f.attrs, "hash", "")?
+        let emoji_rule: bool = std.meta.attr_bool(f.attrs, "emoji")?
+        let nanoid_rule: bool = std.meta.attr_bool(f.attrs, "nanoid")?
+        let cuid_rule: bool = std.meta.attr_bool(f.attrs, "cuid")?
+        let cuid2_rule: bool = std.meta.attr_bool(f.attrs, "cuid2")?
+        let ulid_rule: bool = std.meta.attr_bool(f.attrs, "ulid")?
+        let currency_rule: bool = std.meta.attr_bool(f.attrs, "currency_code")?
+        let mac_delimiter: str = std.meta.attr_str(f.attrs, "mac_delimiter", ":")?
+        let iso_precision: i64 = std.meta.attr_int(f.attrs, "iso_precision", -2i64)?
+        let iso_datetime_local: bool = std.meta.attr_bool(f.attrs, "iso_datetime_local")?
         let uppercase_rule: bool = std.meta.attr_bool(f.attrs, "uppercase")?
         let lowercase_rule: bool = std.meta.attr_bool(f.attrs, "lowercase")?
         let multiple_of: i64 = std.meta.attr_int(f.attrs, "multiple_of", 0i64)?
+        let min_f: str = std.meta.attr_str(f.attrs, "min_f", "")?
+        let max_f: str = std.meta.attr_str(f.attrs, "max_f", "")?
+        let multiple_of_f: str = std.meta.attr_str(f.attrs, "multiple_of_f", "")?
         let positive_rule: bool = std.meta.attr_bool(f.attrs, "positive")?
         let nonnegative_rule: bool = std.meta.attr_bool(f.attrs, "nonnegative")?
         let negative_rule: bool = std.meta.attr_bool(f.attrs, "negative")?
@@ -869,14 +1028,28 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if cidrv4_rule { text_format_rules.push(("cidrv4", "", "is not a valid IPv4 CIDR block")) }
         if cidrv6_rule { text_format_rules.push(("cidrv6", "", "is not a valid IPv6 CIDR block")) }
         if cidr_rule { text_format_rules.push(("cidr", "", "is not a valid CIDR block")) }
-        if mac_rule { text_format_rules.push(("mac", "", "is not a valid MAC address")) }
+        if mac_rule {
+            if mac_delimiter.len() != 1u64 {
+                fail v_refuse(f.name, "`mac_delimiter` must be a single character")
+            }
+            text_format_rules.push(("mac", mac_delimiter.clone(), "is not a valid MAC address"))
+        }
         if base64_rule { text_format_rules.push(("base64", "", "is not valid base64")) }
         if base64url_rule { text_format_rules.push(("base64url", "", "is not valid base64url")) }
         if hex_rule { text_format_rules.push(("hex", "", "is not valid hex")) }
         if e164_rule { text_format_rules.push(("e164", "", "is not a valid E.164 phone number")) }
         if iso_date_rule { text_format_rules.push(("iso_date", "", "is not a valid ISO date")) }
-        if iso_time_rule { text_format_rules.push(("iso_time", "", "is not a valid ISO time")) }
-        if iso_datetime_rule { text_format_rules.push(("iso_datetime", "", "is not a valid ISO datetime")) }
+        if iso_precision != -2i64 && (iso_precision < -1i64 || iso_precision > 20i64) {
+            fail v_refuse(f.name, "`iso_precision` must be -1 to 20 (or -2 for the default)")
+        }
+        let prec_s: str = ""
+        if iso_precision != -2i64 { prec_s.push_i64(iso_precision) }
+        if iso_time_rule { text_format_rules.push(("iso_time", prec_s.clone(), "is not a valid ISO time")) }
+        if iso_datetime_rule {
+            let local_flag: str = if iso_datetime_local { "1" } else { "0" }
+            let dt_arg: str = "${prec_s}|${local_flag}"
+            text_format_rules.push(("iso_datetime", dt_arg, "is not a valid ISO datetime"))
+        }
         if credit_card_rule { text_format_rules.push(("credit_card", "", "is not a valid credit card number")) }
         if iban_rule { text_format_rules.push(("iban", "", "is not a valid IBAN")) }
         if jwt_rule { text_format_rules.push(("jwt", "", "is not a valid JWT")) }
@@ -886,6 +1059,12 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             let hash_msg: str = "is not a valid ${hash_algo} hash"
             text_format_rules.push(("hash", hash_algo.clone(), hash_msg))
         }
+        if emoji_rule { text_format_rules.push(("emoji", "", "must be a single emoji")) }
+        if nanoid_rule { text_format_rules.push(("nanoid", "", "is not a valid Nano ID")) }
+        if cuid_rule { text_format_rules.push(("cuid", "", "is not a valid CUID")) }
+        if cuid2_rule { text_format_rules.push(("cuid2", "", "is not a valid CUID2")) }
+        if ulid_rule { text_format_rules.push(("ulid", "", "is not a valid ULID")) }
+        if currency_rule { text_format_rules.push(("currency_code", "", "is not a valid currency code")) }
         if uppercase_rule { text_format_rules.push(("uppercase", "", "must be uppercase")) }
         if lowercase_rule { text_format_rules.push(("lowercase", "", "must be lowercase")) }
         let is_text: bool = v_is_text_ty(s, f.ty)
@@ -902,7 +1081,43 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         if unique_rule && v_vec_kind(s, f.ty) == 2u8 {
             fail v_refuse(f.name, "`unique` needs a `Vec` field or `Option` of one")
         }
-        let has_numeric_rules: bool = multiple_of != 0i64 || positive_rule || nonnegative_rule || negative_rule || nonpositive_rule
+        let has_min_f: bool = min_f.len() > 0u64
+        let has_max_f: bool = max_f.len() > 0u64
+        let min_f_val: f64 = 0.0
+        let max_f_val: f64 = 0.0
+        if has_min_f {
+            let parsed_min: Option<f64> = try { .Some(std.num.parse_f64(min_f)?) } catch { std.Malformed { .. } => .None }
+            match parsed_min {
+                .Some(v) => { min_f_val = v },
+                .None => fail v_refuse(f.name, "`min_f` must be a number"),
+            }
+        }
+        if has_max_f {
+            let parsed_max: Option<f64> = try { .Some(std.num.parse_f64(max_f)?) } catch { std.Malformed { .. } => .None }
+            match parsed_max {
+                .Some(v) => { max_f_val = v },
+                .None => fail v_refuse(f.name, "`max_f` must be a number"),
+            }
+        }
+        if has_min_f && has_max_f && min_f_val > max_f_val {
+            fail v_refuse(f.name, "`min_f` is greater than `max_f`")
+        }
+        let has_mult_f: bool = multiple_of_f.len() > 0u64
+        let mult_f_val: f64 = 0.0
+        if has_mult_f {
+            let parsed_mult: Option<f64> = try { .Some(std.num.parse_f64(multiple_of_f)?) } catch { std.Malformed { .. } => .None }
+            match parsed_mult {
+                .Some(v) => {
+                    if v <= 0.0 { fail v_refuse(f.name, "`multiple_of_f` must be positive") }
+                    mult_f_val = v
+                },
+                .None => fail v_refuse(f.name, "`multiple_of_f` must be a number"),
+            }
+        }
+        let min_f_bits: u64 = min_f_val.to_bits()
+        let max_f_bits: u64 = max_f_val.to_bits()
+        let mult_f_bits: u64 = mult_f_val.to_bits()
+        let has_numeric_rules: bool = multiple_of != 0i64 || positive_rule || nonnegative_rule || negative_rule || nonpositive_rule || has_min_f || has_max_f || has_mult_f
         if max != 0i64 && min != 0i64 && min > max {
             fail v_refuse(f.name, "`min` is greater than `max`")
         }
@@ -954,6 +1169,19 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             }
             steps.push(std.meta.Step.Do { expr: step })
         }
+        if !nested && (has_min_f || has_max_f) {
+            let min_b_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: min_f_bits })
+            let max_b_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: max_f_bits })
+            let bound_mask: i64 = (if has_min_f { 1i64 } else { 0i64 }) | (if has_max_f { 2i64 } else { 0i64 })
+            let bound_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: bound_mask })
+            let msg_frange: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is out of range"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_f64_range($f_expr, $min_b_e, $max_b_e, $bound_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_frange)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
         if !nested && (min_len != 0i64 || max_len != 0i64) {
             let min_l: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: min_len.to_u64() })
             let max_l: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: max_len.to_u64() })
@@ -981,6 +1209,16 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
             let step: std.meta.Expr = quote {
                 if !vein.validate_field_multiple_of($f_expr, $step_e) {
                     $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_mult)
+                }
+            }
+            steps.push(std.meta.Step.Do { expr: step })
+        }
+        if !nested && has_mult_f {
+            let step_b_e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: mult_f_bits })
+            let msg_multf: std.meta.Expr = std.meta.str_lit(mut b, v_msg(custom_msg, "is not a multiple of the required step"))
+            let step: std.meta.Expr = quote {
+                if !vein.validate_field_multiple_of_f64($f_expr, $step_b_e) {
+                    $errs_expr = vein.validate_append_error($errs_expr, $f_lit, $msg_multf)
                 }
             }
             steps.push(std.meta.Step.Do { expr: step })
@@ -1170,7 +1408,11 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     )
     let inner: std.meta.Expr = std.meta.seq(mut b, steps, errs_expr)
     let body: std.meta.Expr = std.meta.let_expr(mut b, errs_name, vec_ty, empty_vec, inner)
-    std.meta.emit(b, [std.meta.ImplFn { name: "validate", overflow: .Default, body }])
+    let schema_body: std.meta.Expr = std.meta.str_lit(mut b, schema_json)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "validate", overflow: .Default, body },
+        std.meta.ImplFn { name: "json_schema", overflow: .Default, body: schema_body },
+    ])
 }
 
 /// Compile-time deriver for `@derive(vein.Validate)`.

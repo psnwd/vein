@@ -1,0 +1,293 @@
+/// Compile-time JSON Schema generation for `@derive(vein.Validate)`. These functions run in
+/// the deriver and return a JSON Schema document string embedded in the generated
+/// `Validate.json_schema()` method.
+namespace vein
+
+priv fn vs_quote(text: str) -> str {
+    std.json.encode(text)
+}
+
+priv fn vs_add_prop(mut out: str, key: str, value_json: str) {
+    if out.len() > 1u64 { out.push(",") }
+    out.push("\"${key}\":${value_json}")
+}
+
+priv fn vs_scalar_schema(kind: std.meta.Scalar) -> str {
+    let t: str = if kind is std.meta.Scalar.F16 || kind is std.meta.Scalar.F32 || kind is std.meta.Scalar.F64 {
+        "number"
+    } else if kind is std.meta.Scalar.Bool {
+        "boolean"
+    } else {
+        "integer"
+    }
+    "{\"type\":\"${t}\"}"
+}
+
+/// JSON Schema for a type without field-level rules (used for array items and nested fields).
+pub fn vs_type_schema(s: std.meta.Schema, ty: std.meta.Ty, depth: u64) -> str fails { std.meta.Refused } {
+    if ty.id >= s.types.len() { return "{}" }
+    match std.meta.instance_item(s, ty, "std.Option") {
+        .Some(inner) => {
+            let base: str = vs_type_schema(s, inner, depth)?
+            return "{\"anyOf\":[${base},{\"type\":\"null\"}]}"
+        },
+        .None => {},
+    }
+    match std.meta.instance_item(s, ty, "std.Vec") {
+        .Some(elem) => {
+            let item: str = vs_type_schema(s, elem, depth + 1u64)?
+            return "{\"type\":\"array\",\"items\":${item}}"
+        },
+        .None => {},
+    }
+    match s.types[ty.id] {
+        std.meta.TyNode.Str => "{\"type\":\"string\"}",
+        std.meta.TyNode.Bool => "{\"type\":\"boolean\"}",
+        std.meta.TyNode.Scalar { kind } => vs_scalar_schema(kind),
+        std.meta.TyNode.Named { def, .. } => {
+            let info = std.meta.def_info(s, def)
+            match info.shape {
+                std.meta.DefShape.Struct { linear: false, .. } => {
+                    if depth >= 6u64 { "{\"type\":\"object\"}" } else { vs_object_schema(s, def, depth + 1u64)? }
+                },
+                _ => "{}",
+            }
+        },
+        _ => "{}",
+    }
+}
+
+/// JSON Schema for a struct definition, including its fields and required list.
+pub fn vs_object_schema(s: std.meta.Schema, def: std.meta.Def, depth: u64) -> str fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, def)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields,
+        _ => return "{\"type\":\"object\"}",
+    }
+    let props: str = ""
+    let required: str = ""
+    for f in fields {
+        if f.name.len() == 0u64 { continue }
+        let first: u8 = f.name.byte(0)
+        if first >= '0' && first <= '9' { continue }
+        let f_schema: str = vs_field_schema(s, f, depth)?
+        let qname: str = vs_quote(f.name)
+        if props.len() > 0u64 { props.push(",") }
+        props.push(qname)
+        props.push(":")
+        props.push(f_schema)
+        let is_opt: bool = std.meta.instance_item(s, f.ty, "std.Option") is .Some(_)
+        let attr_req: bool = std.meta.attr_bool(f.attrs, "required")?
+        // Required when marked `required` or when the decoder needs the key (no default, not Option).
+        let needs_key: bool = attr_req || (!is_opt && (f.default is std.meta.Default.Required))
+        if needs_key {
+            if required.len() > 0u64 { required.push(",") }
+            required.push(qname)
+        }
+    }
+    "{\"type\":\"object\",\"properties\":{${props}},\"required\":[${required}]}"
+}
+
+priv fn vs_int_text(n: i64) -> str {
+    let out: str = ""
+    out.push_i64(n)
+    out
+}
+
+priv fn vs_f64_raw(text: str) -> Option<str> {
+    let trimmed: str = text.trim().clone()
+    if trimmed.len() == 0u64 { return .None }
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(trimmed)?) } catch { std.Malformed { .. } => .None }
+    match parsed {
+        .Some(_) => .Some(trimmed),
+        .None => .None,
+    }
+}
+
+priv fn vs_type_label(base_ty: std.meta.Ty, s: std.meta.Schema) -> str {
+    if base_ty.id >= s.types.len() { return "unknown" }
+    match s.types[base_ty.id] {
+        std.meta.TyNode.Str => "string",
+        std.meta.TyNode.Bool => "boolean",
+        std.meta.TyNode.Scalar { kind } => {
+            if kind is std.meta.Scalar.F16 || kind is std.meta.Scalar.F32 || kind is std.meta.Scalar.F64 {
+                "number"
+            } else if kind is std.meta.Scalar.Bool {
+                "boolean"
+            } else {
+                "integer"
+            }
+        },
+        _ => "unknown",
+    }
+}
+
+/// JSON Schema for one struct field, including format/number/length rules read from its
+/// `@vein.Validate(...)` attributes.
+pub fn vs_field_schema(s: std.meta.Schema, f: std.meta.Field, depth: u64) -> str fails { std.meta.Refused } {
+    let attrs: Vec<std.meta.AttrArg> = f.attrs
+    let nullable: bool = std.meta.instance_item(s, f.ty, "std.Option") is .Some(_)
+    let base_ty: std.meta.Ty = match std.meta.instance_item(s, f.ty, "std.Option") {
+        .Some(inner) => inner,
+        .None => f.ty,
+    }
+    // Arrays.
+    match std.meta.instance_item(s, base_ty, "std.Vec") {
+        .Some(elem) => {
+            let out: str = "{"
+            if nullable {
+                vs_add_prop(mut out, "type", "[\"array\",\"null\"]")
+            } else {
+                vs_add_prop(mut out, "type", "\"array\"")
+            }
+            let item_json: str = vs_type_schema(s, elem, depth + 1u64)?
+            vs_add_prop(mut out, "items", item_json)
+            let min_len: i64 = std.meta.attr_int(attrs, "min_len", 0i64)?
+            let max_len: i64 = std.meta.attr_int(attrs, "max_len", 0i64)?
+            let length: i64 = std.meta.attr_int(attrs, "length", 0i64)?
+            if length > 0i64 {
+                vs_add_prop(mut out, "minItems", vs_int_text(length))
+                vs_add_prop(mut out, "maxItems", vs_int_text(length))
+            } else {
+                if min_len > 0i64 { vs_add_prop(mut out, "minItems", vs_int_text(min_len)) }
+                if max_len > 0i64 { vs_add_prop(mut out, "maxItems", vs_int_text(max_len)) }
+            }
+            let unique_rule: bool = std.meta.attr_bool(attrs, "unique")?
+            if unique_rule { vs_add_prop(mut out, "uniqueItems", "true") }
+            out.push("}")
+            return out
+        },
+        .None => {},
+    }
+    let label: str = vs_type_label(base_ty, s)
+    if label == "unknown" {
+        // Nested struct or another named type.
+        let nested: bool = std.meta.attr_bool(attrs, "nested")?
+        if base_ty.id < s.types.len() {
+            match s.types[base_ty.id] {
+                std.meta.TyNode.Named { def, .. } => {
+                    let info = std.meta.def_info(s, def)
+                    match info.shape {
+                        std.meta.DefShape.Struct { linear: false, .. } => {
+                            let obj: str = if depth >= 6u64 { "{\"type\":\"object\"}" } else { vs_object_schema(s, def, depth + 1u64)? }
+                            if nullable {
+                                return "{\"anyOf\":[${obj},{\"type\":\"null\"}]}"
+                            }
+                            return obj
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+        let _ = nested
+        if nullable {
+            return "{\"anyOf\":[{\"type\":\"object\"},{\"type\":\"null\"}]}"
+        }
+        return "{\"type\":\"object\"}"
+    }
+    let out: str = "{"
+    if nullable {
+        vs_add_prop(mut out, "type", "[\"${label}\",\"null\"]")
+    } else {
+        vs_add_prop(mut out, "type", "\"${label}\"")
+    }
+    if label == "string" {
+        let min_len: i64 = std.meta.attr_int(attrs, "min_len", 0i64)?
+        let max_len: i64 = std.meta.attr_int(attrs, "max_len", 0i64)?
+        let length: i64 = std.meta.attr_int(attrs, "length", 0i64)?
+        if length > 0i64 {
+            vs_add_prop(mut out, "minLength", vs_int_text(length))
+            vs_add_prop(mut out, "maxLength", vs_int_text(length))
+        } else {
+            if min_len > 0i64 { vs_add_prop(mut out, "minLength", vs_int_text(min_len)) }
+            if max_len > 0i64 { vs_add_prop(mut out, "maxLength", vs_int_text(max_len)) }
+        }
+        let oneof: str = std.meta.attr_str(attrs, "oneof", "")?
+        if oneof.len() > 0u64 {
+            let enums: str = "["
+            for part in oneof.split(",") {
+                let item: str = part.trim().clone()
+                if item.len() == 0u64 { continue }
+                if enums.len() > 1u64 { enums.push(",") }
+                enums.push(vs_quote(item))
+            }
+            enums.push("]")
+            vs_add_prop(mut out, "enum", enums)
+        }
+        let pattern: str = std.meta.attr_str(attrs, "regex", "")?
+        if pattern.len() > 0u64 {
+            vs_add_prop(mut out, "pattern", vs_quote(pattern))
+        }
+        // Pick the first configured string format name.
+        let fmt: str = ""
+        if std.meta.attr_bool(attrs, "email")? { fmt = "email" }
+        else if std.meta.attr_bool(attrs, "url")? || std.meta.attr_bool(attrs, "http_url")? { fmt = "uri" }
+        else if std.meta.attr_bool(attrs, "uuid")? || std.meta.attr_int(attrs, "uuid_version", 0i64)? != 0i64 { fmt = "uuid" }
+        else if std.meta.attr_bool(attrs, "hostname")? { fmt = "hostname" }
+        else if std.meta.attr_bool(attrs, "ipv4")? { fmt = "ipv4" }
+        else if std.meta.attr_bool(attrs, "ipv6")? { fmt = "ipv6" }
+        else if std.meta.attr_bool(attrs, "iso_date")? { fmt = "date" }
+        else if std.meta.attr_bool(attrs, "iso_time")? { fmt = "time" }
+        else if std.meta.attr_bool(attrs, "iso_datetime")? { fmt = "date-time" }
+        else if std.meta.attr_bool(attrs, "e164")? { fmt = "tel" }
+        else if std.meta.attr_bool(attrs, "base64")? { fmt = "base64" }
+        else if std.meta.attr_bool(attrs, "hex")? { fmt = "hex" }
+        else if std.meta.attr_bool(attrs, "iban")? { fmt = "iban" }
+        else if std.meta.attr_bool(attrs, "jwt")? { fmt = "jwt" }
+        else if std.meta.attr_bool(attrs, "nanoid")? { fmt = "nanoid" }
+        else if std.meta.attr_bool(attrs, "cuid")? { fmt = "cuid" }
+        else if std.meta.attr_bool(attrs, "cuid2")? { fmt = "cuid2" }
+        else if std.meta.attr_bool(attrs, "ulid")? { fmt = "ulid" }
+        else if std.meta.attr_bool(attrs, "currency_code")? { fmt = "currency" }
+        else if std.meta.attr_bool(attrs, "emoji")? { fmt = "emoji" }
+        else if std.meta.attr_str(attrs, "hash", "")?.len() > 0u64 { fmt = "hash" }
+        if fmt.len() > 0u64 {
+            vs_add_prop(mut out, "format", vs_quote(fmt))
+        }
+    }
+    if label == "integer" || label == "number" {
+        let min: i64 = std.meta.attr_int(attrs, "min", 0i64)?
+        let max: i64 = std.meta.attr_int(attrs, "max", 0i64)?
+        let mut_min: bool = false
+        let mut_max: bool = false
+        if min != 0i64 {
+            vs_add_prop(mut out, "minimum", vs_int_text(min))
+            mut_min = true
+        }
+        if max != 0i64 {
+            vs_add_prop(mut out, "maximum", vs_int_text(max))
+            mut_max = true
+        }
+        let min_f: str = std.meta.attr_str(attrs, "min_f", "")?
+        let max_f: str = std.meta.attr_str(attrs, "max_f", "")?
+        if min_f.len() > 0u64 {
+            match vs_f64_raw(min_f) {
+                .Some(raw) => { vs_add_prop(mut out, "minimum", raw); mut_min = true },
+                .None => fail std.meta.Refused { field: f.name.clone(), reason: "`min_f` must be a number" },
+            }
+        }
+        if max_f.len() > 0u64 {
+            match vs_f64_raw(max_f) {
+                .Some(raw) => { vs_add_prop(mut out, "maximum", raw); mut_max = true },
+                .None => fail std.meta.Refused { field: f.name.clone(), reason: "`max_f` must be a number" },
+            }
+        }
+        if std.meta.attr_bool(attrs, "positive")? && !mut_min { vs_add_prop(mut out, "exclusiveMinimum", "0") }
+        if std.meta.attr_bool(attrs, "nonnegative")? && !mut_min { vs_add_prop(mut out, "minimum", "0") }
+        if std.meta.attr_bool(attrs, "negative")? && !mut_max { vs_add_prop(mut out, "exclusiveMaximum", "0") }
+        if std.meta.attr_bool(attrs, "nonpositive")? && !mut_max { vs_add_prop(mut out, "maximum", "0") }
+        let mult: i64 = std.meta.attr_int(attrs, "multiple_of", 0i64)?
+        if mult > 0i64 { vs_add_prop(mut out, "multipleOf", vs_int_text(mult)) }
+        let mult_f: str = std.meta.attr_str(attrs, "multiple_of_f", "")?
+        if mult_f.len() > 0u64 {
+            match vs_f64_raw(mult_f) {
+                .Some(raw) => vs_add_prop(mut out, "multipleOf", raw),
+                .None => fail std.meta.Refused { field: f.name.clone(), reason: "`multiple_of_f` must be a number" },
+            }
+        }
+    }
+    out.push("}")
+    out
+}

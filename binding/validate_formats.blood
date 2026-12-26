@@ -314,18 +314,29 @@ pub fn is_valid_cidr(text: str) -> bool {
     is_valid_cidrv4(text) || is_valid_cidrv6(text)
 }
 
-/// Whether `text` is a colon-delimited 48-bit MAC address (`00:1A:2B:3C:4D:5E`).
-pub fn is_valid_mac(text: str) -> bool {
-    if text.len() != 17u64 { return false }
+/// Whether `text` is a six-pair MAC address using `delimiter` (one character), with uniformly
+/// uppercase or uniformly lowercase hexadecimal digits.
+pub fn is_valid_mac_with(text: str, delimiter: str) -> bool {
+    if delimiter.len() != 1u64 || text.len() != 17u64 { return false }
+    let sep: u8 = delimiter.byte(0)
+    let has_upper: bool = false
+    let has_lower: bool = false
     for i in 0..17u64 {
         let b: u8 = text.byte(i)
         if i % 3u64 == 2u64 {
-            if b != ':' { return false }
-        } else if !vf_is_hex(b) {
-            return false
+            if b != sep { return false }
+        } else {
+            if !vf_is_hex(b) { return false }
+            if vf_is_upper(b) { has_upper = true }
+            if b >= 'a' && b <= 'f' { has_lower = true }
         }
     }
-    true
+    !(has_upper && has_lower)
+}
+
+/// Whether `text` is a colon-delimited 48-bit MAC address (`00:1A:2B:3C:4D:5E`).
+pub fn is_valid_mac(text: str) -> bool {
+    is_valid_mac_with(text, ":")
 }
 
 /// Whether `text` is canonical padded base64 (`A-Z a-z 0-9 + /`, length multiple of four, at
@@ -407,19 +418,33 @@ pub fn is_valid_iso_date(text: str) -> bool {
     day <= dim
 }
 
-/// Parses `HH:MM[:SS[.fraction]]`; `require_seconds` demands the seconds part.
-priv fn vf_valid_time_core(text: str, require_seconds: bool) -> bool {
-    if text.len() < 5u64 { return false }
+/// Validates `HH:MM[:SS[.fraction]]`. `precision == -2` selects default behavior from
+/// `default_seconds`; `-1` means minutes only, `0` seconds only without fraction, and `n > 0`
+/// requires exactly `n` fractional digits.
+priv fn vf_valid_time_core(text: str, default_seconds: bool, precision: i64) -> bool {
+    if precision == -1i64 {
+        if text.len() != 5u64 { return false }
+    } else if precision == 0i64 {
+        if text.len() != 8u64 { return false }
+    } else if precision > 0i64 {
+        let want: u64 = 9u64 + precision.to_u64()
+        if text.len() != want { return false }
+    } else if text.len() < 5u64 {
+        return false
+    }
     if text.byte(2) != ':' { return false }
     let .Some(hour) = vf_two_digits(text, 0u64) else { return false }
     let .Some(minute) = vf_two_digits(text, 3u64) else { return false }
     if hour > 23u64 || minute > 59u64 { return false }
-    if text.len() == 5u64 { return !require_seconds }
+    if precision == -1i64 { return true }
+    if text.len() == 5u64 { return precision == -2i64 && !default_seconds }
     if text.byte(5) != ':' { return false }
     let .Some(second) = vf_two_digits(text, 6u64) else { return false }
     if second > 59u64 { return false }
-    if text.len() == 8u64 { return true }
+    if precision == 0i64 { return true }
+    if text.len() == 8u64 { return precision == -2i64 }
     if text.byte(8) != '.' || text.len() < 10u64 { return false }
+    if precision > 0i64 && text.len() != 9u64 + precision.to_u64() { return false }
     for i in 9u64..text.len() {
         if !vf_is_digit(text.byte(i)) { return false }
     }
@@ -428,13 +453,27 @@ priv fn vf_valid_time_core(text: str, require_seconds: bool) -> bool {
 
 /// Whether `text` is an ISO time (`HH:MM[:SS[.fraction]]`, no timezone offset).
 pub fn is_valid_iso_time(text: str) -> bool {
-    vf_valid_time_core(text, false)
+    vf_valid_time_core(text, false, -2i64)
+}
+
+/// ISO time with an explicit precision (`-1` minute, `0` second, `n > 0` fractional digits).
+pub fn is_valid_iso_time_precision(text: str, precision: i64) -> bool {
+    if precision < -2i64 || precision > 20i64 { return false }
+    vf_valid_time_core(text, false, precision)
 }
 
 /// Whether `text` is an RFC 3339 datetime: `YYYY-MM-DDTHH:MM:SS[.fraction]` followed by `Z` or
 /// a `+HH:MM` / `-HH:MM` offset.
 pub fn is_valid_iso_datetime(text: str) -> bool {
-    if text.len() < 20u64 || text.byte(10) != 'T' { return false }
+    is_valid_iso_datetime_opts(text, -2i64, false)
+}
+
+/// ISO datetime with an explicit precision and optional unqualified local form. With
+/// `allow_local` false a `Z` or numeric offset is required; with `allow_local` true a time
+/// without timezone is also accepted.
+pub fn is_valid_iso_datetime_opts(text: str, precision: i64, allow_local: bool) -> bool {
+    if precision < -2i64 || precision > 20i64 { return false }
+    if text.len() < 16u64 || text.byte(10) != 'T' { return false }
     let date: str = text[..10u64].clone()
     if !is_valid_iso_date(date) { return false }
     let rest: str = text[11u64..].clone()
@@ -442,7 +481,7 @@ pub fn is_valid_iso_datetime(text: str) -> bool {
     let last: u8 = rest.byte(rest.len() - 1u64)
     if last == 'Z' {
         let time_part: str = rest[..rest.len() - 1u64].clone()
-        return vf_valid_time_core(time_part, true)
+        return vf_valid_time_core(time_part, true, precision)
     }
     let sign_at: i64 = -1i64
     for i in 0..rest.len() {
@@ -454,11 +493,14 @@ pub fn is_valid_iso_datetime(text: str) -> bool {
             return false
         }
     }
-    if sign_at < 0 { return false }
+    if sign_at < 0 {
+        if !allow_local { return false }
+        return vf_valid_time_core(rest, false, precision)
+    }
     let at: u64 = sign_at.to_u64()
     if at == 0u64 { return false }
     let time_part: str = rest[..at].clone()
-    if !vf_valid_time_core(time_part, true) { return false }
+    if !vf_valid_time_core(time_part, true, precision) { return false }
     let offset: str = rest[at + 1u64..].clone()
     if offset.len() != 5u64 || offset.byte(2) != ':' { return false }
     let .Some(oh) = vf_two_digits(offset, 0u64) else { return false }
@@ -469,6 +511,8 @@ pub fn is_valid_iso_datetime(text: str) -> bool {
 /// Whether `text` is a UTC RFC 4122 / 9562 UUID (version nibble 1 to 8 and RFC variant bits).
 pub fn is_valid_uuid(text: str) -> bool {
     if !is_valid_guid(text) { return false }
+    let low: str = std.text.lower(text)
+    if low == "00000000-0000-0000-0000-000000000000" || low == "ffffffff-ffff-ffff-ffff-ffffffffffff" { return true }
     let ver: u8 = text.byte(14u64)
     if ver < '1' || ver > '8' { return false }
     let var_b: u8 = text.byte(19u64)
@@ -624,6 +668,110 @@ pub fn is_lowercase_text(text: str) -> bool {
     true
 }
 
+/// Whether `text` is a single emoji or emoji sequence (pictograph, flag, keycap, skin-tone or
+/// ZWJ joined sequence) using broad Unicode Extended_Pictographic ranges.
+pub fn is_valid_emoji(text: str) -> bool {
+    if text.len() == 0u64 { return false }
+    let at: u64 = 0u64
+    let bases: u64 = 0u64
+    let regional: u64 = 0u64
+    let saw_zwj: bool = false
+    let saw_keycap: bool = false
+    while at < text.len() {
+        if !std.text.is_char_boundary(text, at) { return false }
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        if d.len == 0u64 { return false }
+        let cp: u64 = d.c.to_u64()
+        at += d.len
+        if cp == 0xFE0Fu64 || cp == 0x200Du64 || cp == 0x20E3u64 || (cp >= 0x1F3FBu64 && cp <= 0x1F3FFu64) || (cp >= 0xE0020u64 && cp <= 0xE007Fu64) {
+            if cp == 0x200Du64 { saw_zwj = true }
+            if cp == 0x20E3u64 { saw_keycap = true }
+            continue
+        }
+        if cp >= 0x1F1E6u64 && cp <= 0x1F1FFu64 {
+            bases += 1u64
+            regional += 1u64
+            continue
+        }
+        let pict: bool = (cp >= 0x1F000u64 && cp <= 0x1FAFFu64)
+            || (cp >= 0x2600u64 && cp <= 0x27BFu64)
+            || (cp >= 0x2300u64 && cp <= 0x23FFu64)
+            || (cp >= 0x2B00u64 && cp <= 0x2BFFu64)
+            || cp == 0x2194u64 || cp == 0x2195u64 || cp == 0x2196u64 || cp == 0x2197u64
+            || cp == 0x2198u64 || cp == 0x2199u64 || cp == 0x21A9u64 || cp == 0x21AAu64
+            || cp == 0x25AAu64 || cp == 0x25ABu64 || cp == 0x25B6u64 || cp == 0x25C0u64
+            || (cp >= 0x25FBu64 && cp <= 0x25FEu64)
+            || cp == 0x2934u64 || cp == 0x2935u64 || cp == 0x3030u64 || cp == 0x303Du64
+            || cp == 0x3297u64 || cp == 0x3299u64 || cp == 0x203Cu64 || cp == 0x2049u64
+            || cp == 0x2122u64 || cp == 0x2139u64 || cp == 0x24C2u64 || cp == 0xA9u64 || cp == 0xAEu64
+        if pict {
+            bases += 1u64
+            continue
+        }
+        if cp == 0x23u64 || cp == 0x2Au64 || (cp >= 0x30u64 && cp <= 0x39u64) {
+            bases += 1u64
+            continue
+        }
+        return false
+    }
+    if bases == 0u64 || !(bases == 1u64 || saw_zwj || (regional == 2u64 && bases == 2u64) || saw_keycap) { return false }
+    true
+}
+
+/// Whether `text` is a 21-character Nano ID over `[A-Za-z0-9_-]`.
+pub fn is_valid_nanoid(text: str) -> bool {
+    if text.len() != 21u64 { return false }
+    for i in 0..21u64 {
+        if !vf_is_base64url(text.byte(i)) { return false }
+    }
+    true
+}
+
+/// Whether `text` is a CUID v1 (`c` or `C` followed by 6 or more lowercase letters or digits).
+pub fn is_valid_cuid(text: str) -> bool {
+    if text.len() < 7u64 { return false }
+    let first: u8 = text.byte(0)
+    if first != 'c' && first != 'C' { return false }
+    for i in 1u64..text.len() {
+        let b: u8 = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || vf_is_digit(b)) { return false }
+    }
+    true
+}
+
+/// Whether `text` is a CUID2 (one or more lowercase letters or digits).
+pub fn is_valid_cuid2(text: str) -> bool {
+    if text.len() == 0u64 { return false }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || vf_is_digit(b)) { return false }
+    }
+    true
+}
+
+/// Whether `text` is a 26-character Crockford base32 ULID beginning with `0` to `7`.
+pub fn is_valid_ulid(text: str) -> bool {
+    if text.len() != 26u64 { return false }
+    let first: u8 = text.byte(0)
+    if first < '0' || first > '7' { return false }
+    for i in 1u64..26u64 {
+        let b: u8 = text.byte(i)
+        if vf_is_digit(b) { continue }
+        let up: u8 = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        if up < 'A' || up > 'Z' || up == 'I' || up == 'L' || up == 'O' || up == 'U' { return false }
+    }
+    true
+}
+
+/// ISO 4217 active currency codes (SIX list, same set as Zod).
+pub const CURRENCY_CODES_PIPE: str = "|AED|AFN|ALL|AMD|AOA|ARS|AUD|AWG|AZN|BAM|BBD|BDT|BHD|BIF|BMD|BND|BOB|BOV|BRL|BSD|BTN|BWP|BYN|BZD|CAD|CDF|CHE|CHF|CHW|CLF|CLP|CNY|COP|COU|CRC|CUP|CVE|CZK|DJF|DKK|DOP|DZD|EGP|ERN|ETB|EUR|FJD|FKP|GBP|GEL|GHS|GIP|GMD|GNF|GTQ|GYD|HKD|HNL|HTG|HUF|IDR|ILS|INR|IQD|IRR|ISK|JMD|JOD|JPY|KES|KGS|KHR|KMF|KPW|KRW|KWD|KYD|KZT|LAK|LBP|LKR|LRD|LSL|LYD|MAD|MDL|MGA|MKD|MMK|MNT|MOP|MRU|MUR|MVR|MWK|MXN|MXV|MYR|MZN|NAD|NGN|NIO|NOK|NPR|NZD|OMR|PAB|PEN|PGK|PHP|PKR|PLN|PYG|QAR|RON|RSD|RUB|RWF|SAR|SBD|SCR|SDG|SEK|SGD|SHP|SLE|SOS|SRD|SSP|STN|SVC|SYP|SZL|THB|TJS|TMT|TND|TOP|TRY|TTD|TWD|TZS|UAH|UGX|USD|USN|UYI|UYU|UYW|UZS|VED|VES|VND|VUV|WST|XAD|XAF|XAG|XAU|XBA|XBB|XBC|XBD|XCD|XCG|XDR|XOF|XPD|XPF|XPT|XSU|XTS|XUA|XXX|YER|ZAR|ZMW|ZWG|"
+
+/// Whether `text` is a three-letter active ISO 4217 currency code.
+pub fn is_valid_currency_code(text: str) -> bool {
+    if text.len() != 3u64 { return false }
+    let needle: str = "|${text}|"
+    CURRENCY_CODES_PIPE.contains(needle)
+}
 /// Dispatches a named text format rule (`uuid`, `guid`, `hostname`, `http_url`, `ipv4`, `ipv6`,
 /// `ip`, `cidrv4`, `cidrv6`, `cidr`, `mac`, `base64`, `base64url`, `hex`, `e164`, `iso_date`,
 /// `iso_time`, `iso_datetime`, `credit_card`, `iban`, `jwt`, `hash`, `uppercase`, `lowercase`)
@@ -642,14 +790,40 @@ pub fn validate_text_format(value: str, rule: str, arg: str) -> bool {
     if rule == "cidrv4" { return is_valid_cidrv4(value) }
     if rule == "cidrv6" { return is_valid_cidrv6(value) }
     if rule == "cidr" { return is_valid_cidr(value) }
-    if rule == "mac" { return is_valid_mac(value) }
+    if rule == "mac" {
+        let sep: str = if arg.len() > 0u64 { arg.clone() } else { ":" }
+        return is_valid_mac_with(value, sep)
+    }
+    if rule == "emoji" { return is_valid_emoji(value) }
+    if rule == "nanoid" { return is_valid_nanoid(value) }
+    if rule == "cuid" { return is_valid_cuid(value) }
+    if rule == "cuid2" { return is_valid_cuid2(value) }
+    if rule == "ulid" { return is_valid_ulid(value) }
+    if rule == "currency_code" { return is_valid_currency_code(value) }
     if rule == "base64" { return is_valid_base64(value) }
     if rule == "base64url" { return is_valid_base64url(value) }
     if rule == "hex" { return is_valid_hex(value) }
     if rule == "e164" { return is_valid_e164(value) }
     if rule == "iso_date" { return is_valid_iso_date(value) }
-    if rule == "iso_time" { return is_valid_iso_time(value) }
-    if rule == "iso_datetime" { return is_valid_iso_datetime(value) }
+    if rule == "iso_time" {
+        let prec: i64 = if arg.len() == 0u64 { -2i64 } else { std.num.parse_i64(arg) ?? -2i64 }
+        return is_valid_iso_time_precision(value, prec)
+    }
+    if rule == "iso_datetime" {
+        let prec: i64 = -2i64
+        let local: bool = false
+        let bar: u64 = match try arg.find("|") {
+            .Ok(v) => v,
+            .Err(_) => arg.len(),
+        }
+        let p_text: str = arg[..bar].clone()
+        if p_text.len() > 0u64 { prec = std.num.parse_i64(p_text) ?? -2i64 }
+        if bar < arg.len() {
+            let rest: str = arg[bar + 1u64..].clone()
+            local = rest == "1"
+        }
+        return is_valid_iso_datetime_opts(value, prec, local)
+    }
     if rule == "credit_card" { return is_valid_credit_card(value) }
     if rule == "iban" { return is_valid_iban(value) }
     if rule == "jwt" { return is_valid_jwt(value) }

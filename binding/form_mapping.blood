@@ -52,6 +52,12 @@ pub struct Form.Attrs {
     /// Container attribute: reject unknown text/file keys with `FormError.Unknown` instead of
     /// ignoring them.
     pub strict: bool = false,
+    /// Trim leading and trailing whitespace from the text value before parsing.
+    pub trim: bool = false,
+    /// Lowercase the text value before parsing.
+    pub lowercase: bool = false,
+    /// Uppercase the text value before parsing.
+    pub uppercase: bool = false,
 }
 
 /// Scalar converter used by `@derive(vein.Form)` for text fields. Implement it to plug in a
@@ -243,7 +249,12 @@ impl FormValue for std.time.Date {
 /// Decodes repeated text values where one key holds several values separated by `format`
 /// (`csv`, `ssv`/`space`, `tsv`, `psv`/`pipe`); `multi` or empty uses repeated keys.
 pub fn form_vec_text_fmt<T: FormValue>(pairs: [(str, str)], key: str, format: str) -> Result<Vec<T>, FormError> {
-    if format.len() == 0u64 || format == "multi" { return form_vec_text<T>(pairs, key) }
+    form_vec_text_fmt_xf<T>(pairs, key, format, 0u64)
+}
+
+/// Repeated text field with a collection format and transform flags.
+pub fn form_vec_text_fmt_xf<T: FormValue>(pairs: [(str, str)], key: str, format: str, flags: u64) -> Result<Vec<T>, FormError> {
+    if format.len() == 0u64 || format == "multi" { return form_vec_text_xf<T>(pairs, key, flags) }
     let sep: str = if format == "csv" {
         ","
     } else if format == "ssv" || format == "space" {
@@ -260,9 +271,10 @@ pub fn form_vec_text_fmt<T: FormValue>(pairs: [(str, str)], key: str, format: st
     let out: Vec<T> = []
     if raw.len() == 0u64 { return .Ok(move out) }
     for part in raw.split(sep) {
-        let piece: str = part.trim().clone()
-        if piece.len() == 0u64 { continue }
-        match FormValue.parse_form_value<T>(piece.clone()) {
+        let trimmed: str = part.trim().clone()
+        if trimmed.len() == 0u64 { continue }
+        let piece: str = form_apply_transform(trimmed, flags)
+        match FormValue.parse_form_value<T>(piece) {
             .Some(v) => out.push(move v),
             .None => return .Err(FormError.Invalid { field: key.clone(), value: piece.clone() }),
         }
@@ -326,6 +338,10 @@ pub fn form_keys_prefix(sub: Vec<str>, prefix: str) -> Vec<str> {
         vein.form_has_file,
         vein.form_prefix_present,
         vein.form_vec_text_fmt,
+        vein.form_req_text_xf,
+        vein.form_opt_text_xf,
+        vein.form_vec_text_xf,
+        vein.form_vec_text_fmt_xf,
         vein.form_check_strict,
         vein.form_keys_add,
         vein.form_keys_extend,
@@ -368,31 +384,56 @@ pub fn form_has_text(pairs: [(str, str)], key: str) -> bool {
     false
 }
 
+/// Applies form text transforms: bit 1 trim, bit 2 lowercase, bit 4 uppercase.
+pub fn form_apply_transform(raw: str, flags: u64) -> str {
+    if flags == 0u64 { return raw.clone() }
+    let trimmed: str = if (flags & 1u64) != 0u64 { raw.trim().clone() } else { raw.clone() }
+    let lowered: str = if (flags & 2u64) != 0u64 { std.text.lower(trimmed) } else { trimmed.clone() }
+    if (flags & 4u64) != 0u64 { std.text.upper(lowered) } else { lowered }
+}
+
 /// Required text field decoded with `FormValue`.
 pub fn form_req_text<T: FormValue>(pairs: [(str, str)], key: str) -> Result<T, FormError> {
+    form_req_text_xf<T>(pairs, key, 0u64)
+}
+
+/// Required text field with trim/lowercase/uppercase transform flags.
+pub fn form_req_text_xf<T: FormValue>(pairs: [(str, str)], key: str, flags: u64) -> Result<T, FormError> {
     let raw: str = form_find_one(pairs, key)?
-    match FormValue.parse_form_value<T>(raw) {
+    let value: str = form_apply_transform(raw, flags)
+    match FormValue.parse_form_value<T>(value) {
         .Some(v) => .Ok(v),
-        .None => .Err(FormError.Invalid { field: key.clone(), value: raw.clone() }),
+        .None => .Err(FormError.Invalid { field: key.clone(), value: value.clone() }),
     }
 }
 
 /// Optional text field (`Option<T>`): absent means `None`, duplicates fail.
 pub fn form_opt_text<T: FormValue>(pairs: [(str, str)], key: str) -> Result<Option<T>, FormError> {
+    form_opt_text_xf<T>(pairs, key, 0u64)
+}
+
+/// Optional text field with trim/lowercase/uppercase transform flags.
+pub fn form_opt_text_xf<T: FormValue>(pairs: [(str, str)], key: str, flags: u64) -> Result<Option<T>, FormError> {
     if !form_has_text(pairs, key) { return .Ok(.None) }
     let raw: str = form_find_one(pairs, key)?
-    match FormValue.parse_form_value<T>(raw) {
+    let value: str = form_apply_transform(raw, flags)
+    match FormValue.parse_form_value<T>(value) {
         .Some(v) => .Ok(.Some(v)),
-        .None => .Err(FormError.Invalid { field: key.clone(), value: raw.clone() }),
+        .None => .Err(FormError.Invalid { field: key.clone(), value: value.clone() }),
     }
 }
 
 /// Repeated text field (`Vec<T>`): every occurrence decoded in order.
 pub fn form_vec_text<T: FormValue>(pairs: [(str, str)], key: str) -> Result<Vec<T>, FormError> {
+    form_vec_text_xf<T>(pairs, key, 0u64)
+}
+
+/// Repeated text field with trim/lowercase/uppercase transform flags.
+pub fn form_vec_text_xf<T: FormValue>(pairs: [(str, str)], key: str, flags: u64) -> Result<Vec<T>, FormError> {
     let out: Vec<T> = []
     for i in 0..pairs.len() {
         if pairs[i].0 == key {
-            let raw: str = pairs[i].1.clone()
+            let raw: str = form_apply_transform(pairs[i].1, flags)
             match FormValue.parse_form_value<T>(raw) {
                 .Some(v) => out.push(move v),
                 .None => return .Err(FormError.Invalid { field: key.clone(), value: raw.clone() }),
@@ -555,6 +596,7 @@ priv struct FormFieldPlan {
     priv flat: bool,
     priv has_default: bool,
     priv collection_format: str = "",
+    priv xf: u64 = 0u64,
 }
 
 priv fn fm_refuse(field: str, reason: str) -> std.meta.Refused {
@@ -654,6 +696,10 @@ priv fn fm_read_expr(
     opt_text: std.meta.Def,
     vec_text: std.meta.Def,
     vec_text_fmt: std.meta.Def,
+    req_text_xf: std.meta.Def,
+    opt_text_xf: std.meta.Def,
+    vec_text_xf: std.meta.Def,
+    vec_text_fmt_xf: std.meta.Def,
     req_file: std.meta.Def,
     opt_file: std.meta.Def,
     vec_file: std.meta.Def,
@@ -662,13 +708,28 @@ priv fn fm_read_expr(
 ) -> std.meta.Expr {
     let key_lit: std.meta.Expr = std.meta.str_lit(mut b, p.key)
     let pref_lit: std.meta.Expr = std.meta.str_lit(mut b, if p.flat { "" } else { p.key })
+    let xf_lit: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: p.xf })
     let call: std.meta.Expr = match p.kind {
-        .Text => quote { $(req_text)::<$(p.ty)>($pairs, $key_lit) },
-        .OptText { inner } => quote { $(opt_text)::<$(inner)>($pairs, $key_lit) },
+        .Text => if p.xf != 0u64 {
+            quote { $(req_text_xf)::<$(p.ty)>($pairs, $key_lit, $xf_lit) }
+        } else {
+            quote { $(req_text)::<$(p.ty)>($pairs, $key_lit) }
+        },
+        .OptText { inner } => if p.xf != 0u64 {
+            quote { $(opt_text_xf)::<$(inner)>($pairs, $key_lit, $xf_lit) }
+        } else {
+            quote { $(opt_text)::<$(inner)>($pairs, $key_lit) }
+        },
         .VecText { inner } => {
             if p.collection_format.len() > 0u64 {
                 let fmt_lit: std.meta.Expr = std.meta.str_lit(mut b, p.collection_format)
-                quote { $(vec_text_fmt)::<$(inner)>($pairs, $key_lit, $fmt_lit) }
+                if p.xf != 0u64 {
+                    quote { $(vec_text_fmt_xf)::<$(inner)>($pairs, $key_lit, $fmt_lit, $xf_lit) }
+                } else {
+                    quote { $(vec_text_fmt)::<$(inner)>($pairs, $key_lit, $fmt_lit) }
+                }
+            } else if p.xf != 0u64 {
+                quote { $(vec_text_xf)::<$(inner)>($pairs, $key_lit, $xf_lit) }
             } else {
                 quote { $(vec_text)::<$(inner)>($pairs, $key_lit) }
             }
@@ -770,6 +831,10 @@ priv fn build_form(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let opt_text: std.meta.Def = std.meta.declared_use(s, "vein.form_opt_text")?
     let vec_text: std.meta.Def = std.meta.declared_use(s, "vein.form_vec_text")?
     let vec_text_fmt: std.meta.Def = std.meta.declared_use(s, "vein.form_vec_text_fmt")?
+    let req_text_xf: std.meta.Def = std.meta.declared_use(s, "vein.form_req_text_xf")?
+    let opt_text_xf: std.meta.Def = std.meta.declared_use(s, "vein.form_opt_text_xf")?
+    let vec_text_xf: std.meta.Def = std.meta.declared_use(s, "vein.form_vec_text_xf")?
+    let vec_text_fmt_xf: std.meta.Def = std.meta.declared_use(s, "vein.form_vec_text_fmt_xf")?
     let req_file: std.meta.Def = std.meta.declared_use(s, "vein.form_req_file")?
     let opt_file: std.meta.Def = std.meta.declared_use(s, "vein.form_opt_file")?
     let vec_file: std.meta.Def = std.meta.declared_use(s, "vein.form_vec_file")?
@@ -812,7 +877,17 @@ priv fn build_form(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
                 fail fm_refuse(f.name, "`collection_format` must be multi, csv, ssv, tsv or psv")
             }
         }
-        plans.push(FormFieldPlan { name: f.name.clone(), key, kind, ty: f.ty, flat, has_default, collection_format: coll_fmt })
+        let xf_trim: bool = std.meta.attr_bool(f.attrs, "trim")?
+        let xf_lower: bool = std.meta.attr_bool(f.attrs, "lowercase")?
+        let xf_upper: bool = std.meta.attr_bool(f.attrs, "uppercase")?
+        let xf: u64 = (if xf_trim { 1u64 } else { 0u64 }) | (if xf_lower { 2u64 } else { 0u64 }) | (if xf_upper { 4u64 } else { 0u64 })
+        if xf != 0u64 {
+            let text_kind: bool = kind is .Text || kind is .OptText { .. } || kind is .VecText { .. }
+            if !text_kind {
+                fail fm_refuse(f.name, "`trim` / `lowercase` / `uppercase` apply only to text fields")
+            }
+        }
+        plans.push(FormFieldPlan { name: f.name.clone(), key, kind, ty: f.ty, flat, has_default, collection_format: coll_fmt, xf })
         included.push(f.clone())
     }
     let b: std.meta.Builder = std.meta.builder(s)
@@ -836,7 +911,7 @@ priv fn build_form(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         } else {
             let read_e: std.meta.Expr = fm_read_expr(
                 s, mut b, pairs_p, files_p, p,
-                req_text, opt_text, vec_text, vec_text_fmt, req_file, opt_file, vec_file, req_nested, opt_nested,
+                req_text, opt_text, vec_text, vec_text_fmt, req_text_xf, opt_text_xf, vec_text_xf, vec_text_fmt_xf, req_file, opt_file, vec_file, req_nested, opt_nested,
             )
             let loc: std.meta.Expr = fm_bind_step(
                 mut b, mut steps, std.meta.numbered("vein_form_f_", i), included[i].ty, read_e,
@@ -851,7 +926,7 @@ priv fn build_form(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let cond: std.meta.Expr = fm_present_expr(mut b, pairs_p, files_p, p, has_text, has_file, prefix_present)
         let read_e: std.meta.Expr = fm_read_expr(
             s, mut b, pairs_p, files_p, p,
-            req_text, opt_text, vec_text, vec_text_fmt, req_file, opt_file, vec_file, req_nested, opt_nested,
+            req_text, opt_text, vec_text, vec_text_fmt, req_text_xf, opt_text_xf, vec_text_xf, vec_text_fmt_xf, req_file, opt_file, vec_file, req_nested, opt_nested,
         )
         let fname: str = p.name.clone()
         let assign: std.meta.Expr = quote { if $cond { $out_loc.$fname = $read_e } }
@@ -1091,4 +1166,17 @@ pub fn Context.bind_header_mapped<F: Form>(mut c: Context) -> Option<F> {
             .None
         },
     }
+}
+
+/// Binds a rich form body (urlencoded or multipart, files included) and runs
+/// `@derive(vein.Validate)` rules. Binding failures answer `400` with the standard form error;
+/// validation failures answer `400` with `{"error":"validation failed","fields":[...]}` and abort.
+pub fn Context.bind_form_mapped_validated<F: Form + Validate>(mut c: Context) -> Option<F> {
+    let .Some(v) = c.bind_form_mapped<F>() else { return .None }
+    let errs: Vec<FieldError> = v.validate()
+    if errs.len() > 0u64 {
+        c.abort_with_json<ValidationError>(400u16, ValidationError { error: "validation failed", fields: errs })
+        return .None
+    }
+    .Some(v)
 }

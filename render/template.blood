@@ -353,7 +353,7 @@ pub fn Engine.reload_templates(mut e: Engine) needs { std.sys.Fs } {
         let path_opt: Option<str> = e.cfg.get_cloned(key.clone())
         match path_opt {
             .Some(path) => match tmpl_read_text(path) {
-                .Some(text) => { e.cfg.insert("$TEMPLATE_PREFIX$name".clone(), text) },
+                .Some(text) => { e.cfg.insert("$TEMPLATE_PREFIX$name", text) },
                 .None => {},
             },
             .None => {},
@@ -410,10 +410,12 @@ priv enum TTok {
     If(str),
     Unless(str),
     Each(str),
+    With(str),
     Else,
     EndIf,
     EndUnless,
     EndEach,
+    EndWith,
     Partial(str),
 }
 
@@ -423,6 +425,7 @@ priv enum TNode {
     Raw(str),
     If { name: str, negate: bool, then_body: Vec<TNode>, else_body: Vec<TNode> },
     Each { name: str, body: Vec<TNode> },
+    With { name: str, body: Vec<TNode> },
     Partial { name: str },
 }
 
@@ -478,6 +481,10 @@ priv fn tmpl_tokenize(src: str) -> Vec<TTok> {
             out.push(TTok.Unless(inner[8u64..].trim().clone()))
         } else if inner.starts_with("#each ") {
             out.push(TTok.Each(inner[6u64..].trim().clone()))
+        } else if inner.starts_with("#with ") {
+            out.push(TTok.With(inner[6u64..].trim().clone()))
+        } else if inner == "/with" {
+            out.push(TTok.EndWith)
         } else if inner == "else" {
             out.push(TTok.Else)
         } else if inner == "/if" {
@@ -552,6 +559,14 @@ priv fn tmpl_parse_nodes(toks: [TTok], mut idx: u64, allowed: u8) -> Option<(Vec
                 idx += 1u64
                 nodes.push(TNode.Each { name, body: bn })
             },
+            .With(name) => {
+                idx += 1u64
+                let .Some(body) = tmpl_parse_nodes(toks, mut idx, 16u8) else { return .None }
+                let (bn, stop): (Vec<TNode>, u8) = body
+                if stop != 16u8 { return .None }
+                idx += 1u64
+                nodes.push(TNode.With { name, body: bn })
+            },
             .Else => {
                 if (allowed & 1u8) == 0u8 { return .None }
                 return .Some((nodes, 1u8))
@@ -567,6 +582,10 @@ priv fn tmpl_parse_nodes(toks: [TTok], mut idx: u64, allowed: u8) -> Option<(Vec
             .EndEach => {
                 if (allowed & 8u8) == 0u8 { return .None }
                 return .Some((nodes, 8u8))
+            },
+            .EndWith => {
+                if (allowed & 16u8) == 0u8 { return .None }
+                return .Some((nodes, 16u8))
             },
         }
     }
@@ -612,6 +631,113 @@ priv fn tmpl_lookup(scopes: [TemplateValue], name: str) -> Option<TemplateValue>
     .None
 }
 
+priv fn tmpl_unquote(s: str) -> str {
+    let t: str = s.trim().clone()
+    let n: u64 = t.len()
+    if n >= 2u64 {
+        let a: u8 = t.byte(0)
+        let b: u8 = t.byte(n - 1u64)
+        if (a == '"' && b == '"') || (a == '\'' && b == '\'') {
+            return t[1u64..n - 1u64].clone()
+        }
+    }
+    t
+}
+
+priv fn tmpl_filter_apply(move current: Option<TemplateValue>, raw_filter: str) -> Option<TemplateValue> {
+    let f: str = raw_filter.trim().clone()
+    if f.len() == 0u64 { return current }
+    let colon: u64 = match try f.find(":") {
+        .Ok(v) => v,
+        .Err(_) => f.len(),
+    }
+    let name: str = std.text.ascii_lower_str(f[..colon].trim().clone())
+    let arg: str = if colon < f.len() { tmpl_unquote(f[colon + 1u64..].clone()) } else { "" }
+    if name == "default" {
+        match current {
+            .None => return .Some(TemplateValue.Str(arg)),
+            .Some(v) => match v {
+                .Null => return .Some(TemplateValue.Str(arg)),
+                .Str(s) => if s.len() == 0u64 { return .Some(TemplateValue.Str(arg.clone())) } else { return .Some(TemplateValue.Str(s.clone())) },
+                _ => return .Some(v),
+            },
+        }
+    }
+    let .Some(val) = current else { return .None }
+    if name == "upper" { return .Some(TemplateValue.Str(std.text.upper(tmpl_text(val)))) }
+    if name == "lower" { return .Some(TemplateValue.Str(std.text.lower(tmpl_text(val)))) }
+    if name == "trim" { return .Some(TemplateValue.Str(tmpl_text(val).trim().clone())) }
+    if name == "length" {
+        match val {
+            .Str(s) => return .Some(TemplateValue.Num(std.text.char_count(s).to_i64())),
+            .List(items) => return .Some(TemplateValue.Num(items.len().to_i64())),
+            .Map(fields) => return .Some(TemplateValue.Num(fields.len().to_i64())),
+            _ => return .Some(TemplateValue.Num(0i64)),
+        }
+    }
+    if name == "join" {
+        match val {
+            .List(items) => {
+                let out: str = ""
+                for i in 0..items.len() {
+                    if i > 0u64 { out.push(arg) }
+                    out.push(tmpl_text(items[i].clone()))
+                }
+                return .Some(TemplateValue.Str(out))
+            },
+            _ => return .Some(val),
+        }
+    }
+    if name == "reverse" {
+        match val {
+            .List(items) => {
+                let out: Vec<TemplateValue> = []
+                let n: u64 = items.len()
+                let i: u64 = n
+                while i > 0u64 {
+                    i -= 1u64
+                    out.push(items[i].clone())
+                }
+                return .Some(TemplateValue.List(move out))
+            },
+            .Str(s) => {
+                let chunks: Vec<str> = []
+                let pos: u64 = 0u64
+                while pos < s.len() {
+                    if !std.text.is_char_boundary(s, pos) { return .Some(TemplateValue.Str(s.clone())) }
+                    let d: std.text.Decoded = std.text.decode_char(s, pos)
+                    if d.len == 0u64 { return .Some(TemplateValue.Str(s.clone())) }
+                    chunks.push(s[pos..pos + d.len].clone())
+                    pos += d.len
+                }
+                let out: str = ""
+                let i: u64 = chunks.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    out.push(chunks[i])
+                }
+                return .Some(TemplateValue.Str(out))
+            },
+            _ => return .Some(val),
+        }
+    }
+    .Some(val)
+}
+
+/// Evaluates a template expression: a dotted path with optional `| filter` stages (`upper`,
+/// `lower`, `trim`, `length`, `default:"x"`, `join:", "`, `reverse`).
+priv fn tmpl_eval_expr(scopes: [TemplateValue], expr: str) -> Option<TemplateValue> {
+    let parts: Vec<str> = []
+    for p in expr.split("|") { parts.push(p.trim().clone()) }
+    if parts.len() == 0u64 || parts[0].len() == 0u64 { return .None }
+    let mut_cur: Option<TemplateValue> = tmpl_lookup(scopes, parts[0].clone())
+    if parts.len() > 1u64 {
+        for i in 1u64..parts.len() {
+            mut_cur = tmpl_filter_apply(move mut_cur, parts[i].clone())
+        }
+    }
+    mut_cur
+}
 priv fn tmpl_truthy(v: TemplateValue) -> bool {
     match v {
         .Null => false,
@@ -665,16 +791,16 @@ priv fn tmpl_render_nodes(nodes: [TNode], mut scopes: Vec<TemplateValue>, mut ou
     for node in nodes {
         match node {
             .Text(s) => out.push(s),
-            .Var(name) => match tmpl_lookup(scopes, name) {
+            .Var(name) => match tmpl_eval_expr(scopes, name) {
                 .Some(v) => out.push(html_escape(tmpl_text(v))),
                 .None => {},
             },
-            .Raw(name) => match tmpl_lookup(scopes, name) {
+            .Raw(name) => match tmpl_eval_expr(scopes, name) {
                 .Some(v) => out.push(tmpl_text(v)),
                 .None => {},
             },
             .If { name, negate, then_body, else_body } => {
-                let truth: bool = match tmpl_lookup(scopes, name) {
+                let truth: bool = match tmpl_eval_expr(scopes, name) {
                     .Some(v) => tmpl_truthy(v),
                     .None => false,
                 }
@@ -683,7 +809,7 @@ priv fn tmpl_render_nodes(nodes: [TNode], mut scopes: Vec<TemplateValue>, mut ou
                 if !tmpl_render_nodes(body, mut scopes, mut out, c, depth) { return false }
             },
             .Each { name, body } => {
-                let list_opt: Option<Vec<TemplateValue>> = match tmpl_lookup(scopes, name) {
+                let list_opt: Option<Vec<TemplateValue>> = match tmpl_eval_expr(scopes, name) {
                     .Some(TemplateValue.List(items)) => .Some(items),
                     _ => .None,
                 }
@@ -708,6 +834,14 @@ priv fn tmpl_render_nodes(nodes: [TNode], mut scopes: Vec<TemplateValue>, mut ou
                     let _ = scopes.pop() ?? TemplateValue.Null
                     if !ok { return false }
                 }
+            },
+            .With { name, body } => {
+                let scoped_opt: Option<TemplateValue> = tmpl_eval_expr(scopes, name)
+                let .Some(scoped) = scoped_opt else { continue }
+                scopes.push(scoped)
+                let ok: bool = tmpl_render_nodes(body.clone(), mut scopes, mut out, c, depth + 1u64)
+                let _ = scopes.pop() ?? TemplateValue.Null
+                if !ok { return false }
             },
             .Partial { name } => {
                 let part_opt: Option<str> = tmpl_source(c, name)

@@ -123,6 +123,15 @@ fn signup(mut c: vein.Context) {
 - Container attribute `@vein.Form(strict)` on the struct header rejects unknown text pairs and
   file keys with `FormError.Unknown` (`unknown form field ...`), and `Form.form_keys()` lists
   every accepted key including nested and flattened prefixes.
+- Text transforms: `@vein.Form(trim)`, `@vein.Form(lowercase)` and `@vein.Form(uppercase)` on
+  text fields (scalar, `Option<str>` and `Vec<str>`) transform each raw value before parsing; they
+  may be combined and are rejected on file and nested fields.
+- `c.bind_form_mapped_validated<F>()` binds a rich form and runs `Validate` rules in one call
+  (binding errors answer `400`, validation errors answer `400` with the standard
+  `validation failed` JSON). The `vein.ValidatedForm<F>` extractor does the same with typed
+  rejections: `400 invalid form body` on binding failure and `422` with `fields` on validation
+  failure. For plain JSON, `std.Json(rename_all: "...", deny_unknown_fields: true)` container
+  attributes are available upstream on the `@derive(std.Json)` struct header.
 
 **Validation (`@derive(vein.Validate)`).** Validation is a separate derive so plain
 `http.Query` / `std.Json` binding keeps working unchanged:
@@ -154,25 +163,36 @@ fn create_user(mut c: vein.Context) {
   `regex: "pattern"` (whole-value match through `pkg/regex`), `prefix: "..."`, `suffix: "..."`,
   and `contains: "..."`.
 - Zod-style string format flags, all on `str` / `Option<str>`: `uuid` (RFC 4122 / 9562 version
-  1 to 8 and variant bits), `uuid_version: 4` (a specific version; `0` accepts any),
-  `guid` (UUID layout without version checks), `hostname`, `ipv4`, `ipv6`, `ip`, `cidrv4`,
-  `cidrv6`, `cidr`, `mac` (`00:1A:2B:3C:4D:5E`), `base64` (padded canonical), `base64url`
-  (unpadded), `hex`, `e164` (phone number), `iso_date` (`YYYY-MM-DD` with real calendar days),
-  `iso_time` (`HH:MM[:SS[.fraction]]`, no offset), `iso_datetime` (RFC 3339 with `Z` or
-  `+HH:MM` / `-HH:MM`), `credit_card` (12 to 19 digits, Luhn checksum), `iban` (mod-97
-  checksum), `jwt` (three base64url segments), `hash: "sha256"` (`md5`, `sha1`, `sha256`,
-  `sha384` or `sha512` hex digest), `uppercase`, and `lowercase`.
+  1 to 8, variant bits, plus the nil and all-ones special UUIDs), `uuid_version: 4` (a specific
+  version; `0` accepts any), `guid` (UUID layout without version checks), `hostname`, `http_url`
+  (http or https with a dotted domain host), `ipv4`, `ipv6`, `ip`, `cidrv4`, `cidrv6`, `cidr`,
+  `mac` (uniform-case hex pairs, colon by default; `mac_delimiter: "-"` selects another single
+  character delimiter), `base64` (padded canonical), `base64url` (unpadded), `hex`, `e164`
+  (phone number), `iso_date` (`YYYY-MM-DD` with real calendar days), `iso_time`
+  (`HH:MM[:SS[.fraction]]`, no offset), `iso_datetime` (RFC 3339 with `Z` or `+HH:MM` /
+  `-HH:MM`; `iso_datetime_local` also accepts a timezone-less local datetime), `credit_card`
+  (12 to 19 digits, Luhn checksum), `iban` (mod-97 checksum), `jwt` (three base64url segments),
+  `hash: "sha256"` (`md5`, `sha1`, `sha256`, `sha384` or `sha512` hex digest), `emoji` (single
+  emoji or emoji sequence), `nanoid` (21 characters), `cuid`, `cuid2`, `ulid`, `currency_code`
+  (active ISO 4217 codes), `uppercase`, and `lowercase`.
+  `iso_precision` controls time fraction digits for `iso_time` and `iso_datetime`: `-2` default,
+  `-1` minutes only, `0` seconds only, `n > 0` exactly `n` fractional digits.
+  All `min_len` / `max_len` / `length` checks on strings count Unicode code points, not bytes.
   The same pure checks are public functions for direct use: `vein.is_valid_email`,
   `vein.is_valid_uuid`, `vein.is_valid_uuid_version`, `vein.is_valid_guid`,
   `vein.is_valid_hostname`, `vein.is_valid_http_url`, `vein.is_valid_ipv4`,
   `vein.is_valid_ipv6`, `vein.is_valid_ip`, `vein.is_valid_cidrv4`, `vein.is_valid_cidrv6`,
-  `vein.is_valid_cidr`, `vein.is_valid_mac`, `vein.is_valid_base64`, `vein.is_valid_base64url`,
-  `vein.is_valid_hex`, `vein.is_valid_e164`, `vein.is_valid_iso_date`, `vein.is_valid_iso_time`,
-  `vein.is_valid_iso_datetime`, `vein.is_valid_credit_card`, `vein.is_valid_iban`,
-  `vein.is_valid_jwt`, `vein.is_valid_hash`, `vein.is_uppercase_text`, and
-  `vein.is_lowercase_text`.
+  `vein.is_valid_cidr`, `vein.is_valid_mac`, `vein.is_valid_mac_with`, `vein.is_valid_base64`,
+  `vein.is_valid_base64url`, `vein.is_valid_hex`, `vein.is_valid_e164`,
+  `vein.is_valid_iso_date`, `vein.is_valid_iso_time`, `vein.is_valid_iso_time_precision`,
+  `vein.is_valid_iso_datetime`, `vein.is_valid_iso_datetime_opts`, `vein.is_valid_credit_card`,
+  `vein.is_valid_iban`, `vein.is_valid_jwt`, `vein.is_valid_hash`, `vein.is_valid_emoji`,
+  `vein.is_valid_nanoid`, `vein.is_valid_cuid`, `vein.is_valid_cuid2`, `vein.is_valid_ulid`,
+  `vein.is_valid_currency_code`, `vein.is_uppercase_text`, and `vein.is_lowercase_text`.
 - Numeric rules on integer and float fields (and `Option` of them): `positive`, `nonnegative`,
-  `negative`, `nonpositive`, and `multiple_of: 5` (exact step; `0` leaves it unset).
+  `negative`, `nonpositive`, `multiple_of: 5` (exact integer step; `0` leaves it unset), and
+  fractional variants `min_f: "0.5"`, `max_f: "2.5"` and `multiple_of_f: "0.25"` (decimal
+  strings, inclusive bounds).
 - Collection rule `unique` on `Vec<T>` (or `Option<Vec<T>>`) rejects duplicate elements.
 - Comparison and composition rules: `eq_field: "other"` and `ne_field: "other"` compare the
   field with another field of the same struct; `nested` validates a struct or `Option` of a
@@ -195,6 +215,11 @@ fn create_user(mut c: vein.Context) {
   the `custom` attribute. Text rules go through `vein.FieldText` (`ft_oneof`, `ft_email`,
   `ft_url`, `ft_regex`, `ft_prefix`, `ft_suffix`, `ft_contains`, `ft_rule`) when you want them
   on your own string-like type.
+- JSON Schema: `vein.json_schema_of<T>()` returns the JSON Schema document generated by
+  `@derive(vein.Validate)` for `T` (field types, required keys, lengths, bounds, `oneof` enums,
+  `regex` patterns, mapped formats, `uniqueItems`, fractional bounds and nested object fields).
+  `Engine.schema<T>("Name")` registers it for `Engine.openapi()` (see
+  [Serving](serving.md)).
 
 Apps that name `@derive(http.Query)` (or any `http.*` type) need `http` as a direct dependency:
 

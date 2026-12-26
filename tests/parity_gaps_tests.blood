@@ -692,3 +692,124 @@ test "static_dir_with without fallback or listing still answers 404 for director
         assert missing.status == 404
     }
 }
+
+test "static options expose FileOptions, dynamic compression and sorted directory listings" {
+    let e = vein.new()
+    e.static_dir_with("/app", "/site", vein.StaticOptions {
+        directory_listing: true,
+        listing_sort: true,
+        precompressed: false,
+        dynamic_compression: true,
+        compression_min_size: 64u64,
+        index: "home.html",
+        cache_control: "public, max-age=60",
+        nosniff: true,
+    })
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        std.sys.Fs.make_dir_all("/site/docs")?
+        std.sys.write_text("/site/home.html", "<h1>home</h1>")?
+        let big: str = "0123456789"
+        let text: str = ""
+        for i in 0..100u64 { text.push(big) }
+        std.sys.write_text("/site/big.txt", text)?
+        std.sys.write_text("/site/docs/z.txt", "Z")?
+        std.sys.write_text("/site/docs/a.txt", "A")?
+
+        let idx = vein.get("/app/")
+        assert idx.status == 200
+        assert idx.text() == "<h1>home</h1>"
+        assert idx.header("Cache-Control") == .Some("public, max-age=60")
+
+        let plain = vein.get("/app/big.txt")
+        assert plain.status == 200
+        assert plain.text().len() == 1000u64
+        assert plain.header("Content-Encoding") == .None
+
+        let gz = vein.request("GET", "/app/big.txt", headers: "Accept-Encoding: gzip")
+        assert gz.status == 200
+        assert gz.header("Content-Encoding") == .Some("gzip")
+        assert gz.header("Cache-Control") == .Some("public, max-age=60")
+        let gz_out: Vec<u8> = std.compress.gzip.decompress(gz.body.view_of(), 100_000u64)?
+        assert gz_out.len() == 1000u64
+
+        let zs = vein.request("GET", "/app/big.txt", headers: "Accept-Encoding: zstd")
+        assert zs.header("Content-Encoding") == .Some("zstd")
+        let zs_out: Vec<u8> = std.compress.zstd.decompress(zs.body.view_of(), 100_000u64)?
+        assert zs_out.len() == 1000u64
+
+        let list = vein.get("/app/docs/")
+        assert list.status == 200
+        let lp: u64 = list.text().find("a.txt") ?? 9999u64
+        let lz: u64 = list.text().find("z.txt") ?? 0u64
+        assert lp < lz
+    }
+}
+pub fn pg_custom_cache(mut c: vein.Context) {
+    c.set_etag("\"abc\"")
+    c.cache_control("private")
+    c.string(200u16, "custom cache")
+}
+
+test "etag middleware adds tags, handles If-None-Match 304 and pairs with CachePolicy" {
+    let e = vein.new()
+    e.etag()
+    e.cache_policy(vein.CachePolicy { max_age_secs: 60u64, public: true, stale_while_revalidate_secs: 5u64 })
+    e.get("/plain", pg_plain)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/plain")
+        assert r.status == 200
+        let etag: str = r.header("ETag") ?? ""
+        assert etag.starts_with("W/\"")
+        assert r.header("Cache-Control") == .Some("public, max-age=60, stale-while-revalidate=5")
+
+        let cached = vein.request("GET", "/plain", headers: "If-None-Match: $etag")
+        assert cached.status == 304
+        assert cached.body.len() == 0
+        assert cached.header("ETag") == .Some(etag)
+
+        let stale = vein.request("GET", "/plain", headers: "If-None-Match: \"other\"")
+        assert stale.status == 200
+        assert stale.text() == "plain"
+
+        let star = vein.request("GET", "/plain", headers: "If-None-Match: *")
+        assert star.status == 304
+    }
+}
+
+test "etag_with strong tags, explicit handler ETags and Cache-Control validation" {
+    let strong_engine = vein.new()
+    strong_engine.etag_with(false)
+    strong_engine.cache_control("no-cache")
+    strong_engine.get("/plain", pg_plain)
+    strong_engine.get("/custom", pg_custom_cache)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move strong_engine) } {
+        let r = vein.get("/plain")
+        let etag: str = r.header("ETag") ?? ""
+        assert etag.starts_with("\"")
+        assert !etag.starts_with("W/")
+        assert r.header("Cache-Control") == .Some("no-cache")
+        let cached = vein.request("GET", "/plain", headers: "If-None-Match: $etag")
+        assert cached.status == 304
+
+        let custom = vein.get("/custom")
+        assert custom.status == 200
+        assert custom.header("ETag") == .Some("\"abc\"")
+        assert custom.header("Cache-Control") == .Some("private")
+        let custom_cached = vein.request("GET", "/custom", headers: "If-None-Match: \"abc\"")
+        assert custom_cached.status == 304
+        assert custom_cached.header("Cache-Control") == .Some("private")
+    }
+
+    assert vein.cache_control_header(vein.CachePolicy {}) == "max-age=0"
+    assert vein.cache_control_header(vein.CachePolicy { no_store: true, max_age_secs: 99u64 }) == "no-store"
+    let complex: str = vein.cache_control_header(vein.CachePolicy {
+        max_age_secs: 10u64,
+        s_maxage_secs: 20u64,
+        private: true,
+        no_cache: true,
+        must_revalidate: true,
+        stale_while_revalidate_secs: 5u64,
+        immutable: true,
+    })
+    assert complex == "private, max-age=10, s-maxage=20, no-cache, must-revalidate, stale-while-revalidate=5, immutable"
+}

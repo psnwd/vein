@@ -45,6 +45,9 @@ fn me(mut c: vein.Context) {
     `extract_body`;
   - `vein.Validated<T>`: JSON body plus `@derive(vein.Validate)` rules; invalid input is
     rejected `422` with `{"error":"validation failed","fields":[...]}`.
+  - `vein.ValidatedForm<F>`: `@derive(vein.Form)` urlencoded or multipart body (files
+    included) plus `Validate` rules; binding failures reject `400` and validation failures
+    reject `422` with `fields`.
   - Typed header guards: `vein.BearerToken` (`Authorization: Bearer ...`; `401` with
     `WWW-Authenticate: Bearer`), `vein.BasicCredentials` (`user`/`password` from Basic auth;
     `401` with a realm challenge), `vein.HostHeader`, `vein.AcceptHeader`,
@@ -83,3 +86,10 @@ parameters and case. Browserless helper: `vein.negotiate_media(accept, offers)`.
 let kind: str = c.negotiate(["application/json", "text/html"]) ?? "application/json"
 if c.content_type_is("application/json") { let .Some(body) = c.extract_body<vein.Json<NewTodo>>() else { return } }
 ```
+
+Language and charset negotiation use the same server-preference tie-break:
+`vein.negotiate_language(accept_language, offers)` and `vein.negotiate_charset(accept_charset,
+offers)` (also `c.negotiate_language` / `c.negotiate_charset`), plus `c.accepts_language(tag)`
+and `c.accepts_charset(charset)`. Language ranges match exactly, by prefix (`en` matches
+`en-US`) or via `*`; the most specific matching range decides the quality, `q=0` excludes, and
+a missing header accepts anything (picking the first offer).

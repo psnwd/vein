@@ -97,7 +97,7 @@ pub layer VeinApp(move engine: Engine): http.App, CronControl needs { std.sys.St
                     let root_path: std.path.OsPath = std.path.OsPath.from_str(root)
                     let _ = root_path
                     let accept_enc: str = req.header("Accept-Encoding") ?? ""
-                    file_base = .Some(serve_static_with(root, rel, req, accept_enc, r.static_fallback, r.static_listing, r.static_precompressed))
+                    file_base = .Some(serve_static_with(root, rel, req, accept_enc, r.static_options))
                 },
                 .None => {},
             }
@@ -112,6 +112,11 @@ pub layer VeinApp(move engine: Engine): http.App, CronControl needs { std.sys.St
             unmatched_status = 404u16
             for mw in engine.middleware { handlers.push(mw) }
             for h in engine.no_route_handlers { handlers.push(h) }
+        }
+        let auto_allow: str = if !matched && method is .Options && engine.auto_options {
+            auto_options_allow(engine, raw_path)
+        } else {
+            ""
         }
         let empty_rx: std.bytes.Bytes = std.bytes.Bytes.new()
         let wire: http.WireRequest = req.wire()
@@ -145,6 +150,12 @@ pub layer VeinApp(move engine: Engine): http.App, CronControl needs { std.sys.St
             c.string(500u16, "failed to save uploaded file")
         }
         let _ = process_pending_uploads(mut c)
+        if auto_allow.len() > 0u64 && c.status == 404u16 && !c.stream_mode && c.send_file_path.len() == 0u64 {
+            c.status = 204u16
+            c.body.clear()
+            let _ = c.headers.remove("Content-Type")
+            c.header_set("Allow", auto_allow)
+        }
         apply_catcher(mut c, engine)
         run_response_fairings(engine, mut c)
         if engine.store_autosave {
@@ -304,6 +315,48 @@ priv fn matches_route(e: Engine, method: http.Method, path: str) -> bool {
     }
 }
 
+/// Builds the `Allow` header value for an `OPTIONS` request against `path`: every route method
+/// that resolves for the path, with `HEAD` added when `GET` exists and `OPTIONS` always present.
+priv fn auto_options_allow(e: Engine, path: str) -> str {
+    let methods: Vec<(http.Method, str)> = [
+        (http.Method.Get, "GET"),
+        (http.Method.Head, "HEAD"),
+        (http.Method.Post, "POST"),
+        (http.Method.Put, "PUT"),
+        (http.Method.Patch, "PATCH"),
+        (http.Method.Delete, "DELETE"),
+        (http.Method.Options, "OPTIONS"),
+        (http.Method.Trace, "TRACE"),
+        (http.Method.Connect, "CONNECT"),
+    ]
+    let found_get: bool = false
+    let found_head: bool = false
+    let parts: Vec<str> = []
+    for pair in methods {
+        if matches_route(e, pair.0, path) {
+            if pair.1 == "GET" { found_get = true }
+            if pair.1 == "HEAD" { found_head = true }
+            if pair.1 != "OPTIONS" { parts.push(pair.1.clone()) }
+        }
+    }
+    if parts.len() == 0u64 { return "" }
+    if found_get && !found_head {
+        // Insert HEAD right after GET to match conventional Allow ordering.
+        let with_head: Vec<str> = []
+        for m in parts {
+            with_head.push(m.clone())
+            if m == "GET" { with_head.push("HEAD") }
+        }
+        parts = move with_head
+    }
+    parts.push("OPTIONS")
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(parts[i])
+    }
+    out
+}
 /// Releases the engine's shared state store and shutdown flag when it is dropped.
 priv fn drop_engine(move e: Engine) {
     std.sync.Shared.release_mutex<Store>(move e.store)

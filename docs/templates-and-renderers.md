@@ -15,8 +15,16 @@ a parse/render error answers `500` `template error in <name>`.
 | `{{#if key}}...{{else}}...{{/if}}` | truthy branch (`false`, `0`, empty string/list/map are false); `{{else}}` optional |
 | `{{#unless key}}...{{/unless}}` | inverted conditional |
 | `{{#each items}}...{{/each}}` | iterate a list; `{{this}}`, item fields, `{{@index}}`, `{{@first}}`, `{{@last}}`; outer variables stay visible |
+| `{{#with user}}...{{/with}}` | push one value (dotted paths and filters allowed) as the innermost scope; skipped when it resolves to nothing |
 | `{{> name}}` | include another registered template with the current context (a missing partial is a render error) |
 | `{{! comment }}` | ignored |
+
+Expressions in `{{ ... }}`, `{{{ ... }}}`, `{{#if}}`, `{{#unless}}`, `{{#each}}` and
+`{{#with}}` may be piped through filters: `{{ name | trim | upper }}`. Available filters are
+`upper`, `lower`, `trim`, `length` (strings count Unicode code points), `default:"fallback"`
+(missing or empty value), `join:", "` (lists) and `reverse` (lists and strings). Layouts with
+`Engine.template_layout` plus partials (`{{> name}}`) provide template inheritance; the layout
+receives the rendered page as `{{{ body }}}`.
 
 ```blood
 let data = vein.TemplateData.new()

@@ -1,0 +1,189 @@
+/// OpenAPI 3.0 and JSON Schema export from route metadata plus `@derive(vein.Validate)` schemas.
+///
+/// Register reusable component schemas with `Engine.schema<T>("Name")` (uses
+/// `T.json_schema()`), then export the document with `Engine.openapi()` or
+/// `Engine.openapi_with("My API", "1.2.0")`.
+namespace vein
+
+/// Config-key prefix under which `Engine.schema` stores component JSON Schemas.
+priv const OPENAPI_SCHEMA_PREFIX: str = "vein.openapi.schema."
+
+/// Registers the JSON Schema generated for `T` under `components.schemas.<name>` in
+/// `Engine.openapi`.
+pub fn Engine.schema<T: Validate>(mut e: Engine, name: str) {
+    e.set_config("${OPENAPI_SCHEMA_PREFIX}${name}", json_schema_of<T>())
+}
+
+/// Returns a registered component JSON Schema by name, or `None`.
+pub fn Engine.schema_json(e: Engine, name: str) -> Option<str> {
+    e.config("${OPENAPI_SCHEMA_PREFIX}${name}")
+}
+
+priv fn oa_quote(text: str) -> str {
+    std.json.encode(text)
+}
+
+priv fn oa_is_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+/// Converts a Vein route pattern (`/users/:id<u64>`, `/files/*path`) to an OpenAPI path
+/// (`/users/{id}`, `/files/{path}`).
+pub fn openapi_path(pattern: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    let n: u64 = pattern.len()
+    while i < n {
+        let c: u8 = pattern.byte(i)
+        if (c == ':' || c == '*') && (i == 0u64 || pattern.byte(i - 1u64) == '/') {
+            let name: str = ""
+            let j: u64 = i + 1u64
+            while j < n {
+                let b: u8 = pattern.byte(j)
+                if b == '/' || b == '<' { break }
+                name.push_byte(b)
+                j += 1u64
+            }
+            if name.len() > 0u64 {
+                out.push("{")
+                out.push(name)
+                out.push("}")
+                i = j
+                if i < n && pattern.byte(i) == '<' {
+                    while i < n && pattern.byte(i) != '>' { i += 1u64 }
+                    if i < n { i += 1u64 }
+                }
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    out
+}
+
+priv fn oa_constraint_of(constraints: Vec<(str, str)>, name: str) -> str {
+    for pair in constraints {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+priv fn oa_param_schema(constraint: str) -> str {
+    if constraint == "u64" || constraint == "uint" || constraint == "int" {
+        return "{\"type\":\"integer\"}"
+    }
+    if constraint == "uuid" {
+        return "{\"type\":\"string\",\"format\":\"uuid\"}"
+    }
+    if constraint.starts_with("re:") {
+        let pat: str = constraint[3u64..].clone()
+        return "{\"type\":\"string\",\"pattern\":${oa_quote(pat)}}"
+    }
+    "{\"type\":\"string\"}"
+}
+
+priv fn oa_params_json(info: RouteInfo) -> str {
+    if info.params.len() == 0u64 { return "[]" }
+    let out: str = "["
+    let constraints: Vec<(str, str)> = info.constraints.clone()
+    for i in 0..info.params.len() {
+        if i > 0u64 { out.push(",") }
+        let name: str = info.params[i].clone()
+        let constraint: str = oa_constraint_of(constraints, name)
+        let schema: str = oa_param_schema(constraint)
+        out.push("{\"name\":${oa_quote(name)},\"in\":\"path\",\"required\":true,\"schema\":${schema}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn oa_operation_id(method: str, path: str, name: str) -> str {
+    if name.len() > 0u64 { return name.clone() }
+    let out: str = std.text.ascii_lower_str(method)
+    out.push("_")
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if oa_is_name_char(b) || b == '{' || b == '}' {
+            if b != '{' && b != '}' { out.push_byte(b) }
+        } else if out.len() > 0u64 && out.byte(out.len() - 1u64) != '_' {
+            out.push("_")
+        }
+    }
+    out
+}
+
+priv fn oa_operation_json(info: RouteInfo) -> str {
+    let method: str = std.text.ascii_lower_str(info.method)
+    let op: str = "{\"operationId\":${oa_quote(oa_operation_id(method, openapi_path(info.path), info.name))}"
+    if info.summary.len() > 0u64 {
+        op.push(",\"summary\":${oa_quote(info.summary)}")
+    }
+    op.push(",\"parameters\":")
+    op.push(oa_params_json(info))
+    op.push(",\"responses\":{\"200\":{\"description\":\"OK\"}}}")
+    op
+}
+
+/// Produces an OpenAPI 3.0 document (pretty-free JSON string) for the engine's route table.
+/// Paths come from registered routes (parameter constraints map to `integer`, `string` formats
+/// or regex `pattern`), operation ids from route names, summaries from `Engine.describe_route`,
+/// and component schemas from `Engine.schema`. Default title `"Vein API"`, version `"1.0.0"`.
+pub fn Engine.openapi(e: Engine) -> str {
+    e.openapi_with("Vein API", "1.0.0")
+}
+
+/// Like `Engine.openapi`, with explicit `title` and `version`.
+pub fn Engine.openapi_with(e: Engine, title: str, version: str) -> str {
+    let routes: Vec<RouteInfo> = e.route_list()
+    let paths: Vec<str> = []
+    for r in routes {
+        let p: str = openapi_path(r.path)
+        let exists: bool = for existing in paths { if existing == p { break true } } else { false }
+        if !exists { paths.push(p) }
+    }
+    let paths_json: str = ""
+    for pi in 0..paths.len() {
+        let p: str = paths[pi].clone()
+        if pi > 0u64 { paths_json.push(",") }
+        paths_json.push(oa_quote(p))
+        paths_json.push(":{")
+        let first: bool = true
+        for r in routes {
+            if openapi_path(r.path) != p { continue }
+            let method: str = std.text.ascii_lower_str(r.method)
+            if method == "head" { continue }
+            if !first { paths_json.push(",") }
+            paths_json.push(oa_quote(method))
+            paths_json.push(":")
+            paths_json.push(oa_operation_json(r))
+            first = false
+        }
+        paths_json.push("}")
+    }
+    let names: Vec<str> = []
+    for key in e.cfg.keys() {
+        if key.starts_with(OPENAPI_SCHEMA_PREFIX) {
+            names.push(key[OPENAPI_SCHEMA_PREFIX.len()..].clone())
+        }
+    }
+    if names.len() > 1u64 {
+        for i in 1u64..names.len() {
+            let cur: str = names[i].clone()
+            let j: u64 = i
+            while j > 0u64 && std.text.cmp(cur, names[j - 1u64]) == Ordering.Less {
+                names[j] = names[j - 1u64].clone()
+                j -= 1u64
+            }
+            names[j] = cur
+        }
+    }
+    let schemas_json: str = ""
+    for i in 0..names.len() {
+        if i > 0u64 { schemas_json.push(",") }
+        let name: str = names[i].clone()
+        let body: str = e.config("${OPENAPI_SCHEMA_PREFIX}${name}") ?? "{}"
+        schemas_json.push("${oa_quote(name)}:${body}")
+    }
+    "{\"openapi\":\"3.0.3\",\"info\":{\"title\":${oa_quote(title)},\"version\":${oa_quote(version)}},\"paths\":{${paths_json}},\"components\":{\"schemas\":{${schemas_json}}}}"
+}

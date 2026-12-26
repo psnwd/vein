@@ -19,6 +19,29 @@ pub struct AccessLogRecord {
     pub bytes: u64,
 }
 
+/// Structured access-log options for `Engine.structured_logger_with`.
+@derive(Copy, std.Eq, std.Show)
+pub struct AccessLogConfig {
+    /// `1` logs every request; `0` disables logging; `n > 1` logs roughly one in `n` requests
+    /// based on the request clock sample (for high-traffic sampling).
+    pub sample_every: u64 = 1u64,
+    /// Replace the `user` field with `[redacted]`.
+    pub redact_user: bool = false,
+    /// Replace the `client_ip` field with `[redacted]`.
+    pub redact_client_ip: bool = false,
+    /// Replace the `user_agent` field with `[redacted]`.
+    pub redact_user_agent: bool = false,
+}
+
+/// Config key holding the structured logger `sample_every` value.
+pub const ACCESS_LOG_SAMPLE_CONFIG: str = "vein.accesslog.sample_every"
+/// Config key holding `1` when the structured logger redacts `user`.
+pub const ACCESS_LOG_REDACT_USER_CONFIG: str = "vein.accesslog.redact_user"
+/// Config key holding `1` when the structured logger redacts `client_ip`.
+pub const ACCESS_LOG_REDACT_IP_CONFIG: str = "vein.accesslog.redact_client_ip"
+/// Config key holding `1` when the structured logger redacts `user_agent`.
+pub const ACCESS_LOG_REDACT_UA_CONFIG: str = "vein.accesslog.redact_user_agent"
+
 /// Adds the structured JSON access logger to the current middleware stack. After the handler
 /// chain finishes it records one `AccessLogRecord` as a single JSON line through `Context.log`
 /// (written to stderr by the serving layer). Fields: `ts_unix_ms`, `method`, `path`, `route`,
@@ -31,19 +54,48 @@ pub fn Engine.structured_logger(mut e: Engine) {
     e.use(structured_logger)
 }
 
+/// Like `Engine.structured_logger`, with sampling and field redaction configured by
+/// `AccessLogConfig`. Register it before routes that need the configuration.
+pub fn Engine.structured_logger_with(mut e: Engine, config: AccessLogConfig) {
+    let sample: str = ""
+    sample.push_u64(config.sample_every)
+    e.set_config(ACCESS_LOG_SAMPLE_CONFIG, sample)
+    e.set_config(ACCESS_LOG_REDACT_USER_CONFIG, if config.redact_user { "1" } else { "0" })
+    e.set_config(ACCESS_LOG_REDACT_IP_CONFIG, if config.redact_client_ip { "1" } else { "0" })
+    e.set_config(ACCESS_LOG_REDACT_UA_CONFIG, if config.redact_user_agent { "1" } else { "0" })
+    e.use(structured_logger)
+}
+
 /// Structured JSON access-log middleware; see `Engine.structured_logger`.
 pub fn structured_logger(mut c: Context) {
     let start: u64 = std.perf.now_ns()
     c.next()
     let end: u64 = std.perf.now_ns()
     let elapsed: u64 = if end >= start { end - start } else { 0u64 }
-    let record: AccessLogRecord = access_log_record(c, elapsed)
+    let sample_every: u64 = std.num.parse_u64((c.config(ACCESS_LOG_SAMPLE_CONFIG) ?? "1").trim()) ?? 1u64
+    if sample_every == 0u64 { return }
+    if sample_every > 1u64 && c.now_unix_ns() % sample_every != 0u64 { return }
+    let cfg: AccessLogConfig = AccessLogConfig {
+        sample_every,
+        redact_user: (c.config(ACCESS_LOG_REDACT_USER_CONFIG) ?? "0") == "1",
+        redact_client_ip: (c.config(ACCESS_LOG_REDACT_IP_CONFIG) ?? "0") == "1",
+        redact_user_agent: (c.config(ACCESS_LOG_REDACT_UA_CONFIG) ?? "0") == "1",
+    }
+    let record: AccessLogRecord = access_log_record_with(c, elapsed, cfg)
     c.log(std.json.encode(record))
 }
 
 /// Builds the `AccessLogRecord` for the current request state (`elapsed_ns` is the handler-chain
 /// duration measured by `structured_logger`).
 pub fn access_log_record(c: Context, elapsed_ns: u64) -> AccessLogRecord {
+    access_log_record_with(c, elapsed_ns, AccessLogConfig {})
+}
+
+/// Like `access_log_record`, applying redaction flags from `config`.
+pub fn access_log_record_with(c: Context, elapsed_ns: u64, config: AccessLogConfig) -> AccessLogRecord {
+    let raw_user: str = c.must_get("user")
+    let raw_ip: str = c.real_client_ip()
+    let raw_ua: str = c.get_header("User-Agent")
     AccessLogRecord {
         ts_unix_ms: c.now_unix_ms(),
         method: c.method_name(),
@@ -52,10 +104,10 @@ pub fn access_log_record(c: Context, elapsed_ns: u64) -> AccessLogRecord {
         status: c.status.to_u64(),
         duration_us: elapsed_ns / 1_000u64,
         duration_ms: elapsed_ns / 1_000_000u64,
-        client_ip: c.real_client_ip(),
+        client_ip: if config.redact_client_ip { "[redacted]" } else { raw_ip },
         request_id: c.must_get("request_id"),
-        user: c.must_get("user"),
-        user_agent: c.get_header("User-Agent"),
+        user: if config.redact_user { "[redacted]" } else { raw_user },
+        user_agent: if config.redact_user_agent { "[redacted]" } else { raw_ua },
         bytes: c.body.len(),
     }
 }

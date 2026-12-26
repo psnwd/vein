@@ -24,7 +24,10 @@
   `permissions_policy`, `cross_origin_opener_policy`, `cross_origin_embedder_policy` and
   `cross_origin_resource_policy` are emitted only when set. Like the classic middleware, a
   header the handler already wrote is kept. Register it before routes that need the policy
-  because config is snapshotted per route at registration.
+  because config is snapshotted per route at registration. A `{nonce}` placeholder in the CSP
+  value is replaced with a per-request nonce (`c.csp_nonce()` returns the same value for
+  inline `<script>`/`<style>` tags, and `c.csp_nonce_attr()` returns `nonce="..."`); a fresh
+  nonce is generated at response time when the handler did not ask for one.
 - `e.gzip()` / `e.gzip_with(level, min_size)`: gzip response compression (`std.compress.gzip`).
   Compresses buffered responses only when the client accepts gzip (`Accept-Encoding: gzip`, honoring
   `q=0` and `*`), the body is at least `min_size` bytes (default `512`), the content type is
@@ -50,6 +53,34 @@
   `c.flash_redirect(code, location, kind, message)`; after the chain the middleware writes the
   cookie. On the next request `c.has_flash()` checks for it and `c.take_flash()` returns
   `Vec<FlashMessage { kind, message }>` and queues the cookie deletion.
+- `e.etag()` / `e.etag_with(weak)`: automatic ETag middleware. Buffered `200` GET/HEAD responses
+  without an `ETag` get a BLAKE3-derived tag (weak `W/"..."` by default, strong with
+  `etag_with(false)`), and a matching `If-None-Match` request (`*` or tag list, weak comparison)
+  turns the response into `304` with an empty body. Existing handler `ETag` headers are kept and
+  still checked. Streams, `c.file`, redirects and errors are untouched. `c.set_etag`,
+  `c.if_none_match`, `c.if_match` and `c.send_not_modified` remain available for manual control.
+- `e.cache_control("public, max-age=60")` / `e.cache_policy(vein.CachePolicy { ... })`: default
+  `Cache-Control` middleware (set before the handler, so handlers can override it). `CachePolicy`
+  covers `max_age_secs`, `s_maxage_secs`, `public`, `private`, `no_cache`, `no_store`,
+  `must_revalidate`, `proxy_revalidate`, `stale_while_revalidate_secs`, `immutable` and
+  `no_transform`; `vein.cache_control_header(policy)` formats the value and
+  `c.cache_control(value)` sets the header directly.
+- `e.rate_limit(requests_per_second, burst)` keys buckets by real client IP;
+  `e.rate_limit_global(...)` uses one bucket; `e.rate_limit_with(rps, burst, key_source)` chooses
+  `"ip"`, `"global"`, `"api_key"`, `"user"`, `"session"`, `"route"` (per-route client IP) or
+  `"header:<Name>"`. Missing credentials fall back to the client IP bucket.
+- `e.allowed_hosts(["example.com", "*.example.org"])`: rejects requests whose `Host` header does
+  not match an exact host, `*.suffix` wildcard or `"*"` with `421` `{"error":"untrusted host"}`
+  (port ignored, patterns ASCII-lowercased). Helpers: `vein.host_without_port`,
+  `vein.host_matches_patterns`.
+- `e.maintenance(retry_after_secs)` / `e.maintenance_with(retry_after_secs, message)`: answers
+  every request in scope with `503`, `Retry-After: <secs>` and
+  `{"error":"service unavailable"}` (or the custom message) without running handlers.
+- `e.structured_logger_with(vein.AccessLogConfig { sample_every: 1, redact_user: false,
+  redact_client_ip: false, redact_user_agent: false })`: structured logger options;
+  `sample_every: 0` disables logging, values above 1 sample by the request clock, and redaction
+  replaces selected fields with `[redacted]`. `vein.access_log_record_with(c, elapsed_ns, config)`
+  builds a record with explicit options.
 - `e.body_limit(bytes)`: per-route/per-group request body limit. Requests whose
   `Content-Length` or buffered body exceeds `bytes` get `413` `{"error":"request body too large"}`
   without running the handler. The server-level `Engine.set_max_body` limit still applies first.

@@ -1,22 +1,44 @@
-/// Static file serving helpers for `Engine.static_dir_with`: precompressed `.br` / `.gz`
-/// siblings, SPA fallback and optional directory listings.
+/// Static file serving helpers for `Engine.static_dir_with` and `Engine.static_file`:
+/// precompressed `.br` / `.gz` siblings, dynamic compression, SPA fallback, optional directory
+/// listings and the full `http.FileOptions` policy.
 namespace vein
 
-/// Serves a static file relative to `root` with precompressed sibling selection, SPA fallback
-/// and optional directory listing. Used by both `VeinApp` and `VeinExchange`.
+priv fn static_file_options(o: StaticOptions) -> http.FileOptions {
+    let idx: Option<str> = if o.index.len() > 0u64 { .Some(o.index.clone()) } else { .None }
+    let cache: Option<str> = if o.cache_control.len() > 0u64 { .Some(o.cache_control.clone()) } else { .None }
+    http.FileOptions {
+        index: idx,
+        cache_control: cache,
+        symlinks: o.symlinks,
+        redirect_trailing_slash: o.redirect_trailing_slash,
+        max_buffered_bytes: o.max_buffered_bytes,
+        nosniff: o.nosniff,
+        sniff_content_type: o.sniff_content_type,
+    }
+}
+
+priv fn static_add_encoding_headers(move resp: http.Response, coding: str) -> http.Response {
+    let out: http.Response = resp
+    let new_headers: str = "Content-Encoding: ${coding}\r\nVary: Accept-Encoding\r\n"
+    new_headers.push(out.headers)
+    out.headers = new_headers
+    out
+}
+
+/// Serves a static file relative to `root` with precompressed sibling selection, dynamic
+/// compression, SPA fallback, optional directory listing and configured `http.FileOptions`.
+/// Used by both `VeinApp` and `VeinExchange`.
 priv fn serve_static_with(
     root: str,
     rel: str,
     req: http.Request,
     accept_encoding: str,
-    fallback: str,
-    listing: bool,
-    precompressed: bool,
+    options: StaticOptions,
 ) -> http.Response needs { std.sys.Fs } {
     let safe: bool = !rel.contains("..") && !rel.contains("\\")
     let picked_rel: str = rel.clone()
     let enc: str = ""
-    if precompressed && safe {
+    if options.precompressed && safe {
         let br_ok: bool = encoding_quality(accept_encoding, "br") > 0.0
         let gz_ok: bool = encoding_quality(accept_encoding, "gzip") > 0.0
         if br_ok && static_exists(root, "${rel}.br") {
@@ -28,9 +50,10 @@ priv fn serve_static_with(
         }
     }
     let root_path: std.path.OsPath = std.path.OsPath.from_str(root)
-    let resp: http.Response = http.serve_file(root_path, picked_rel, req, http.FileOptions {})
-    if listing && resp.status == 404u16 && req.method() is .Get && safe {
-        let dir_html: Option<str> = static_listing_html(root, rel)
+    let fo: http.FileOptions = static_file_options(options)
+    let resp: http.Response = http.serve_file(root_path, picked_rel, req, fo)
+    if resp.status == 404u16 && options.directory_listing && req.method() is .Get && safe {
+        let dir_html: Option<str> = static_listing_html(root, rel, options.listing_include_hidden, options.listing_sort)
         match dir_html {
             .Some(html_text) => {
                 let page: http.Response = http.Response.text(200u16, html_text)
@@ -39,26 +62,49 @@ priv fn serve_static_with(
             .None => {},
         }
     }
-    if resp.status == 404u16 && fallback.len() > 0u64 && safe {
+    if resp.status == 404u16 && options.spa_fallback.len() > 0u64 && safe {
         let is_read: bool = req.method() is .Get || req.method() is .Head
         if is_read {
-            let fb: str = if fallback.starts_with("/") { fallback.clone() } else { "/$fallback" }
-            let fb_resp: http.Response = http.serve_file(root_path, fb, req, http.FileOptions {})
+            let fb: str = if options.spa_fallback.starts_with("/") { options.spa_fallback.clone() } else { "/${options.spa_fallback}" }
+            let fb_resp: http.Response = http.serve_file(root_path, fb, req, fo)
             if fb_resp.status != 404u16 {
                 return fb_resp
             }
         }
     }
     if enc.len() > 0u64 {
-        let out: http.Response = resp
-        let new_headers: str = "Content-Encoding: ${enc}\r\nVary: Accept-Encoding\r\n"
-        new_headers.push(out.headers)
-        out.headers = new_headers
+        let out: http.Response = static_add_encoding_headers(move resp, enc)
         let ct: str = static_content_type(rel)
         if ct.len() > 0u64 {
             out.content_type = ct
         }
         return out
+    }
+    if options.dynamic_compression && req.method() is .Get && resp.status == 200u16 && resp.body.len() >= options.compression_min_size {
+        if gzip_compressible_type(resp.content_type) {
+            let chosen: str = chosen_encoding(accept_encoding)
+            if chosen.len() > 0u64 {
+                let raw: [u8] = resp.body.as_bytes()
+                if raw.len > 0u64 {
+                    let lvl: u8 = if options.compression_level < 1u8 {
+                        1u8
+                    } else if options.compression_level > 9u8 {
+                        9u8
+                    } else {
+                        options.compression_level
+                    }
+                    let packed_opt: Option<Vec<u8>> = compress_payload(chosen, lvl, raw)
+                    match packed_opt {
+                        .Some(packed) => {
+                            let out: http.Response = static_add_encoding_headers(move resp, chosen)
+                            out.body = http.Body.Bytes(move packed)
+                            return out
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
     }
     resp
 }
@@ -81,7 +127,7 @@ priv fn static_join(root: str, rel: str) -> str {
 
 /// Builds an HTML listing for the directory at `<root>/<rel>`, or `None` when it is not a
 /// directory or cannot be read.
-priv fn static_listing_html(root: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+priv fn static_listing_html(root: str, rel: str, include_hidden: bool, do_sort: bool) -> Option<str> needs { std.sys.Fs } {
     let dir_path: str = if rel == "/" || rel.len() == 0u64 { root.clone() } else { static_join(root, rel) }
     match try std.sys.Fs.stat(dir_path) {
         .Ok(st) => {
@@ -89,16 +135,32 @@ priv fn static_listing_html(root: str, rel: str) -> Option<str> needs { std.sys.
         },
         .Err(_) => return .None,
     }
-    let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(dir_path) {
+    let raw_entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(dir_path) {
         .Ok(v) => v,
         .Err(_) => return .None,
+    }
+    let names: Vec<str> = []
+    for i in 0..raw_entries.len() {
+        if raw_entries[i].hidden && !include_hidden { continue }
+        names.push(raw_entries[i].name.clone())
+    }
+    if do_sort && names.len() > 1u64 {
+        for i in 1u64..names.len() {
+            let cur: str = names[i].clone()
+            let j: u64 = i
+            while j > 0u64 && std.text.cmp(cur, names[j - 1u64]) == Ordering.Less {
+                names[j] = names[j - 1u64].clone()
+                j -= 1u64
+            }
+            names[j] = cur
+        }
     }
     let html_text: str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Index of ${html_escape(rel)}</title></head><body><h1>Index of ${html_escape(rel)}</h1><ul>"
     if rel != "/" && rel.len() > 0u64 {
         html_text.push("<li><a href=\"../\">../</a></li>")
     }
-    for entry in entries {
-        let name: str = entry.name.clone()
+    for i in 0..names.len() {
+        let name: str = names[i].clone()
         let label: str = html_escape(name)
         html_text.push("<li><a href=\"")
         let encoded: str = ""

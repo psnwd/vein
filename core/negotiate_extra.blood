@@ -1,0 +1,150 @@
+/// Language and charset content negotiation helpers: `Accept-Language` and `Accept-Charset`
+/// parsing with q-values and wildcards, plus `Context` accessors.
+namespace vein
+
+priv fn nq_parse_q(params: str) -> i64 {
+    for part in params.split(";") {
+        let p: str = part.trim().clone()
+        if p.len() >= 2u64 && std.text.ascii_lower_str(p[..2u64].clone()) == "q=" {
+            let text: str = p[2u64..].trim().clone()
+            let f: f64 = std.num.parse_f64(text) ?? 0.0f64
+            if f <= 0.0f64 { return 0i64 }
+            if f >= 1.0f64 { return 1000i64 }
+            return (f * 1000.0f64).to_i64()
+        }
+    }
+    1000i64
+}
+
+priv fn nq_split(text: str) -> (str, str) {
+    let semi: u64 = match try text.find(";") {
+        .Ok(v) => v,
+        .Err(_) => text.len(),
+    }
+    let item: str = text[..semi].trim().clone()
+    let params: str = if semi < text.len() { text[semi + 1u64..].clone() } else { "" }
+    (item, params)
+}
+
+/// Best matching quality (0..1000) and specificity (2 exact, 1 prefix, 0 wildcard) for `offer`
+/// under an `Accept-Language` header.
+priv fn nq_language_score(header: str, offer: str) -> (i64, u64) {
+    let offer_l: str = std.text.ascii_lower_str(offer.trim().clone())
+    let best_q: i64 = -1i64
+    let best_spec: u64 = 999u64
+    for raw in header.split(",") {
+        let part: str = raw.trim().clone()
+        if part.len() == 0u64 { continue }
+        let (item, params): (str, str) = nq_split(part)
+        let range: str = std.text.ascii_lower_str(item)
+        if range.len() == 0u64 { continue }
+        let matched: bool = range == "*" || offer_l == range || offer_l.starts_with("${range}-")
+        if !matched { continue }
+        let spec: u64 = if range == "*" { 0u64 } else if offer_l == range { 2u64 } else { 1u64 }
+        let q: i64 = nq_parse_q(params)
+        if best_spec == 999u64 || spec > best_spec || (spec == best_spec && q > best_q) {
+            best_q = q
+            best_spec = spec
+        }
+    }
+    (best_q, best_spec)
+}
+
+/// Negotiates the best offer for an `Accept-Language` header. Each offer is a language tag such
+/// as `"en"`, `"en-US"` or `"fr"`. Ranges match exactly, by prefix (`en` matches `en-US`), or
+/// with `*`; `q=0` excludes, and ties prefer higher specificity then server offer order. Missing
+/// or empty `accept_language` picks the first offer; `None` when nothing matches.
+pub fn negotiate_language(accept_language: str, offers: [str]) -> Option<str> {
+    if offers.len() == 0u64 { return .None }
+    let header: str = accept_language.trim().clone()
+    if header.len() == 0u64 { return .Some(offers[0].clone()) }
+    let best: Option<str> = .None
+    let best_q: i64 = -1i64
+    let best_spec: u64 = 999u64
+    for offer in offers {
+        let (q, spec): (i64, u64) = nq_language_score(header, offer)
+        if q <= 0i64 { continue }
+        if q > best_q || (q == best_q && (spec > best_spec || best_spec == 999u64)) {
+            best_q = q
+            best_spec = spec
+            best = .Some(offer.clone())
+        }
+    }
+    best
+}
+
+priv fn nq_charset_score(header: str, offer: str) -> (i64, u64) {
+    let offer_l: str = std.text.ascii_lower_str(offer.trim().clone())
+    let best_q: i64 = -1i64
+    let best_spec: u64 = 999u64
+    for raw in header.split(",") {
+        let part: str = raw.trim().clone()
+        if part.len() == 0u64 { continue }
+        let (item, params): (str, str) = nq_split(part)
+        let range: str = std.text.ascii_lower_str(item)
+        if range.len() == 0u64 { continue }
+        let matched: bool = range == "*" || range == offer_l
+        if !matched { continue }
+        let spec: u64 = if range == "*" { 0u64 } else { 2u64 }
+        let q: i64 = nq_parse_q(params)
+        if best_spec == 999u64 || spec > best_spec || (spec == best_spec && q > best_q) {
+            best_q = q
+            best_spec = spec
+        }
+    }
+    (best_q, best_spec)
+}
+
+/// Negotiates the best offer for an `Accept-Charset` header. Charset names compare ASCII
+/// case-insensitively; `*` matches any offer; `q=0` excludes. Missing or empty `accept_charset`
+/// picks the first offer.
+pub fn negotiate_charset(accept_charset: str, offers: [str]) -> Option<str> {
+    if offers.len() == 0u64 { return .None }
+    let header: str = accept_charset.trim().clone()
+    if header.len() == 0u64 { return .Some(offers[0].clone()) }
+    let best: Option<str> = .None
+    let best_q: i64 = -1i64
+    let best_spec: u64 = 999u64
+    for offer in offers {
+        let (q, spec): (i64, u64) = nq_charset_score(header, offer)
+        if q <= 0i64 { continue }
+        if q > best_q || (q == best_q && (spec > best_spec || best_spec == 999u64)) {
+            best_q = q
+            best_spec = spec
+            best = .Some(offer.clone())
+        }
+    }
+    best
+}
+
+/// Whether the request's `Accept-Language` header allows `tag` (true when the header is absent).
+pub fn Context.accepts_language(c: Context, tag: str) -> bool {
+    match c.header("Accept-Language") {
+        .Some(raw) => negotiate_language(raw, [tag.clone()]) is .Some(_),
+        .None => true,
+    }
+}
+
+/// Picks the first server-preferred language tag accepted by the request's `Accept-Language`.
+pub fn Context.negotiate_language(c: Context, offers: [str]) -> Option<str> {
+    match c.header("Accept-Language") {
+        .Some(raw) => negotiate_language(raw, offers),
+        .None => if offers.len() > 0u64 { .Some(offers[0].clone()) } else { .None },
+    }
+}
+
+/// Whether the request's `Accept-Charset` header allows `charset` (true when absent).
+pub fn Context.accepts_charset(c: Context, charset: str) -> bool {
+    match c.header("Accept-Charset") {
+        .Some(raw) => negotiate_charset(raw, [charset.clone()]) is .Some(_),
+        .None => true,
+    }
+}
+
+/// Picks the first server-preferred charset accepted by the request's `Accept-Charset`.
+pub fn Context.negotiate_charset(c: Context, offers: [str]) -> Option<str> {
+    match c.header("Accept-Charset") {
+        .Some(raw) => negotiate_charset(raw, offers),
+        .None => if offers.len() > 0u64 { .Some(offers[0].clone()) } else { .None },
+    }
+}

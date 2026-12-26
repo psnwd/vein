@@ -98,7 +98,7 @@ pub fn secure_headers_guard(mut c: Context) {
         if cfg_or(c, SEC_HSTS_PRELOAD_CONFIG, "0") == "1" { hsts.push("; preload") }
         set_if_missing(mut c, "Strict-Transport-Security", hsts)
     }
-    set_cfg_header(mut c, SEC_CSP_CONFIG, "Content-Security-Policy")
+    set_csp_cfg_header(mut c, SEC_CSP_CONFIG, "Content-Security-Policy")
     set_cfg_header(mut c, SEC_PERMISSIONS_CONFIG, "Permissions-Policy")
     set_cfg_header(mut c, SEC_COOP_CONFIG, "Cross-Origin-Opener-Policy")
     set_cfg_header(mut c, SEC_COEP_CONFIG, "Cross-Origin-Embedder-Policy")
@@ -112,6 +112,58 @@ priv fn cfg_or(c: Context, key: str, fallback: str) -> str {
     }
 }
 
+/// Returns a per-request CSP nonce, generating and storing one (32 hex characters) on first use.
+/// The same value is exposed to `secure_headers_guard` so `{nonce}` placeholders in the
+/// configured `Content-Security-Policy` are replaced consistently.
+pub fn Context.csp_nonce(mut c: Context) -> str {
+    match c.get("csp_nonce") {
+        .Some(v) => v,
+        .None => {
+            let nonce: str = c.random_hex(16u64)
+            c.set("csp_nonce", nonce.clone())
+            nonce
+        },
+    }
+}
+
+/// Returns a ready-to-paste `nonce="..."` HTML attribute using `Context.csp_nonce`.
+pub fn Context.csp_nonce_attr(mut c: Context) -> str {
+    let nonce: str = c.csp_nonce()
+    "nonce=\"${nonce}\""
+}
+
+priv fn replace_literal(text: str, needle: str, value: str) -> str {
+    if needle.len() == 0u64 { return text.clone() }
+    let out: str = ""
+    let at: u64 = 0u64
+    loop {
+        let found: Option<u64> = try {
+            .Some(text.find_from(needle, at)?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        let .Some(i) = found else {
+            if at < text.len() { out.push(text[at..]) }
+            break
+        }
+        if i > at { out.push(text[at..i]) }
+        out.push(value)
+        at = i + needle.len()
+    }
+    out
+}
+
+priv fn set_csp_cfg_header(mut c: Context, key: str, header_name: str) {
+    let raw: str = cfg_or(c, key, "")
+    if raw.len() == 0u64 { return }
+    let value: str = if raw.contains("{nonce}") {
+        let nonce: str = c.csp_nonce()
+        replace_literal(raw, "{nonce}", nonce)
+    } else {
+        raw
+    }
+    set_if_missing(mut c, header_name, value)
+}
 priv fn set_cfg_header(mut c: Context, key: str, header_name: str) {
     let value: str = cfg_or(c, key, "")
     if value.len() > 0u64 {

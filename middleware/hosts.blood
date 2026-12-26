@@ -1,0 +1,76 @@
+/// Host header allowlist middleware: rejects requests whose `Host` does not match a configured
+/// pattern with `421 Misdirected Request`.
+namespace vein
+
+/// Config key holding the comma-separated allowed host patterns (`"*"` allows any host,
+/// `"*.example.com"` allows subdomains, anything else is an exact host).
+pub const ALLOWED_HOSTS_CONFIG: str = "vein.hosts.allowed"
+
+/// Adds a host allowlist to the current middleware stack. Patterns are trimmed and ASCII
+/// lowercased; `"*"` matches any non-empty host, `"*.example.com"` matches `a.example.com` and
+/// `a.b.example.com` (not `example.com` itself), and other patterns match exactly. The request
+/// port is ignored.
+pub fn Engine.allowed_hosts(mut e: Engine, patterns: [str]) {
+    let joined: str = ""
+    for p in patterns {
+        let pat: str = std.text.ascii_lower_str(p.trim().clone())
+        if pat.len() == 0u64 { continue }
+        if joined.len() > 0u64 { joined.push(",") }
+        joined.push(pat)
+    }
+    e.set_config(ALLOWED_HOSTS_CONFIG, joined)
+    e.use(allowed_hosts_guard)
+}
+
+/// Host allowlist middleware; see `Engine.allowed_hosts`.
+pub fn allowed_hosts_guard(mut c: Context) {
+    let cfg: str = c.config(ALLOWED_HOSTS_CONFIG) ?? ""
+    if cfg.len() == 0u64 {
+        c.next()
+        return
+    }
+    let raw_host: str = c.get_header("Host").trim().clone()
+    let host: str = host_without_port(raw_host)
+    let allowed: bool = host_matches_patterns(host, cfg)
+    if allowed {
+        c.next()
+    } else {
+        c.abort_with_json<BindError>(421u16, BindError { error: "untrusted host" })
+    }
+}
+
+/// Strips an optional `:port` from a `Host` header value (preserving bracketed IPv6 literals)
+/// and ASCII-lowercases the result.
+pub fn host_without_port(raw: str) -> str {
+    let text: str = std.text.ascii_lower_str(raw.trim().clone())
+    if text.len() == 0u64 { return text }
+    if text.starts_with("[") {
+        let close: u64 = text.find("]") ?? text.len()
+        if close < text.len() { return text[..close + 1u64].clone() }
+        return text
+    }
+    match try text.find(":") {
+        .Ok(at) => text[..at].clone(),
+        .Err(_) => text,
+    }
+}
+
+/// Whether `host` (already lowercased, without port) matches any comma-separated pattern.
+pub fn host_matches_patterns(host: str, patterns: str) -> bool {
+    if host.len() == 0u64 { return false }
+    for part in patterns.split(",") {
+        let pat: str = part.trim().clone()
+        if pat.len() == 0u64 { continue }
+        if pat == "*" { return true }
+        if pat.starts_with("*.") {
+            let suffix: str = pat[1u64..].clone()
+            if host.len() > suffix.len() && host.ends_with(suffix) {
+                let head_len: u64 = host.len() - suffix.len()
+                if head_len > 0u64 { return true }
+            }
+        } else if host == pat {
+            return true
+        }
+    }
+    false
+}

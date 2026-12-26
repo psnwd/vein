@@ -1,0 +1,159 @@
+/// Response caching helpers: automatic ETag generation with `If-None-Match` / `304` handling and
+/// `Cache-Control` policy middleware.
+namespace vein
+
+/// Config key holding the default `Cache-Control` header value installed by `Engine.cache_control`.
+pub const CACHE_CONTROL_CONFIG: str = "vein.cache.control"
+/// Config key holding `1` when `etag_guard` emits weak (`W/`) entity tags.
+pub const ETAG_WEAK_CONFIG: str = "vein.etag.weak"
+
+/// Structured `Cache-Control` policy used by `Engine.cache_policy` and
+/// `vein.cache_control_header`.
+@derive(Copy, std.Eq, std.Show)
+pub struct CachePolicy {
+    /// Freshness lifetime in seconds (`max-age`); `0` omits `max-age` unless no other directive
+    /// is set, in which case `max-age=0` is emitted.
+    pub max_age_secs: u64 = 0u64,
+    /// Shared-cache lifetime (`s-maxage`); `0` omits it.
+    pub s_maxage_secs: u64 = 0u64,
+    /// Emit `public`.
+    pub public: bool = false,
+    /// Emit `private`.
+    pub private: bool = false,
+    /// Emit `no-cache`.
+    pub no_cache: bool = false,
+    /// Emit `no-store` (takes precedence and suppresses other cache directives).
+    pub no_store: bool = false,
+    /// Emit `must-revalidate`.
+    pub must_revalidate: bool = false,
+    /// Emit `proxy-revalidate`.
+    pub proxy_revalidate: bool = false,
+    /// Emit `immutable`.
+    pub immutable: bool = false,
+    /// Emit `stale-while-revalidate=<secs>` when greater than zero.
+    pub stale_while_revalidate_secs: u64 = 0u64,
+    /// Emit `no-transform`.
+    pub no_transform: bool = false,
+}
+
+/// Formats `policy` as a `Cache-Control` header value.
+pub fn cache_control_header(policy: CachePolicy) -> str {
+    if policy.no_store { return "no-store" }
+    let parts: Vec<str> = []
+    if policy.public && !policy.private { parts.push("public") }
+    if policy.private && !policy.public { parts.push("private") }
+    if policy.max_age_secs > 0u64 {
+        let part: str = "max-age="
+        part.push_u64(policy.max_age_secs)
+        parts.push(part)
+    }
+    if policy.s_maxage_secs > 0u64 {
+        let part: str = "s-maxage="
+        part.push_u64(policy.s_maxage_secs)
+        parts.push(part)
+    }
+    if policy.no_cache { parts.push("no-cache") }
+    if policy.no_transform { parts.push("no-transform") }
+    if policy.must_revalidate { parts.push("must-revalidate") }
+    if policy.proxy_revalidate { parts.push("proxy-revalidate") }
+    if policy.stale_while_revalidate_secs > 0u64 {
+        let part: str = "stale-while-revalidate="
+        part.push_u64(policy.stale_while_revalidate_secs)
+        parts.push(part)
+    }
+    if policy.immutable { parts.push("immutable") }
+    if parts.len() == 0u64 { return "max-age=0" }
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Sets the response `Cache-Control` header directly.
+pub fn Context.cache_control(mut c: Context, value: str) {
+    c.header_set("Cache-Control", value)
+}
+
+/// Adds middleware that sets a default `Cache-Control` header (when the handler did not set one)
+/// on every route registered after this call.
+pub fn Engine.cache_control(mut e: Engine, value: str) {
+    e.set_config(CACHE_CONTROL_CONFIG, value)
+    e.use(cache_control_guard)
+}
+
+/// Adds middleware for a structured `CachePolicy`; see `Engine.cache_control`.
+pub fn Engine.cache_policy(mut e: Engine, policy: CachePolicy) {
+    e.cache_control(cache_control_header(policy))
+}
+
+/// `Cache-Control` middleware; see `Engine.cache_control`.
+pub fn cache_control_guard(mut c: Context) {
+    if c.headers.get("Cache-Control") is .None {
+        match c.config(CACHE_CONTROL_CONFIG) {
+            .Some(v) => {
+                if v.len() > 0u64 { c.header_set("Cache-Control", v) }
+            },
+            .None => {},
+        }
+    }
+    c.next()
+}
+
+/// Adds automatic ETag middleware: buffered `200` GET/HEAD responses without an `ETag` header get
+/// a BLAKE3-derived weak ETag (`W/"<hex>"`), and a matching `If-None-Match` request turns the
+/// response into `304 Not Modified` with an empty body. Existing `ETag` headers are kept and
+/// still participate in the `304` check. File responses, streams, redirects and error responses
+/// are left alone.
+pub fn Engine.etag(mut e: Engine) {
+    e.set_config(ETAG_WEAK_CONFIG, "1")
+    e.use(etag_guard)
+}
+
+/// Like `Engine.etag`, choosing weak or strong entity tags (`weak = false` emits `"<hex>"`).
+pub fn Engine.etag_with(mut e: Engine, weak: bool) {
+    e.set_config(ETAG_WEAK_CONFIG, if weak { "1" } else { "0" })
+    e.use(etag_guard)
+}
+
+/// ETag middleware; see `Engine.etag`.
+pub fn etag_guard(mut c: Context) {
+    c.next()
+    let method: str = c.method_name()
+    if method != "GET" && method != "HEAD" { return }
+    if c.status != 200u16 || c.stream_mode || c.send_file_path.len() > 0u64 { return }
+    let had_tag: bool = c.headers.get("ETag") is .Some(_)
+    let existing_tag: Option<str> = match c.headers.get("ETag") {
+        .Some(existing) => .Some(existing.to_owned()),
+        .None => .None,
+    }
+    let tag: str = match existing_tag {
+        .Some(existing) => existing,
+        .None => {
+            if c.body.len() == 0u64 { return }
+            let weak: bool = (c.config(ETAG_WEAK_CONFIG) ?? "1") == "1"
+            let digest: [u8; 32] = std.hash.blake3(c.body.view_of())
+            let hex: str = hex_encode(digest)
+            let computed: str = if weak { "W/\"${hex}\"" } else { "\"${hex}\"" }
+            computed
+        },
+    }
+    if !had_tag {
+        c.header_set("ETag", tag.clone())
+    }
+    if c.headers.get("Cache-Control") is .None {
+        match c.config(CACHE_CONTROL_CONFIG) {
+            .Some(v) => {
+                if v.len() > 0u64 { c.header_set("Cache-Control", v) }
+            },
+            .None => {},
+        }
+    }
+    if c.if_none_match(tag) {
+        c.status = 304u16
+        c.body.clear()
+        let _ = c.headers.remove("Content-Type")
+        let _ = c.headers.remove("Content-Length")
+    }
+}

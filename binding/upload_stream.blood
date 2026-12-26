@@ -24,6 +24,14 @@ pub struct UploadConfig {
     pub keep_filenames: bool = true,
     /// Prefix prepended to every saved file name.
     pub prefix: str = "",
+    /// Allowed part `Content-Type` media types; empty accepts any. Entries are exact types
+    /// (`"image/png"`) or type wildcards (`"image/*"`, `"*/*"`); parameters such as
+    /// `; charset=...` are ignored.
+    pub allowed_types: Vec<str> = [],
+    /// Allowed client file extensions (`"png"` or `".png"`, case-insensitive); empty accepts any.
+    pub allowed_extensions: Vec<str> = [],
+    /// Maximum combined bytes across all saved parts (`0` = no batch cap).
+    pub max_total_bytes: u64 = 0u64,
 }
 
 /// Metadata of one file part written to disk by `Context.save_uploads`.
@@ -69,6 +77,7 @@ pub fn Context.save_uploads(mut c: Context, code: u16, config: UploadConfig) {
 priv enum UploadErr {
     BadRequest,
     TooLarge,
+    UnsupportedType,
     Io,
 }
 
@@ -124,6 +133,47 @@ priv fn up_field_selected(fields: Vec<str>, name: str) -> bool {
     false
 }
 
+priv fn up_media_base(raw: str) -> str {
+    let lower: str = std.text.ascii_lower_str(raw.trim().clone())
+    match try lower.find(";") {
+        .Ok(at) => lower[..at].trim().clone(),
+        .Err(_) => lower,
+    }
+}
+
+priv fn up_type_allowed(allowed: Vec<str>, raw_ctype: str) -> bool {
+    if allowed.len() == 0u64 { return true }
+    if raw_ctype.len() == 0u64 { return false }
+    let base: str = up_media_base(raw_ctype)
+    for pat in allowed {
+        let p: str = std.text.ascii_lower_str(pat.trim().clone())
+        if p.len() == 0u64 { continue }
+        if p == "*" || p == "*/*" { return true }
+        if p.ends_with("/*") {
+            let prefix: str = p[..p.len() - 1u64].clone()
+            if base.starts_with(prefix) { return true }
+        } else if base == p {
+            return true
+        }
+    }
+    false
+}
+
+priv fn up_ext_allowed(allowed: Vec<str>, filename: str) -> bool {
+    if allowed.len() == 0u64 { return true }
+    let fallback: str = "upload.bin"
+    let base: str = up_sanitize_filename(filename, fallback)
+    let (_, ext): (str, str) = up_split_ext(base)
+    let lower_ext: str = std.text.ascii_lower_str(ext)
+    if lower_ext.len() == 0u64 { return false }
+    for raw in allowed {
+        let item: str = std.text.ascii_lower_str(raw.trim().clone())
+        if item.len() == 0u64 { continue }
+        let want: str = if item.starts_with(".") { item } else { ".$item" }
+        if lower_ext == want { return true }
+    }
+    false
+}
 /// Picks a saved file name unique within this batch and on disk, appending `-<n>` before the
 /// extension when needed.
 priv fn up_unique_name(cfg: UploadConfig, raw_filename: str, index: u64, mut used: Set<str>) -> str needs { std.sys.Fs } {
@@ -137,9 +187,9 @@ priv fn up_unique_name(cfg: UploadConfig, raw_filename: str, index: u64, mut use
     let n: u64 = 0u64
     loop {
         let name: str = if n == 0u64 {
-            "${cfg.prefix}$stem$ext".clone()
+            "${cfg.prefix}$stem$ext"
         } else {
-            "${cfg.prefix}$stem-$n$ext".clone()
+            "${cfg.prefix}$stem-$n$ext"
         }
         let path: str = up_join(cfg.dir, name)
         let on_disk: bool = try {
@@ -230,6 +280,7 @@ priv fn up_stream_to_disk(c: Context, cfg: UploadConfig) -> UploadBatch needs { 
     let files: Vec<UploadedFile> = []
     let used: Set<str> = Set.new<str>()
     let saved_paths: Vec<str> = []
+    let saved_bytes: u64 = 0u64
     let pos: u64 = start + db.len
     loop {
         if pos + 2u64 > body.len {
@@ -269,7 +320,15 @@ priv fn up_stream_to_disk(c: Context, cfg: UploadConfig) -> UploadBatch needs { 
         let part_len: u64 = nxt - hend
         let selected: bool = filename.len() > 0u64 && up_field_selected(cfg.fields, name)
         if selected {
+            if !up_type_allowed(cfg.allowed_types, ctype) || !up_ext_allowed(cfg.allowed_extensions, filename) {
+                up_remove_saved(saved_paths)
+                fail UploadErr.UnsupportedType
+            }
             if cfg.max_file_bytes > 0u64 && part_len > cfg.max_file_bytes {
+                up_remove_saved(saved_paths)
+                fail UploadErr.TooLarge
+            }
+            if cfg.max_total_bytes > 0u64 && saved_bytes + part_len > cfg.max_total_bytes {
                 up_remove_saved(saved_paths)
                 fail UploadErr.TooLarge
             }
@@ -282,6 +341,7 @@ priv fn up_stream_to_disk(c: Context, cfg: UploadConfig) -> UploadBatch needs { 
             let path: str = up_join(cfg.dir, fname)
             files.push(UploadedFile { field: name, filename: fname, path: path.clone(), content_type: ctype, size: part_len })
             saved_paths.push(path)
+            saved_bytes += part_len
         }
         pos = nxt + 2u64 + db.len
     }
@@ -304,6 +364,7 @@ pub fn process_pending_uploads(mut c: Context) -> bool needs { std.sys.Fs } {
             match err {
                 UploadErr.BadRequest => { c.string(400u16, "invalid multipart body") },
                 UploadErr.TooLarge => { c.string(413u16, "uploaded file too large") },
+                UploadErr.UnsupportedType => { c.string(415u16, "unsupported upload type") },
                 UploadErr.Io => { c.string(500u16, "failed to save uploaded file") },
             }
             true

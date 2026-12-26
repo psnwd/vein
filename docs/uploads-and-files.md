@@ -46,6 +46,9 @@ fn upload(mut c: vein.Context) {
         max_file_bytes: 5_000_000u64,    // 0 = no per-file cap (server max_body still applies)
         keep_filenames: true,            // false = upload-<n>.bin
         prefix: "",                      // optional saved-name prefix
+        allowed_types: ["image/png", "image/*"],   // empty = any Content-Type
+        allowed_extensions: ["png", "jpg"],        // empty = any extension
+        max_total_bytes: 20_000_000u64,            // 0 = no combined batch cap
     })
 }
 ```
@@ -53,8 +56,13 @@ fn upload(mut c: vein.Context) {
 The response body is `UploadBatch { files: Vec<UploadedFile> }`, each file carrying
 `{ field, filename, path, content_type, size }`. Client file names are reduced to their base
 name, unsafe characters become `_`, and collisions get a `-<n>` suffix before the extension.
-Errors answer `400` `invalid multipart body`, `413` `uploaded file too large` (any file already
-written in that batch is removed), or `500` `failed to save uploaded file`. This works on both
+`allowed_types` matches media types (`image/png`, `image/*`, `*/*`; parameters are ignored) and
+`allowed_extensions` matches the client filename extension case-insensitively with or without a
+leading dot; a selected part failing either check removes files already written in that batch
+and answers `415` `unsupported upload type`. Errors answer `400` `invalid multipart body`,
+`413` `uploaded file too large` (per-file or `max_total_bytes` cap; files already written in
+that batch are removed), `415` `unsupported upload type`, or `500` `failed to save uploaded file`.
+This works on both
 `VeinApp` and `VeinExchange`. Because `pkg/http` 0.0.23 still buffers the raw request body before
 `Exchange.handle` (`BodyPlan.Spool` / `CompletedBody.Spooled` are reserved in this compiler),
 vein no longer copies whole parts but the initial socket read is still buffered by `pkg/http`.

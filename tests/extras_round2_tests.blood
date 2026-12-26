@@ -1,0 +1,464 @@
+namespace vein.tests
+
+// Rate-limit key sources, host allowlist, CSP nonces, maintenance mode, structured logger
+// sampling/redaction and typed config helpers.
+
+pub fn r2_ok(mut c: vein.Context) {
+    c.string(200u16, "ok")
+}
+
+test "rate_limit_with keys buckets by API key, header, user and route" {
+    // API key buckets: auth middleware populates "api_key" before the limiter runs.
+    let e1 = vein.new()
+    e1.api_keys(["k1", "k2"])
+    e1.rate_limit_with(1u64, 1u64, "api_key")
+    e1.get("/ping", r2_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e1) } {
+        let a1 = vein.request("GET", "/ping", headers: "X-API-Key: k1")
+        assert a1.status == 200
+        let a2 = vein.request("GET", "/ping", headers: "X-API-Key: k1")
+        assert a2.status == 429
+        assert a2.header("Retry-After") is .Some(_)
+        let b1 = vein.request("GET", "/ping", headers: "X-API-Key: k2")
+        assert b1.status == 200
+    }
+
+    // Header buckets: one tenant header value does not consume another tenant's bucket.
+    let e2 = vein.new()
+    e2.rate_limit_with(1u64, 1u64, "header:X-Tenant")
+    e2.get("/ping", r2_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e2) } {
+        assert vein.request("GET", "/ping", headers: "X-Tenant: alpha").status == 200
+        assert vein.request("GET", "/ping", headers: "X-Tenant: alpha").status == 429
+        assert vein.request("GET", "/ping", headers: "X-Tenant: beta").status == 200
+    }
+
+    // Route buckets: each route pattern has its own per-client bucket.
+    let e3 = vein.new()
+    e3.rate_limit_with(1u64, 1u64, "route")
+    e3.get("/a", r2_ok)
+    e3.get("/b", r2_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e3) } {
+        assert vein.get("/a").status == 200
+        assert vein.get("/a").status == 429
+        assert vein.get("/b").status == 200
+    }
+
+    // Missing credentials fall back to the client IP bucket instead of one shared bucket.
+    let e4 = vein.new()
+    e4.rate_limit_with(1u64, 1u64, "api_key")
+    e4.get("/ping", r2_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e4) } {
+        assert vein.get("/ping").status == 200
+        assert vein.get("/ping").status == 429
+    }
+}
+
+test "allowed_hosts filters Host headers with exact and wildcard patterns" {
+    let e = vein.new()
+    e.allowed_hosts(["Example.com", "*.example.org"])
+    e.get("/h", r2_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.request("GET", "/h", headers: "Host: example.com").status == 200
+        assert vein.request("GET", "/h", headers: "Host: Example.COM:8080").status == 200
+        assert vein.request("GET", "/h", headers: "Host: api.example.org").status == 200
+        assert vein.request("GET", "/h", headers: "Host: a.b.example.org:9000").status == 200
+        let root = vein.request("GET", "/h", headers: "Host: example.org")
+        assert root.status == 421
+        assert root.text() == r#"{"error":"untrusted host"}"#
+        let evil = vein.request("GET", "/h", headers: "Host: evil.com")
+        assert evil.status == 421
+        assert vein.host_without_port("Example.com:8443") == "example.com"
+        assert vein.host_without_port("[::1]:8080") == "[::1]"
+        assert vein.host_matches_patterns("a.example.org", "example.com,*.example.org")
+        assert !vein.host_matches_patterns("example.org", "*.example.org")
+    }
+}
+
+pub fn r2_csp_nonce(mut c: vein.Context) {
+    let attr: str = c.csp_nonce_attr()
+    c.string(200u16, attr)
+}
+
+test "CSP {nonce} placeholder is replaced with the handler-visible nonce" {
+    let e = vein.new()
+    e.secure_headers_with(vein.SecurityPolicy {
+        content_security_policy: "script-src 'self' 'nonce-{nonce}'",
+        permissions_policy: "camera=()",
+    })
+    e.get("/page", r2_csp_nonce)
+    e.get("/plain", r2_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/page")
+        assert r.status == 200
+        let attr: str = r.text()
+        assert attr.starts_with("nonce=\"")
+        let nonce: str = attr[7u64..attr.len() - 1u64].clone()
+        assert nonce.len() == 32u64
+        assert r.header("Content-Security-Policy") == .Some("script-src 'self' 'nonce-${nonce}'")
+
+        // A route that never asks for a nonce still gets a generated value, not the placeholder.
+        let p = vein.get("/plain")
+        let csp: str = p.header("Content-Security-Policy") ?? ""
+        assert csp.starts_with("script-src 'self' 'nonce-")
+        assert !csp.contains("{nonce}")
+        assert p.header("Permissions-Policy") == .Some("camera=()")
+    }
+}
+
+test "maintenance mode answers 503 with Retry-After and custom message" {
+    let e = vein.new()
+    e.maintenance_with(120u64, "down for upgrades")
+    e.get("/m", r2_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/m")
+        assert r.status == 503
+        assert r.header("Retry-After") == .Some("120")
+        assert r.text() == r#"{"error":"down for upgrades"}"#
+    }
+
+    let e2 = vein.new()
+    e2.maintenance(30u64)
+    e2.get("/m", r2_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e2) } {
+        let r = vein.get("/m")
+        assert r.status == 503
+        assert r.header("Retry-After") == .Some("30")
+        assert r.text() == r#"{"error":"service unavailable"}"#
+    }
+}
+
+pub fn r2_config_probe(mut c: vein.Context) {
+    let n: u64 = c.config_u64("num") ?? 0u64
+    let neg: i64 = c.config_i64("neg") ?? 0i64
+    let ratio: f64 = c.config_f64("ratio") ?? 0.0
+    let flag: str = if c.config_bool("flag") ?? false { "yes" } else { "no" }
+    let bad_u: bool = c.config_u64("bad_u") is .None
+    let bad_b: bool = c.config_bool("bad_b") is .None
+    let missing: bool = c.config_bool("missing") is .None
+    c.string(200u16, "n=${n}|neg=${neg}|ratio=${ratio}|flag=${flag}|bad=${bad_u}/${bad_b}/${missing}")
+}
+
+test "typed config helpers parse valid values and return None for malformed entries" {
+    let e = vein.new()
+    e.set_config("num", " 42 ")
+    e.set_config("neg", "-7")
+    e.set_config("ratio", "1.5")
+    e.set_config("flag", "YES")
+    e.set_config("bad_u", "nope")
+    e.set_config("bad_b", "maybe")
+    e.get("/cfg", r2_config_probe)
+    assert e.config_u64("num") == .Some(42u64)
+    assert e.config_bool("flag") == .Some(true)
+    assert e.config_bool("missing") == .None
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/cfg")
+        assert r.status == 200
+        assert r.text() == "n=42|neg=-7|ratio=1.5|flag=yes|bad=true/true/true"
+    }
+}
+
+pub fn r2_log_record(mut c: vein.Context) {
+    c.set("user", "alice")
+    let cfg: vein.AccessLogConfig = vein.AccessLogConfig {
+        redact_user: true,
+        redact_client_ip: true,
+        redact_user_agent: true,
+    }
+    let rec: vein.AccessLogRecord = vein.access_log_record_with(c, 2_000_000u64, cfg)
+    c.string(200u16, std.json.encode(rec))
+}
+
+test "structured logger config redacts selected fields" {
+    let e = vein.new()
+    e.set_trusted_proxies("10.0.0.0/8")
+    e.request_id()
+    e.structured_logger_with(vein.AccessLogConfig { sample_every: 1u64, redact_user: true, redact_client_ip: true, redact_user_agent: true })
+    e.get("/log", r2_log_record)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request("GET", "/log",
+            headers: "User-Agent: tester\r\nX-Forwarded-For: 203.0.113.9\r\nX-Request-ID: req-redact")
+        assert r.status == 200
+        let text: str = r.text()
+        assert text.contains(r#""user":"[redacted]""#)
+        assert text.contains(r#""client_ip":"[redacted]""#)
+        assert text.contains(r#""user_agent":"[redacted]""#)
+        assert text.contains(r#""request_id":"req-redact""#)
+        assert text.contains(r#""duration_us":2000"#)
+    }
+
+    // Default config keeps the original values.
+    let plain_cfg: vein.AccessLogConfig = vein.AccessLogConfig {}
+    assert plain_cfg.sample_every == 1u64
+    assert !plain_cfg.redact_user
+}
+
+pub fn r2_negotiate(mut c: vein.Context) {
+    let lang: str = c.negotiate_language(["en-US", "fr"]) ?? "none"
+    let ok_fr: bool = c.accepts_language("fr")
+    let cs: str = c.negotiate_charset(["iso-8859-1", "utf-8"]) ?? "none"
+    let ok_utf: bool = c.accepts_charset("UTF-8")
+    c.string(200u16, "${lang}|${ok_fr}|${cs}|${ok_utf}")
+}
+
+test "Accept-Language and Accept-Charset negotiation helpers" {
+    assert vein.negotiate_language("fr, en;q=0.8", ["en", "fr"]) == .Some("fr")
+    assert vein.negotiate_language("en;q=0.5, de;q=0.9", ["en", "de"]) == .Some("de")
+    assert vein.negotiate_language("en", ["en-US", "fr"]) == .Some("en-US")
+    assert vein.negotiate_language("", ["fr", "en"]) == .Some("fr")
+    assert vein.negotiate_language("es", ["fr", "en"]) == .None
+    assert vein.negotiate_language("fr;q=0", ["fr"]) == .None
+    assert vein.negotiate_language("fr;q=0, *", ["fr", "en"]) == .Some("en")
+    assert vein.negotiate_charset("iso-8859-1;q=0.5, utf-8;q=1", ["iso-8859-1", "utf-8"]) == .Some("utf-8")
+    assert vein.negotiate_charset("*, iso-8859-1;q=0", ["iso-8859-1", "utf-8"]) == .Some("utf-8")
+    assert vein.negotiate_charset("utf-8", ["iso-8859-1"]) == .None
+
+    let e = vein.new()
+    e.get("/neg", r2_negotiate)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request("GET", "/neg", headers: "Accept-Language: fr, en;q=0.5\r\nAccept-Charset: UTF-8")
+        assert r.status == 200
+        assert r.text() == "fr|true|utf-8|true"
+        let plain = vein.get("/neg")
+        assert plain.text() == "en-US|true|iso-8859-1|true"
+    }
+}
+
+test "auto_options answers OPTIONS with Allow and leaves CORS preflight to middleware" {
+    let e = vein.new()
+    e.auto_options()
+    e.get("/items", r2_ok)
+    e.post("/items", r2_ok)
+    e.get("/items/:id", r2_ok)
+    e.delete("/items/:id", r2_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request("OPTIONS", "/items")
+        assert r.status == 204
+        assert r.header("Allow") == .Some("GET, HEAD, POST, OPTIONS")
+        assert r.body.len() == 0
+        let r2 = vein.request("OPTIONS", "/items/42")
+        assert r2.status == 204
+        assert r2.header("Allow") == .Some("GET, HEAD, DELETE, OPTIONS")
+        let missing = vein.request("OPTIONS", "/missing")
+        assert missing.status == 404
+        // Explicit OPTIONS route wins when present.
+        let explicit = vein.new()
+        explicit.auto_options()
+        explicit.options("/x", r2_ok)
+        provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move explicit) } {
+            let er = vein.request("OPTIONS", "/x")
+            assert er.status == 200
+            assert er.text() == "ok"
+        }
+    }
+}
+pub fn r2_template_filters(mut c: vein.Context) {
+    let d = vein.TemplateData.new()
+    d.text("name", "  Ada Lovelace  ")
+    d.text("empty", "")
+    d.text("html", "<b>hi</b>")
+    d.set("items", vein.TemplateValue.strings(["a", "b", "c"]))
+    d.set("user", vein.TemplateValue.object([("name", "Grace")]))
+    c.render_template(200u16, "filtered", d)
+}
+
+test "template filters and nested with blocks" {
+    let e = vein.new()
+    e.template("filtered", "{{ name | trim | upper }}|{{ name | trim | lower }}|{{ empty | default:\"anon\" }}|{{ html | trim }}|{{{ html }}}|{{ items | join:\", \" }}|{{ items | length }}|{{ items | reverse | join:\"-\" }}|{{#with user}}{{name}}{{/with}}|{{#if items | length}}yes{{/if}}")
+    e.get("/f", r2_template_filters)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/f")
+        assert r.status == 200
+        assert r.text() == "ADA LOVELACE|ada lovelace|anon|&lt;b&gt;hi&lt;/b&gt;|<b>hi</b>|a, b, c|3|c-b-a|Grace|yes"
+    }
+}
+priv fn r2_upload_headers() -> str {
+    "Content-Type: multipart/form-data; boundary=B"
+}
+
+pub fn r2_upload_filtered(mut c: vein.Context) {
+    c.save_uploads(201u16, vein.UploadConfig {
+        dir: "/up-filter",
+        fields: ["file"],
+        allowed_types: ["image/*"],
+        allowed_extensions: ["png"],
+        max_total_bytes: 6u64,
+    })
+}
+
+test "save_uploads enforces allowed types, extensions and total size" {
+    let e = vein.new()
+    e.post("/upload", r2_upload_filtered)
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let ok_body: str = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"pic.png\"\r\nContent-Type: image/png\r\n\r\nPNG1\r\n--B--\r\n"
+        let ok = vein.request("POST", "/upload", headers: r2_upload_headers(), body: ok_body)
+        assert ok.status == 201
+        assert ok.text().contains("\"filename\":\"pic.png\"")
+
+        let bad_type: str = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n"
+        let r_type = vein.request("POST", "/upload", headers: r2_upload_headers(), body: bad_type)
+        assert r_type.status == 415
+        assert r_type.text() == "unsupported upload type"
+        let bad_ext: str = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"script.exe\"\r\nContent-Type: image/png\r\n\r\nhi\r\n--B--\r\n"
+        let r_ext = vein.request("POST", "/upload", headers: r2_upload_headers(), body: bad_ext)
+        assert r_ext.status == 415
+
+        let too_big: str = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.png\"\r\nContent-Type: image/png\r\n\r\n1234567\r\n--B--\r\n"
+        let r_big = vein.request("POST", "/upload", headers: r2_upload_headers(), body: too_big)
+        assert r_big.status == 413
+        assert r_big.text() == "uploaded file too large"
+        let still_only_one: bool = std.sys.Fs.exists("/up-filter/pic.png")?
+        assert still_only_one
+        let big_saved: bool = std.sys.Fs.exists("/up-filter/big.png")?
+        assert !big_saved
+    }
+}
+pub fn r2_lb_bin(mut c: vein.Context) {
+    let data: [u8] = c.raw_data()
+    let first: u64 = if data.len > 0u64 { data[0].to_u64() } else { 0u64 }
+    let body: str = c.body_str()
+    if body.len() > 0u64 {
+        c.string(200u16, "body:${body}")
+    } else {
+        c.string(200u16, "len=${data.len}|first=${first}")
+    }
+}
+
+pub fn r2_lb_upload(mut c: vein.Context) {
+    let .Some(f) = c.form_file("file") else { c.string(400u16, "missing"); return }
+    c.string(200u16, "${f.filename}:${f.content_type}:${f.data.len()}")
+}
+
+pub fn r2_lb_set(mut c: vein.Context) {
+    c.set_cookie("sid", "abc", 3600u64)
+    c.string(200u16, "set")
+}
+
+pub fn r2_lb_logout(mut c: vein.Context) {
+    c.delete_cookie("sid")
+    c.string(200u16, "bye")
+}
+
+pub fn r2_lb_who(mut c: vein.Context) {
+    c.string(200u16, c.cookie("sid") ?? "none")
+}
+
+pub fn r2_lb_old(mut c: vein.Context) {
+    c.redirect(302u16, "/new")
+}
+
+pub fn r2_lb_new(mut c: vein.Context) {
+    c.string(200u16, "new page")
+}
+
+priv fn r2_lb_build() -> vein.Engine {
+    let e = vein.new()
+    e.get("/bin", r2_lb_bin)
+    e.post("/bin", r2_lb_bin)
+    e.post("/upload", r2_lb_upload)
+    e.get("/set", r2_lb_set)
+    e.get("/logout", r2_lb_logout)
+    e.get("/who", r2_lb_who)
+    e.get("/old", r2_lb_old)
+    e.get("/new", r2_lb_new)
+    e
+}
+
+@timeout(ms: 5000)
+test "live testkit sends raw bytes, multipart forms and supports a cookie redirect client" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ok = vein.live_serve(r2_lb_build, |srv: vein.LiveServer| -> bool {
+            let raw: Vec<u8> = [0u8, 1u8, 255u8, 4u8]
+            let rb = vein.live_request_bytes(srv, "POST", "/bin", [], raw.view_of())
+            assert rb.status == 200
+            assert rb.text() == "len=4|first=0"
+
+            let pb = vein.live_post_bytes(srv, "/bin", "text/plain", std.bytes.of_str("hello").view_of())
+            assert pb.status == 200
+            assert pb.text() == "body:hello"
+
+            let files: Vec<vein.LiveFile> = [vein.LiveFile {
+                field: "file", filename: "a.bin", content_type: "application/octet-stream", data: raw.clone(),
+            }]
+            let fields: Vec<(str, str)> = [("title", "T")]
+            let mp = vein.live_post_multipart(srv, "/upload", "XB", fields, files)
+            assert mp.status == 200
+            assert mp.text() == "a.bin:application/octet-stream:4"
+
+            let cl = vein.live_client(srv)
+            assert cl.cookie_count() == 0u64
+            assert cl.get("/who").text() == "none"
+            assert cl.get("/set").status == 200
+            assert cl.cookie("sid") == .Some("abc")
+            assert cl.get("/who").text() == "abc"
+
+            // Redirect following: 302 turns into a GET of /new.
+            let followed = cl.get("/old")
+            assert followed.status == 200
+            assert followed.text() == "new page"
+
+            // Set-Cookie deletion removes the jar entry.
+            assert cl.get("/logout").status == 200
+            assert cl.cookie("sid") == .None
+            assert cl.get("/who").text() == "none"
+
+            // Manual cookie management.
+            cl.set_cookie("sid", "manual")
+            assert cl.get("/who").text() == "manual"
+            cl.clear_cookies()
+            assert cl.get("/who").text() == "none"
+            true
+        })
+        assert ok == .Some(true)
+    }
+}
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct R2Sub {
+    @vein.Validate(required, min_len: 2) pub code: str,
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct R2Item {
+    @vein.Validate(required, min_len: 2, max_len: 20) pub name: str,
+    @vein.Validate(email) pub email: Option<str> = .None,
+    @vein.Validate(min: 1, max: 99, multiple_of: 5) pub age: u64 = 20u64,
+    @vein.Validate(oneof: "a,b", message: "bad kind") pub kind: str = "a",
+    @vein.Validate(unique) pub tags: Vec<str> = [],
+    @vein.Validate(nested) pub sub: R2Sub = R2Sub { code: "ok" },
+}
+
+test "json_schema_of emits object schemas with formats, constraints and nested structs" {
+    let schema: str = vein.json_schema_of<R2Item>()
+    assert schema.contains("\"type\":\"object\"")
+    assert schema.contains("\"name\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":20}")
+    assert schema.contains("\"email\":{\"type\":[\"string\",\"null\"],\"format\":\"email\"}")
+    assert schema.contains("\"age\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":99,\"multipleOf\":5}")
+    assert schema.contains("\"kind\":{\"type\":\"string\",\"enum\":[\"a\",\"b\"]}")
+    assert schema.contains("\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"uniqueItems\":true}")
+    assert schema.contains("\"sub\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"minLength\":2}},\"required\":[\"code\"]}")
+    assert schema.contains("\"required\":[\"name\"]")
+}
+
+test "openapi export lists routes, parameter constraints, metadata and component schemas" {
+    let e = vein.new()
+    e.schema<R2Item>("Item")
+    e.get_named("get_item", "/items/:id<u64>", r2_ok)
+    e.describe_route("get_item", "Get one item")
+    e.post("/items", r2_ok)
+    e.get("/files/*path", r2_ok)
+    assert e.schema_json("Item") is .Some(_)
+    assert vein.openapi_path("/users/:id<u64>/posts/*rest") == "/users/{id}/posts/{rest}"
+    let doc: str = e.openapi_with("Demo API", "2.1.0")
+    assert doc.contains("\"openapi\":\"3.0.3\"")
+    assert doc.contains("\"info\":{\"title\":\"Demo API\",\"version\":\"2.1.0\"}")
+    assert doc.contains("\"/items/{id}\":")
+    assert doc.contains("\"get\":{\"operationId\":\"get_item\",\"summary\":\"Get one item\"")
+    assert doc.contains("\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"integer\"}")
+    assert doc.contains("\"/files/{path}\":")
+    assert doc.contains("\"components\":{\"schemas\":{\"Item\":{\"type\":\"object\"")
+    assert doc.contains("\"operationId\":\"post_items\"")
+    let default_doc: str = e.openapi()
+    assert default_doc.contains("\"title\":\"Vein API\"")
+    assert default_doc.contains("\"version\":\"1.0.0\"")
+    vein.close(move e)
+}

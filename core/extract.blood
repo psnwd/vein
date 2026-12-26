@@ -271,6 +271,34 @@ impl<T: std.Json + Validate> FromRequest for Validated<T> {
     }
 }
 
+/// `@derive(vein.Form)` body extractor that runs `@derive(vein.Validate)` rules; binding failures
+/// reject `400` and validation failures reject `422` with `fields` (like `Validated<T>`).
+@derive(Copy)
+pub struct ValidatedForm<F> {
+    pub value: F,
+}
+
+impl<F: Form + Validate> FromRequestParts for ValidatedForm<F> {
+    fn from_request_parts(c: Context) -> Result<ValidatedForm<F>, Rejection> {
+        match c.should_bind_form_mapped<F>() {
+            .Some(v) => {
+                let errs: Vec<FieldError> = v.validate()
+                if errs.len() > 0u64 {
+                    return .Err(Rejection.unprocessable("validation failed").with_fields(errs))
+                }
+                .Ok(ValidatedForm<F> { value: v })
+            },
+            .None => .Err(Rejection.bad_request("invalid form body")),
+        }
+    }
+}
+
+impl<F: Form + Validate> FromRequest for ValidatedForm<F> {
+    fn from_request(c: Context) -> Result<ValidatedForm<F>, Rejection> {
+        ValidatedForm<F>.from_request_parts(c)
+    }
+}
+
 /// `401 Unauthorized` with a `WWW-Authenticate: Bearer` challenge when `Authorization: Bearer
 /// <token>` is missing or malformed. Blank tokens are rejected.
 pub struct BearerToken {
