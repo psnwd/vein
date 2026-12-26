@@ -21,13 +21,14 @@ audit; the source gradient is intentionally not reproduced.
 | `vein-mark-mono-black.svg` / `.png`, `vein-mark-mono-white.svg` / `.png` | One-colour symbol for stamps, engraving, watermarks |
 | `vein-logo-mono-black.svg` / `.png`, `vein-logo-mono-white.svg` / `.png` | Single-colour horizontal lockup |
 | `vein-wordmark-light.svg` / `.png`, `vein-wordmark-dark.svg` / `.png` | Wordmark without the symbol (with red drop) |
-| `favicon.svg`, `favicon-flat.svg`, `favicon.ico` | 16/32/48 browser favicon: flat red mark on a rounded `#0C0C10` tile |
-| `favicon-16.png`, `favicon-32.png`, `favicon-48.png`, `favicon-256.png`, `apple-touch-icon.png` (180), `icon-192.png`, `icon-512.png` | Web/app icon sizes |
+| `favicon.svg`, `favicon-mark.svg`, `favicon-v-tile.svg`, `favicon.ico`, `site.webmanifest` | Browser favicon: simplified wordmark **V** in Signal Red on a rounded `#0C0C10` tile (`favicon.svg`, 16/32/48/256 PNGs + multi-size `.ico`); `favicon-mark.svg` is the full branching mark on the tile; `favicon-v-tile.svg` is the white-V-on-red alt tile; manifest wires 32/192/512 + maskable icons |
+| `favicon-16.png`, `favicon-32.png`, `favicon-48.png`, `favicon-256.png`, `apple-touch-icon.png` (180), `icon-192.png`, `icon-512.png` | Web/app icon sizes (`apple-touch` + 192/512 use the rich full-mark tile `favicon-fold.svg`) |
 | `icon-maskable.svg`, `icon-maskable-512.png` | Maskable PWA icon (full-bleed dark tile, mark in the safe zone) |
 
 SVG masters are plain geometric paths (no live `<text>`, raster or filters); PNG exports are
-high-resolution transparent renders. `favicon.svg` is the simplified single-colour small-size
-cut, while `favicon-fold.svg` keeps the deep-crimson fold for larger tiles.
+high-resolution transparent renders. The browser favicon (`favicon.svg`) is a small-size cut
+using the rounded wordmark **V** on the dark tile so it stays crisp at 16 px; `favicon-fold.svg`
+and `favicon-mark.svg` keep the full branching-vein mark on the tile for 180–512 px app icons.
 
 ## Palette
 

@@ -6,16 +6,55 @@
   </picture>
 </p>
 
-# Vein
+<p align="center">
+  <strong>A Gin-style HTTP framework for <a href="https://github.com/anomalyco/blood">Blood</a>, built on <code>pkg/http</code>.</strong><br>
+  Small, direct routing with typed inputs, validation, sessions, templates, streaming, SSE, WebSockets, TLS and HTTP/2.
+</p>
 
-A Gin-style HTTP framework for [Blood](https://github.com/anomalyco/blood), built on Blood's
-`pkg/http`.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.23" src="https://img.shields.io/badge/Blood-0.0.23-e6194b?style=flat-square"></a>
+  <a href="#tests"><img alt="179 tests passing" src="https://img.shields.io/badge/tests-179%20passing-2ea043?style=flat-square"></a>
+  <a href="docs/README.md"><img alt="Docs" src="https://img.shields.io/badge/docs-read%20the%20guides-1f6feb?style=flat-square"></a>
+  <a href="docs/llm-guide.md"><img alt="LLM guide" src="https://img.shields.io/badge/LLM-guide-8250df?style=flat-square"></a>
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> |
+  <a href="docs/README.md">Docs</a> |
+  <a href="docs/cookbook.md">Cookbook</a> |
+  <a href="examples/README.md">Examples</a> |
+  <a href="docs/llm-guide.md">LLM guide</a>
+</p>
 
 Vein keeps Gin's small, direct API: a router with `:params` and `*wildcards`, groups, middleware
-chains, and a `Context` holding request data and response helpers. On top of that it adds typed
-extractors and rejections, JSON-backed state, lifecycle hooks, error catchers, observability,
-streaming, SSE and WebSockets, TLS/Unix/HTTP/2 transports, and both in-memory and live test
-helpers. It is written in idiomatic Blood.
+chains, and a `Context` holding request data and response helpers. On top of that it adds the
+things a real service tends to need: typed extractors and validation, sessions and cookies,
+templates, streaming and SSE, WebSockets, built-in middleware, TLS and HTTP/2, and both
+in-memory and live test helpers. It is written in idiomatic Blood, lives in one `vein` namespace,
+and adds one dependency to your package.
+
+## Quick start
+
+**1. Add Vein to your package.** See [Getting started](docs/getting-started.md) for the full
+workspace and grant setup.
+
+```blood
+Package {
+    name: "my_app"
+    deps: [
+        Dep { name: "vein", source: .Path { path: "../vein" },
+              caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["vein", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["vein", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["vein", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["vein", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+**2. Write a server.**
 
 ```blood
 namespace hello
@@ -37,61 +76,64 @@ pub fn main() -> u8 {
 }
 ```
 
+**3. Run it.**
+
 ```sh
 blood run vein.examples.hello.main      # serves /ping on :8080 (PORT overrides)
-blood test                             # 179 framework + example tests
+blood test                             # 179 framework and example tests
 ```
 
-## Features
+## A taste of the API
 
-- **Routing.** Methods (`get`, `post`, `put`, `patch`, `delete`, `options`, `head`, `any`),
-  `:param` and `*wildcard` segments, typed and regex constraints (`:id<u64>`,
-  `:slug<re:[a-z0-9-]+>`), groups, host scoping, named routes with `url` / `url_with` builders,
-  route metadata, and `mount` for sub-engines.
-- **Requests.** JSON, query, form, uri, header, XML, YAML, TOML, MessagePack, BSON, protobuf and
-  plain text binding. Rich `@derive(vein.Form)` mapping for forms, files and nested structs.
-  `@derive(vein.Validate)` rules. Custom `FromRequestParts` / `FromRequest` extractors, typed
-  `Rejection`s and `Accept` content negotiation.
-- **Responses.** JSON (pretty, ASCII, secure, JSONP), text, HTML, raw data, XML/YAML/TOML/CSV/
-  MessagePack/protobuf renderers, redirects, files and attachments. Signed, encrypted and
-  key-ring cookies, server-side sessions, and templates with layouts, partials, loops,
-  conditionals, and loading or reloading from disk.
-- **State and lifecycle.** Shared JSON store, typed `Engine.manage` / `Context.managed` values,
-  typed request extensions, `on_startup` / `on_shutdown` hooks, TOML config files with profiles
-  and `VEIN_*` environment overlays, plus status and default error catchers.
-- **Middleware.** Access and structured logs, Basic and multi-account auth, API keys, JWT,
-  CORS, gzip, body limits, timeouts, rate limits, CSRF, trusted proxies and real IP, request IDs,
-  secure headers, Prometheus metrics and OpenTelemetry tracing. You can also write your own as
-  a plain `fn(mut Context)`.
-- **Serving and transports.** Graceful drain through `Shutdown`, signals and tick hooks, with
-  `ServerConfig` for connection limits and timeouts. TLS 1.3 over HTTP/1.1 (`run_tls*`), Unix
-  sockets (`run_unix*`), cleartext HTTP/2 (`run_h2`) and TLS ALPN `h2` (`run_h2_tls`), plus
-  reverse proxy piping. The exchange layer adds chunked streams, SSE with replay and heartbeats,
-  and RFC 6455 WebSockets with permessage-deflate.
-- **Testing.** In-memory `vein.get` / `post_json` / `request` calls run through the real router
-  and pipeline. Exchange helpers (`xget`, `xrequest`) cover streaming routes, and the live
-  testkit (`live_serve*`) spins up real loopback servers with HTTP, SSE and WebSocket clients.
-
-## Install
-
-Add `vein` as a dependency and grant its capabilities/transitives (see
-[Getting started](docs/getting-started.md) for the full manifest and workspace grant setup):
+Typed input, validation, auth, SSE and WebSockets use the same small set of ideas: derive a
+struct, write a plain function, register it.
 
 ```blood
-Package {
-    name: "my_app"
-    deps: [
-        Dep { name: "vein", source: .Path { path: "../vein" },
-              caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-    ]
-    grants: [
-        Grant { via: ["vein", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["vein", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["vein", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["vein", "http", "tls.io"], caps: [.Fs, .Net] }
-    ]
+@derive(std.Json, http.Query, vein.Validate)
+pub struct NewUser {
+    @vein.Validate(required, min_len: 2, max_len: 40) pub name: str,
+    @vein.Validate(required, min: 1, max: 120) pub age: u64 = 18u64,
+}
+
+fn create_user(mut c: vein.Context) {
+    let .Some(user) = c.bind_validated<NewUser>() else { return }   // 400 on bad input
+    c.json(201u16, user)
+}
+
+fn events(mut c: vein.Context) {
+    c.sse_topic("room/${c.param("room")}")
+}
+
+fn chat(mut ws: vein.WsConn) {
+    if ws.kind() is .Text {
+        ws.send_text("echo:${ws.text()}")
+    }
+}
+
+fn routes() -> vein.Engine {
+    let e = vein.default()
+    e.api_keys(["secret-key"])
+    e.get("/users/:id", get_user)
+    e.post("/users", create_user)
+    e.sse("/events/:room", events)          // serve with vein.run_exchange*
+    e.websocket("/ws/:room", chat)
+    e
 }
 ```
+
+## What is inside
+
+| Area | What you get |
+|---|---|
+| **Routing** | Methods, `:params`, `*wildcards`, typed and regex constraints (`:id<u64>`, `:slug<re:[a-z0-9-]+>`), groups, host scoping, named routes with `url` / `url_with` builders, route metadata and `mount`. |
+| **Binding and validation** | JSON, query, form, multipart, uri, header, XML, YAML, TOML, MessagePack, BSON, protobuf and plain text. Rich `@derive(vein.Form)` mapping for forms, files and nested structs, and `@derive(vein.Validate)` rules. |
+| **Extractors** | `FromRequestParts` and `FromRequest` traits, built-in `Json`, `Query`, `FormBody`, `Uri`, `Headers`, `MappedForm`, `Validated`, `BearerToken`, `BasicCredentials` and typed header guards. Typed `Rejection`s and `Accept` negotiation. |
+| **Responses** | JSON (pretty, ASCII, secure, JSONP), text, HTML, raw data, XML/YAML/TOML/CSV/MessagePack/protobuf/BSON renderers, redirects, files and attachments. Signed, encrypted and key-ring cookies, server-side sessions, and templates with layouts, partials, loops, conditionals and disk reload. |
+| **State and lifecycle** | Shared JSON store, typed `Engine.manage` / `Context.managed` values, typed request extensions, `on_startup` / `on_shutdown` hooks, TOML config files with profiles and `VEIN_*` environment overlays, plus status and default error catchers. |
+| **Middleware** | Access and structured logs, Basic and multi-account auth, API keys, JWT, CORS, gzip, body limits, timeouts, rate limits, CSRF, trusted proxies and real IP, request IDs, secure headers, Prometheus metrics and OpenTelemetry tracing. Write your own as a plain `fn(mut Context)`. |
+| **Serving and transports** | Graceful drain through `Shutdown`, signals and tick hooks, with `ServerConfig` for connection limits and timeouts. TLS 1.3 over HTTP/1.1 (`run_tls*`), Unix sockets (`run_unix*`), cleartext HTTP/2 (`run_h2`) and TLS ALPN `h2` (`run_h2_tls`), plus reverse proxy piping. |
+| **Streaming** | Chunked responses, lazily produced streams (`stream_from` / `route_stream`), SSE with publish/subscribe, replay and heartbeats, and RFC 6455 WebSockets with permessage-deflate. |
+| **Testing** | In-memory `vein.get` / `post_json` / `request` calls run through the real router and pipeline. Exchange helpers (`xget`, `xrequest`) cover streaming routes, and the live testkit (`live_serve*`) spins up loopback servers with HTTP, SSE and WebSocket clients. |
 
 ## Documentation
 
@@ -101,28 +143,34 @@ Full guides live in [`docs/`](docs/README.md):
 |---|---|
 | [Getting started](docs/getting-started.md) | Project layout, dependency setup, first server |
 | [Routing](docs/routing.md) | Methods, params, constraints, groups, hosts, named routes, mounting |
-| [Context, state and binding basics](docs/context.md) | Request accessors, response helpers, middleware flow, shared/typed state |
+| [Context, state and binding basics](docs/context.md) | Request accessors, response helpers, middleware flow, shared and typed state |
 | [Request binding](docs/binding.md) | Content-type binding, `@derive(vein.Form)`, validation |
-| [Extractors & rejections](docs/extractors.md) | `FromRequestParts`/`FromRequest`, built-in extractors, rejections, content negotiation |
-| [Errors, lifecycle & config](docs/errors-lifecycle-config.md) | Catchers, startup/shutdown hooks, TOML profiles, `VEIN_*` env |
-| [Uploads & files](docs/uploads-and-files.md) | Multipart parts, streaming uploads to disk, `c.file` / attachments |
-| [Cookies & sessions](docs/cookies-and-sessions.md) | Cookie attributes, signed/encrypted/ring cookies, sessions |
-| [Templates & renderers](docs/templates-and-renderers.md) | Template layouts/partials/loops, formats (XML/YAML/TOML/CSV/MessagePack/...), file templates |
+| [Extractors and rejections](docs/extractors.md) | `FromRequestParts` / `FromRequest`, built-in extractors, rejections, content negotiation |
+| [Errors, lifecycle and config](docs/errors-lifecycle-config.md) | Catchers, startup and shutdown hooks, TOML profiles, `VEIN_*` env |
+| [Uploads and files](docs/uploads-and-files.md) | Multipart parts, streaming uploads to disk, `c.file` and attachments |
+| [Cookies and sessions](docs/cookies-and-sessions.md) | Cookie attributes, signed, encrypted and ring cookies, sessions |
+| [Templates and renderers](docs/templates-and-renderers.md) | Layouts, partials, loops, structure formats, file templates |
 | [Middleware](docs/middleware.md) | Every built-in middleware and how to write your own |
-| [Serving & transports](docs/serving.md) | `run*`, `run_exchange*`, `ServerConfig`, shutdown, TLS, Unix sockets, HTTP/2 |
-| [Streaming, SSE & WebSockets](docs/streaming.md) | Chunked streams, SSE rooms/replay, WebSocket routes, proxying, Exchange testing |
+| [Serving and transports](docs/serving.md) | `run*`, `run_exchange*`, `ServerConfig`, shutdown, TLS, Unix sockets, HTTP/2 |
+| [Streaming, SSE and WebSockets](docs/streaming.md) | Chunked streams, SSE rooms and replay, WebSocket routes, proxying, Exchange testing |
 | [Testing](docs/testing.md) | In-memory clients, Exchange helpers, live server/SSE/WebSocket testkit |
-| [Examples](docs/examples.md) | All example programs and benchmarks |
-| [Brand and logo](docs/brand.md) | Master SVGs/PNGs, palette, clear space, favicons and app icons |
 | [Cookbook](docs/cookbook.md) | Copy-paste recipes for common API tasks |
-| [Differences from Gin](docs/differences-from-gin.md) | API mapping and intentional divergences |
-| [LLM guide](docs/llm-guide.md) | Practical guide for AI assistants, with recipes, gotchas and a source map |
-| [Agent skill](skills/vein/SKILL.md) | Installable skill for coding agents working with Vein |
-| [Agent notes](AGENTS.md) | Repository rules and verification steps for coding agents |
+| [Examples](docs/examples.md) | All example programs and benchmarks |
+| [Differences from Gin](docs/differences-from-gin.md) | API mapping and intentional differences |
+| [Brand and logo](docs/brand.md) | Master SVGs and PNGs, palette, clear space, favicons and app icons |
 
-If you are an AI assistant, start with [docs/llm-guide.md](docs/llm-guide.md). The repository
-also ships [llms.txt](llms.txt) for tool indexes and a self-contained skill under
-[`skills/vein/`](skills/vein/SKILL.md) with a quick reference and troubleshooting notes.
+## Built for AI agents
+
+Vein ships a guide and a skill so coding assistants can start without reading every page above:
+
+| File | Purpose |
+|---|---|
+| [LLM guide](docs/llm-guide.md) | Core ideas, common tasks, gotchas and a map of the source files |
+| [Agent skill](skills/vein/SKILL.md) | Installable skill with rules, a quick API map and links to references |
+| [Quick reference](skills/vein/references/quick-reference.md) | Public API grouped by area |
+| [Troubleshooting](skills/vein/references/troubleshooting.md) | Common Blood compiler errors and Vein runtime fixes |
+| [`llms.txt`](llms.txt) | Compact link index for LLM tooling |
+| [Agent notes](AGENTS.md) | Repository rules and verification steps for coding agents |
 
 ## Examples
 
@@ -130,9 +178,9 @@ Runnable programs live in [`examples/`](examples/README.md), one folder each:
 
 | Example | Shows |
 |---|---|
-| [hello](examples/hello/main.blood) | JSON/text routes, path params, custom 404 |
+| [hello](examples/hello/main.blood) | JSON and text routes, path params, custom 404, graceful drain on signals |
 | [todo](examples/todo/main.blood) | REST CRUD on the shared store |
-| [notes_api](examples/notes_api/main.blood) | **Reference API**: extractors, validation, rejections, catchers, lifecycle/typed state, auth, negotiation, observability |
+| [notes_api](examples/notes_api/main.blood) | **Full API example**: extractors, validation, rejections, catchers, lifecycle and typed state, auth, negotiation, observability |
 | [templates](examples/templates/main.blood) | Layouts, partials, loops, escaping, static CSS |
 | [auth](examples/auth/main.blood) | Basic auth, Bearer, API keys, login |
 | [sessions](examples/sessions/main.blood) | Cookie sessions with guarded groups |
@@ -142,15 +190,15 @@ Runnable programs live in [`examples/`](examples/README.md), one folder each:
 
 See [`examples/README.md`](examples/README.md) for curl walkthroughs and expected output.
 
-## Development
+## Tests
 
 ```sh
-blood check          # typecheck framework + examples
-blood test           # framework, example and workspace tests
-blood lint           # style/lint advice
+blood check              # typecheck framework and examples
+blood test               # 179 framework, example and workspace tests
+blood lint               # style and lint advice
 blood bench -k context   # micro-benchmarks in bench/benchmarks.blood
 ```
 
-Deferred or externally blocked work (async handlers, socket-level request streaming,
-Tower-style layers, HTTP/3, ...) is tracked in [`TODO_LATER.md`](TODO_LATER.md).
-Blood's TLS/crypto packages used by `pkg/http` and `pkg/tls` are early pre-alpha and unaudited.
+Deferred or externally blocked work (async handlers, socket-level request streaming, Tower-style
+layers, HTTP/3, and similar) is tracked in [`TODO_LATER.md`](TODO_LATER.md). Blood's TLS and
+crypto packages used by `pkg/http` and `pkg/tls` are early pre-alpha and unaudited.
