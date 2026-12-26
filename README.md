@@ -35,20 +35,32 @@ and adds one dependency to your package.
 
 ## Quick start
 
-**1. Add Vein to your package.** See [Getting started](docs/getting-started.md) for the full
-workspace and grant setup.
+**1. Add Vein to your package.** Blood has no central registry: packages are fetched from Git
+and pinned in `package.lock`. Until tagged releases are published, track `main`:
+
+```sh
+blood pkg add github:psnwd/vein --branch main
+blood pkg lock
+```
+
+A tagged release will use the same form with a version tag, for example
+`blood pkg add github:psnwd/vein@vX.Y.Z`. `blood pkg add` prints the `Dep` and `Grant` lines
+below; the same manifest can be written by hand (see
+[Getting started](docs/getting-started.md)):
 
 ```blood
 Package {
     name: "my_app"
     deps: [
-        Dep { name: "vein", source: .Path { path: "../vein" },
+        Dep { name: "vein",
+              source: .Git { url: "https://github.com/psnwd/vein.git", branch: "main" },
               caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     grants: [
         Grant { via: ["vein", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["vein", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["vein", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["vein", "otel"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["vein", "schedule"], caps: [.Clock] }
+        Grant { via: ["vein", "tls"], caps: [.Fs] }
         Grant { via: ["vein", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

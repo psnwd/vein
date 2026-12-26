@@ -17,6 +17,12 @@ Package {
     version: "0.1.0"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    // Explicit batches keep tests and benchmarks out of fetched dependencies.
+    batches: [
+        Batch { name: "vein", include: ["core", "binding", "middleware", "render", "server", "websocket"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["tests"] }
+        Batch { name: "bench", marks: [.Test, .Leaf], include: ["bench/benchmarks.blood"] }
+    ]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

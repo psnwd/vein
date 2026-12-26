@@ -1,0 +1,82 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Blood
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.23
+        with:
+          version: "0.0.23"
+      - run: blood check
+      - run: blood test
+      - run: blood lint
+      - name: Bench smoke
+        run: blood bench -k context
+
+  package:
+    name: consume as a Git package
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Blood
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.23
+        with:
+          version: "0.0.23"
+      - name: Add Vein to a fresh package and check it
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cat > "$work/package.blood" <<EOF
+          Package {
+              name: "consumer"
+              deps: [
+                  Dep { name: "vein", source: .Git { url: "file://$GITHUB_WORKSPACE", rev: "$GITHUB_SHA" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+              ]
+              grants: [
+                  Grant { via: ["vein", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+                  Grant { via: ["vein", "otel"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+                  Grant { via: ["vein", "schedule"], caps: [.Clock] }
+                  Grant { via: ["vein", "tls"], caps: [.Fs] }
+                  Grant { via: ["vein", "http", "tls.io"], caps: [.Fs, .Net] }
+              ]
+          }
+          EOF
+          cat > "$work/main.blood" <<'EOF'
+          namespace consumer
+
+          pub fn ping(mut c: vein.Context) {
+              c.string(200u16, "pong")
+          }
+
+          pub fn main() -> u8 {
+              let e = vein.default()
+              e.get("/ping", ping)
+              provide { std.sys.Host } {
+                  let result: Result<(), vein.Error> = try vein.run(move e, ":8080")
+                  match result {
+                      .Ok(_) => 0,
+                      .Err(err) => { std.sys.Stdio.eprintln("vein: $err"); 1 }
+                  }
+              }
+          }
+          EOF
+          cd "$work"
+          blood pkg lock
+          blood check

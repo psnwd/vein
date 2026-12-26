@@ -97,41 +97,43 @@ vein/
 
 ## Using vein in a project
 
-`vein/` is a Blood package in a workspace rooted at the repository root: the root
-`workspace.blood` lists `members: ["vein", "vein/examples", ".tests_apps/taskapi",
-".tests_apps/cms"]`, holds the shared grants table, and `package.lock` lives beside it.
-Vein's package manifest declares its own `deps` (`http`, `tls`, `jwt`, `ratelimit`, `metrics`,
-`otel`, `regex`, `toml`, `msgpack`).
+Vein is a Blood package fetched from Git. There is no central registry; a dependency names a
+Git tag, branch or commit in `package.blood`, and `package.lock` pins the resolved commit and
+content hash. Until tagged releases are published, track `main`:
 
-Blood requires a path dependency to be a workspace member at the common ancestor of both
-packages, so another project in this repo is a workspace member too (see `.tests_apps/taskapi`
-and `.tests_apps/cms`). Its manifest lists `vein` by name plus the direct dependencies it names
-types from (`http`, `tls`, `otel`, ...), and the root workspace grants `http`'s transitive
-dependencies:
+```sh
+blood pkg add github:psnwd/vein --branch main
+blood pkg lock
+```
+
+When a release tag exists, use `blood pkg add github:psnwd/vein@vX.Y.Z` instead. `blood pkg add`
+prints the `Dep` and `Grant` lines Vein's own dependencies need. The same standalone manifest
+can be written by hand:
 
 ```blood
-// <repo>/workspace.blood
-Workspace {
-    members: ["vein", "vein/examples", ".tests_apps/taskapi", ".tests_apps/cms"]
-    grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-    ]
-}
-
-// <repo>/.tests_apps/taskapi/package.blood
 Package {
-    name: "taskapi"
+    name: "my_app"
     deps: [
-        Dep { name: "vein", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "tls", source: .Blood, caps: [.Fs] }
-        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "jwt", source: .Blood }
+        Dep { name: "vein",
+              source: .Git { url: "https://github.com/psnwd/vein.git", branch: "main" },
+              caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["vein", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["vein", "otel"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["vein", "schedule"], caps: [.Clock] }
+        Grant { via: ["vein", "tls"], caps: [.Fs] }
+        Grant { via: ["vein", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
 
+If your project has a `workspace.blood`, put the `grants` there instead of in `package.blood`.
+`blood pkg lock` writes `package.lock` (commit and hash); run `blood check`, `blood test` and
+`blood build` against the locked package. After changing branch or tag, run
+`blood pkg update vein` and `blood pkg lock` again.
+
 Apps only need `http` themselves if they want to name its types directly; everything below is
-reachable through `vein.*`. Production-shaped test apps and the findings they surfaced live in
-`.tests_apps/` (see `.tests_apps/README.md` and `.tests_apps/FINDINGS.md`).
+reachable through `vein.*`. The `examples/` folder in this repository is a separate workspace
+package (`vein.examples`) with its dependency wired up; run it from the repository root. See
+[`examples/README.md`](../examples/README.md).

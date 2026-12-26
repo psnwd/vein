@@ -56,27 +56,38 @@ Things worth knowing before you write code:
 
 ## Adding Vein to a project
 
-`vein` is a Blood package. Depend on it from a workspace, and grant what `pkg/http` needs:
+`vein` is a Blood package fetched from Git. Until tagged releases are published, add `main`:
+
+```sh
+blood pkg add github:psnwd/vein --branch main
+blood pkg lock
+```
+
+For a tagged release use `blood pkg add github:psnwd/vein@vX.Y.Z`. The manifest it writes (or
+the equivalent by hand) looks like this; put `grants` in `workspace.blood` when the project has
+a workspace:
 
 ```blood
 Package {
     name: "my_app"
     deps: [
-        Dep { name: "vein", source: .Path { path: "../vein" },
+        Dep { name: "vein",
+              source: .Git { url: "https://github.com/psnwd/vein.git", branch: "main" },
               caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     grants: [
         Grant { via: ["vein", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["vein", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["vein", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["vein", "otel"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["vein", "schedule"], caps: [.Clock] }
+        Grant { via: ["vein", "tls"], caps: [.Fs] }
         Grant { via: ["vein", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
 
-`vein` already depends on `http`, `toml`, `msgpack`, `regex`, `jwt`, `ratelimit`, `metrics`,
-`log` and `otel`; you usually do not need to list those yourself unless your own code names
-their types directly.
+`vein` already depends on `http`, `toml`, `msgpack`, `regex`, `jwt`, `ratelimit`, `metrics`
+and `otel`; you usually do not need to list those yourself unless your own code names their
+types directly.
 
 ## Core pieces
 
