@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.24" src="https://img.shields.io/badge/Blood-0.0.24-e6194b?style=flat-square"></a>
-  <a href="#tests"><img alt="244 tests passing" src="https://img.shields.io/badge/tests-244%20passing-2ea043?style=flat-square"></a>
+  <a href="#tests"><img alt="234 tests passing" src="https://img.shields.io/badge/tests-234%20passing-2ea043?style=flat-square"></a>
   <a href="docs/README.md"><img alt="Docs" src="https://img.shields.io/badge/docs-read%20the%20guides-1f6feb?style=flat-square"></a>
   <a href="docs/llm-guide.md"><img alt="LLM guide" src="https://img.shields.io/badge/LLM-guide-8250df?style=flat-square"></a>
 </p>
@@ -91,7 +91,7 @@ pub fn main() -> u8 {
 
 ```sh
 blood run vein.examples.hello.main      # serves /ping on :8080 (PORT overrides)
-blood test                             # 244 framework and example tests
+blood test                             # 234 framework and example tests
 ```
 
 ## A taste of the API
@@ -204,7 +204,7 @@ See [`examples/README.md`](examples/README.md) for curl walkthroughs and expecte
 
 ```sh
 blood check              # typecheck framework and examples
-blood test               # 244 framework, example and workspace tests
+blood test               # 234 framework, example and workspace tests
 blood lint               # style and lint advice
 blood bench -k context   # micro-benchmarks in bench/benchmarks.blood
 ```
