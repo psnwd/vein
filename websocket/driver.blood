@@ -9,6 +9,8 @@ priv struct WsLive {
     priv key: u64,
     priv fd_raw: i32,
     priv conn: vein.ws.Connection,
+    /// Mirror `vein.ws.Hub` connection id for route Hub features (`0` in legacy driver tests).
+    priv hub_id: u64 = 0u64,
     priv pending_rx: std.bytes.Bytes,
     priv tx: std.bytes.Bytes,
     priv tx_off: u64,
@@ -49,6 +51,7 @@ priv fn ws_live_start(move job: WsJob) -> Option<WsLive> needs { std.sys.Net } {
         key: job.key,
         fd_raw: job.fd_raw,
         conn: conn,
+        hub_id: job.hub_id,
         pending_rx: move job.buffered,
         tx: std.bytes.Bytes.new(),
         tx_off: 0u64,
@@ -93,10 +96,28 @@ priv fn ws_live_flushed(live: WsLive) -> bool {
     live.tx_off >= live.tx.len()
 }
 
+/// Drains queued `Hub` mirror frames (rooms, pub/sub, recovery replay) into the output buffer.
+priv fn ws_live_drain_hub(mut live: WsLive, hub: vein.ws.Hub) {
+    if live.hub_id == 0u64 { return }
+    let batch: Vec<u8> = vein.ws.Hub.next_outbound(hub, live.hub_id, 0u64)
+    if batch.len() > 0u64 { ws_live_append_raw(mut live, batch.view_of()) }
+}
+
 /// Sends as much of the pending output buffer as the socket takes without blocking. Returns
 /// `false` on a fatal socket error.
 priv fn ws_live_flush(mut live: WsLive) -> bool needs { std.sys.Net } {
     ws_live_drain_conn(mut live)
+    ws_live_flush_raw(mut live)
+}
+
+/// Hub-aware flush: drains both the local connection queue and the mirror Hub connection queue.
+priv fn ws_live_flush_hub(mut live: WsLive, hub: vein.ws.Hub) -> bool needs { std.sys.Net } {
+    ws_live_drain_conn(mut live)
+    ws_live_drain_hub(mut live, hub)
+    ws_live_flush_raw(mut live)
+}
+
+priv fn ws_live_flush_raw(mut live: WsLive) -> bool needs { std.sys.Net } {
     loop {
         if live.tx_off >= live.tx.len() {
             if live.tx.len() > 0u64 { live.tx.clear() }
@@ -264,10 +285,12 @@ priv fn ws_live_read(mut live: WsLive) -> bool needs { std.sys.Net, WsControl } 
 
 /// Sends one queued broadcast as a text frame to every live session subscribed to its topic
 /// (`Context.ws_broadcast` / `WsConn.broadcast`), queueing it through the engine connection.
-priv fn ws_deliver_broadcasts(mut ws_poll: std.sys.Poller, mut ws_live: Map<u64, WsLive>) needs { WsControl, std.sys.Net, std.sys.Poll } {
+priv fn ws_deliver_broadcasts(mut ws_poll: std.sys.Poller, mut ws_live: Map<u64, WsLive>, hub: vein.ws.Hub, now_ms: u64) needs { WsControl, std.sys.Net, std.sys.Poll } {
     let outbox: Vec<WsBroadcast> = WsControl.take_broadcasts()
     if outbox.len() == 0u64 { return }
     for b in outbox {
+        // Legacy route broadcasts (`Context.ws_broadcast` / `WsConn.broadcast`) use the WsControl
+        // subscription list; Hub pub/sub (`WsConn.hub_publish_text`) delivers through Hub queues.
         let subs: Vec<u64> = WsControl.subscribers(b.topic)
         if subs.len() == 0u64 { continue }
         for i in 0..subs.len() {
@@ -275,15 +298,15 @@ priv fn ws_deliver_broadcasts(mut ws_poll: std.sys.Poller, mut ws_live: Map<u64,
             let live_opt: Option<WsLive> = ws_live.remove(key)
             let .Some(live) = live_opt else { continue }
             if !live.ending {
-                let outcome: vein.ws.EnqueueOutcome = vein.ws.Connection.send_text(mut live.conn, b.text, 0u64)
+                let outcome: vein.ws.EnqueueOutcome = vein.ws.Connection.send_text(mut live.conn, b.text, now_ms)
                 if outcome is .Disconnect {
-                    ws_live_retire(move live, mut ws_poll)
+                    ws_live_retire_hub(move live, mut ws_poll, hub)
                     continue
                 }
-                let flushed: bool = ws_live_flush(mut live)
+                let flushed: bool = ws_live_flush_hub(mut live, hub)
                 ws_live_refresh_interest(mut live, mut ws_poll)
                 if !flushed {
-                    ws_live_retire(move live, mut ws_poll)
+                    ws_live_retire_hub(move live, mut ws_poll, hub)
                     continue
                 }
             }
@@ -292,10 +315,11 @@ priv fn ws_deliver_broadcasts(mut ws_poll: std.sys.Poller, mut ws_live: Map<u64,
     }
 }
 
-/// Runs heartbeat/timeout ticks for every live session and flushes any queued ping/close frames.
+/// Runs heartbeat/timeout ticks for every live session and flushes any queued ping/close/Hub frames.
 priv fn ws_tick_sessions(
     mut ws_poll: std.sys.Poller,
     mut ws_live: Map<u64, WsLive>,
+    hub: vein.ws.Hub,
     now_ms: u64,
 ) needs { WsControl, std.sys.Net, std.sys.Poll } {
     if ws_live.len() == 0u64 { return }
@@ -307,14 +331,43 @@ priv fn ws_tick_sessions(
             let events: Vec<vein.ws.ConnEvent> = vein.ws.Connection.tick(mut live.conn, now_ms)
             if events.len() > 0u64 { let _ = ws_live_handle_events(mut live, move events) }
         }
-        let flushed: bool = ws_live_flush(mut live)
+        let flushed: bool = ws_live_flush_hub(mut live, hub)
         ws_live_refresh_interest(mut live, mut ws_poll)
         if !flushed || (live.ending && live.tx_off >= live.tx.len()) {
-            ws_live_retire(move live, mut ws_poll)
+            ws_live_retire_hub(move live, mut ws_poll, hub)
         } else {
             ws_live.insert(key, move live)
         }
     }
+}
+
+/// Hub-aware poll-event handler for route sessions.
+priv fn ws_live_handle_event_hub(
+    mut live: WsLive,
+    mut ws_poll: std.sys.Poller,
+    hub: vein.ws.Hub,
+    readable: bool,
+    writable: bool,
+    hangup: bool,
+    failed: bool,
+) -> bool needs { WsControl, std.sys.Net, std.sys.Poll } {
+    let _ = writable
+    let _ = failed
+    if !live.ending {
+        if readable || hangup {
+            if !ws_live_read(mut live) { return false }
+        }
+    }
+    if !ws_live_flush_hub(mut live, hub) { return false }
+    ws_live_refresh_interest(mut live, mut ws_poll)
+    if live.ending && live.tx_off >= live.tx.len() { return false }
+    true
+}
+
+/// Hub-aware retire: also removes the mirror Hub connection (rooms/topics/presence/recovery).
+priv fn ws_live_retire_hub(move live: WsLive, mut ws_poll: std.sys.Poller, hub: vein.ws.Hub) needs { std.sys.Poll, std.sys.Net, WsControl } {
+    if live.hub_id > 0u64 { let _ = vein.ws.Hub.remove(hub, live.hub_id) }
+    ws_live_retire(move live, mut ws_poll)
 }
 
 /// Handles one poll event for `live`. Returns `true` while the session should stay registered.

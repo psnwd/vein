@@ -354,6 +354,10 @@ priv layer WsdControlLive(): WsControl {
         []
     }
 
+    fn hub_handle() -> vein.ws.Hub {
+        vein.ws.Hub.new()
+    }
+
     fn invoke(key: u64, ev: u8, move payload: Vec<u8>) -> WsInvoke {
         let _ = key
         let ws: WsConn = WsConn {

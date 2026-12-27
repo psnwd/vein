@@ -271,6 +271,41 @@ pub fn live_serve_h2_tls<T>(build: fn() -> Engine, build_tls: fn() -> Option<tls
     result
 }
 
+/// Like `live_serve_exchange`, but serves `Engine.run_exchange_tls` with a TLS 1.3 server built
+/// inside the server task (`build_tls` returns `None` when certificates cannot be constructed).
+/// Supports HTTP, SSE and WebSocket upgrades over TLS. Cancels the server task when `body` returns
+/// and joins it at scope exit.
+@inline
+pub fn live_serve_exchange_tls<T>(build: fn() -> Engine, build_tls: fn() -> Option<tls.TlsServer>, body: |LiveServer| -> T) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let port_opt: Option<u16> = live_ephemeral_port()
+    let .Some(port) = port_opt else { return .None }
+    let port_text: str = ""
+    port_text.push_u64(port.to_u64())
+    let addr: str = "127.0.0.1:$port_text"
+    let result: Option<T> = scope {
+        let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let engine: Engine = build()
+            match build_tls() {
+                .Some(server) => {
+                    let res: Result<(), vein.Error> = try engine.run_exchange_tls(addr, move server)
+                    match res {
+                        .Ok(_) => {},
+                        .Err(_) => {},
+                    }
+                },
+                .None => { engine.close() },
+            }
+        }
+        let out: Option<T> = .None
+        if live_wait_ready(port) {
+            out = .Some(body(LiveServer { port }))
+        }
+        std.tasks.Task.cancel<(), std.tasks.NoError>(move task)
+        out
+    }
+    result
+}
+
 priv fn live_flag_set(flag: std.sync.Shared<std.sync.Mutex<u32>>) {
     std.sync.Shared.with_mutex<u32, ()>(flag, |mut v: u32| -> () { v = 1u32 })
 }

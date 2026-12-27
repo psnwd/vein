@@ -144,6 +144,8 @@ pub struct HandshakeResult {
     pub accept: str = "",
     pub subprotocol: str = "",
     pub deflate: bool = false,
+    /// Negotiated `Sec-WebSocket-Extensions` response value (empty when deflate is off).
+    pub deflate_response: str = "",
 }
 
 @derive(std.Eq, std.Show)
@@ -221,18 +223,23 @@ pub fn validate_upgrade(req: UpgradeRequest, config: HandshakeConfig) -> Result<
     if !origin_allowed(req.header("Origin"), config.allowed_origins) {
         return Result.Err(.BadOrigin)
     }
-    let deflate: bool = if config.enabled_deflate {
+    let deflate: bool = false
+    let deflate_response: str = ""
+    if config.enabled_deflate {
         match req.header("Sec-WebSocket-Extensions") {
-            .Some(ext) => negotiate_deflate(true, ext).0,
-            .None => false,
+            .Some(ext) => {
+                let neg: (bool, str) = negotiate_deflate(true, ext)
+                deflate = neg.0
+                deflate_response = neg.1
+            },
+            .None => {},
         }
-    } else {
-        false
     }
     Result.Ok(HandshakeResult {
         accept: websocket_accept(key),
         subprotocol: choose_subprotocol(req, config.subprotocols),
         deflate,
+        deflate_response,
     })
 }
 
@@ -249,7 +256,11 @@ pub fn build_upgrade_response(result: HandshakeResult) -> str {
     }
     if result.deflate {
         out.push("Sec-WebSocket-Extensions: ")
-        out.push(DEFLATE_RESPONSE)
+        if result.deflate_response.len() > 0u64 {
+            out.push(result.deflate_response)
+        } else {
+            out.push(DEFLATE_RESPONSE)
+        }
         out.push("\r\n")
     }
     out.push("\r\n")

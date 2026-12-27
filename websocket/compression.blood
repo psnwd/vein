@@ -4,23 +4,116 @@ namespace vein.ws
 /// Extension response header accepted by this engine.
 pub const DEFLATE_RESPONSE: str = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
 
-/// Whether `Sec-WebSocket-Extensions` offers a permessage-deflate variant we support. Offers
-/// constraining `server_max_window_bits` are declined (we answer with the default 15-bit window).
-pub fn offers_deflate(header: str) -> bool {
-    for part in header.split(",") {
-        let lower: str = std.text.ascii_lower_str(part.trim().clone())
-        if lower == "permessage-deflate" { return true }
-        if lower.starts_with("permessage-deflate;") && !lower.contains("server_max_window_bits") {
-            return true
-        }
+/// Parsed `permessage-deflate` offer parameters. Context takeover is not supported by the
+/// stateless raw-DEFLATE codec, so responses always include both no-context-takeover directives.
+@derive(Copy, std.Eq, std.Show)
+pub struct DeflateOffer {
+    pub server_no_context_takeover: bool = false,
+    pub client_no_context_takeover: bool = false,
+    pub server_max_window_bits: u8 = 0u8,
+    pub client_max_window_bits_present: bool = false,
+    /// `0` when the offer sent the bare parameter; otherwise 8..15.
+    pub client_max_window_bits: u8 = 0u8,
+}
+
+fn parse_window_bits(text: str) -> u8 {
+    let value: u64 = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => return 0u8,
+        std.Overflow { .. } => return 0u8,
     }
-    false
+    if value < 8u64 || value > 15u64 { return 0u8 }
+    value.to_u8()
+}
+
+/// Parses the first supported `permessage-deflate` offer from `Sec-WebSocket-Extensions`.
+/// Offers with malformed/duplicate/unknown parameters, or requiring a smaller
+/// `server_max_window_bits` than the 15-bit compressor window, are skipped.
+pub fn parse_deflate_offer(header: str) -> Option<DeflateOffer> {
+    for part in header.split(",") {
+        let segments: Vec<str> = part.split(";")
+        if segments.len() == 0u64 { continue }
+        let name: str = std.text.ascii_lower_str(segments[0u64].trim().clone())
+        if name != "permessage-deflate" { continue }
+        let offer: DeflateOffer = DeflateOffer {}
+        let valid: bool = true
+        for i in 1..segments.len() {
+            let seg: str = segments[i].trim().clone()
+            if seg.len() == 0u64 { continue }
+            let lower: str = std.text.ascii_lower_str(seg)
+            let eq_opt: Option<u64> = try {
+                .Some(lower.find("=")?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            let has_value: bool = eq_opt is .Some(_)
+            let key: str = match eq_opt {
+                .Some(pos) => lower[..pos].trim().clone(),
+                .None => lower.clone(),
+            }
+            let value: str = match eq_opt {
+                .Some(pos) => lower[pos + 1u64..].trim().clone(),
+                .None => "",
+            }
+            if key == "server_no_context_takeover" {
+                if has_value { valid = false } else { offer.server_no_context_takeover = true }
+            } else if key == "client_no_context_takeover" {
+                if has_value { valid = false } else { offer.client_no_context_takeover = true }
+            } else if key == "server_max_window_bits" {
+                if !has_value {
+                    valid = false
+                } else {
+                    let bits: u8 = parse_window_bits(value)
+                    if bits == 0u8 { valid = false } else { offer.server_max_window_bits = bits }
+                }
+            } else if key == "client_max_window_bits" {
+                if offer.client_max_window_bits_present {
+                    valid = false
+                } else {
+                    offer.client_max_window_bits_present = true
+                    if has_value {
+                        let bits: u8 = parse_window_bits(value)
+                        if bits == 0u8 { valid = false } else { offer.client_max_window_bits = bits }
+                    } else {
+                        offer.client_max_window_bits = 0u8
+                    }
+                }
+            } else {
+                valid = false
+            }
+            if !valid { break }
+        }
+        if !valid { continue }
+        if offer.server_max_window_bits != 0u8 && offer.server_max_window_bits < 15u8 { continue }
+        return Option.Some(offer)
+    }
+    Option.None
+}
+
+/// Whether `Sec-WebSocket-Extensions` offers a supported `permessage-deflate` variant.
+pub fn offers_deflate(header: str) -> bool {
+    parse_deflate_offer(header) is .Some(_)
+}
+
+/// Builds the response header value for a parsed offer (includes an explicit
+/// `client_max_window_bits=N` when the client offered a value below 15).
+pub fn deflate_response_for(offer: DeflateOffer) -> str {
+    let out: str = DEFLATE_RESPONSE.clone()
+    if offer.client_max_window_bits_present && offer.client_max_window_bits > 0u8 && offer.client_max_window_bits < 15u8 {
+        out.push("; client_max_window_bits=")
+        out.push_u64(offer.client_max_window_bits.to_u64())
+    }
+    out
 }
 
 /// Negotiation result: `(enabled, response_header_value)`.
 pub fn negotiate_deflate(enabled: bool, offered: str) -> (bool, str) {
-    if enabled && offers_deflate(offered) {
-        return (true, DEFLATE_RESPONSE.clone())
+    if enabled {
+        match parse_deflate_offer(offered) {
+            .Some(offer) => return (true, deflate_response_for(offer)),
+            .None => {},
+        }
     }
     (false, "")
 }

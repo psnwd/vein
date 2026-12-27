@@ -365,6 +365,7 @@ priv fn drop_engine(move e: Engine) {
     std.sync.Shared.release_mutex<ShutdownFlag>(move e.shutdown)
     std.sync.Shared.release_mutex<CronState>(move e.cron)
     drop_telemetry(move e.telemetry)
+    vein.ws.Hub.release(e.ws_hub)
 }
 
 /// Parses a listen address into `(bind_any, port)`:

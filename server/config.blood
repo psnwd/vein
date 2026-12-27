@@ -255,6 +255,15 @@ pub struct ConfigOptions {
     pub method_not_allowed: bool = false,
     /// Largest WebSocket message when non-zero (`Engine.set_websocket_max_message`).
     pub ws_max_message: u64 = 0u64,
+    /// Route WebSocket heartbeat/timeouts/backpressure settings (`0`/empty leaves unchanged).
+    pub ws_ping_interval_ms: u64 = 0u64,
+    pub ws_pong_timeout_ms: u64 = 0u64,
+    pub ws_close_timeout_ms: u64 = 0u64,
+    pub ws_idle_timeout_ms: u64 = 0u64,
+    pub ws_max_lifetime_ms: u64 = 0u64,
+    pub ws_queue_messages: u64 = 0u64,
+    pub ws_queue_bytes: u64 = 0u64,
+    pub ws_backpressure: str = "",
     /// Engine config entries merged with `Engine.set_config`.
     pub config: Map<str, str> = Map.new(),
 }
@@ -277,6 +286,14 @@ priv struct RawConfigProfile {
     priv queue_at_cap: bool = false,
     priv method_not_allowed: bool = false,
     priv ws_max_message: u64 = 0u64,
+    priv ws_ping_interval_ms: u64 = 0u64,
+    priv ws_pong_timeout_ms: u64 = 0u64,
+    priv ws_close_timeout_ms: u64 = 0u64,
+    priv ws_idle_timeout_ms: u64 = 0u64,
+    priv ws_max_lifetime_ms: u64 = 0u64,
+    priv ws_queue_messages: u64 = 0u64,
+    priv ws_queue_bytes: u64 = 0u64,
+    priv ws_backpressure: str = "",
     priv config: Map<str, std.json.Value> = Map.new(),
 }
 
@@ -296,6 +313,14 @@ priv struct RawConfigFile {
     priv queue_at_cap: bool = false,
     priv method_not_allowed: bool = false,
     priv ws_max_message: u64 = 0u64,
+    priv ws_ping_interval_ms: u64 = 0u64,
+    priv ws_pong_timeout_ms: u64 = 0u64,
+    priv ws_close_timeout_ms: u64 = 0u64,
+    priv ws_idle_timeout_ms: u64 = 0u64,
+    priv ws_max_lifetime_ms: u64 = 0u64,
+    priv ws_queue_messages: u64 = 0u64,
+    priv ws_queue_bytes: u64 = 0u64,
+    priv ws_backpressure: str = "",
     priv config: Map<str, std.json.Value> = Map.new(),
     priv profiles: Map<str, RawConfigProfile> = Map.new(),
 }
@@ -319,6 +344,25 @@ pub fn Engine.apply_config_options(mut e: Engine, opts: ConfigOptions) {
     e.server_cfg = move cfg
     if opts.method_not_allowed { e.method_not_allowed = true }
     if opts.ws_max_message > 0u64 { e.ws_max_message = opts.ws_max_message }
+    if opts.ws_ping_interval_ms > 0u64 { e.ws_ping_interval_ms = opts.ws_ping_interval_ms }
+    if opts.ws_pong_timeout_ms > 0u64 { e.ws_pong_timeout_ms = opts.ws_pong_timeout_ms }
+    if opts.ws_close_timeout_ms > 0u64 { e.ws_close_timeout_ms = opts.ws_close_timeout_ms }
+    if opts.ws_idle_timeout_ms > 0u64 { e.ws_idle_timeout_ms = opts.ws_idle_timeout_ms }
+    if opts.ws_max_lifetime_ms > 0u64 { e.ws_max_lifetime_ms = opts.ws_max_lifetime_ms }
+    if opts.ws_queue_messages > 0u64 { e.ws_queue_messages = opts.ws_queue_messages }
+    if opts.ws_queue_bytes > 0u64 { e.ws_queue_bytes = opts.ws_queue_bytes }
+    if opts.ws_backpressure.len() > 0u64 {
+        let policy_text: str = std.text.ascii_lower_str(opts.ws_backpressure.trim().clone())
+        if policy_text == "disconnect" || policy_text == "disconnect_slow_client" || policy_text == "disconnect-slow-client" {
+            e.ws_backpressure = .DisconnectSlowClient
+        } else if policy_text == "dropnewest" || policy_text == "drop_newest" || policy_text == "drop-newest" {
+            e.ws_backpressure = .DropNewest
+        } else if policy_text == "dropoldest" || policy_text == "drop_oldest" || policy_text == "drop-oldest" {
+            e.ws_backpressure = .DropOldest
+        } else if policy_text == "block" || policy_text == "blockwithtimeout" || policy_text == "block_with_timeout" || policy_text == "block-with-timeout" {
+            e.ws_backpressure = .BlockWithTimeout
+        }
+    }
     for key in opts.config.keys_view() {
         match opts.config.get_cloned(key.clone()) {
             .Some(v) => { e.cfg.insert(key.clone(), v) },
@@ -385,7 +429,9 @@ priv fn raw_profile_to_options(move raw: RawConfigProfile) -> ConfigOptions {
     let RawConfigProfile {
         max_body, max_conns, drain_ms, idle_ms, read_progress_ms, write_ms, linger_ms,
         linger_max_bytes, max_requests, max_chunked_wire, tick_ms, queue_at_cap,
-        method_not_allowed, ws_max_message, config,
+        method_not_allowed, ws_max_message, ws_ping_interval_ms, ws_pong_timeout_ms,
+        ws_close_timeout_ms, ws_idle_timeout_ms, ws_max_lifetime_ms, ws_queue_messages,
+        ws_queue_bytes, ws_backpressure, config,
     } = move raw
     ConfigOptions {
         max_body,
@@ -402,6 +448,14 @@ priv fn raw_profile_to_options(move raw: RawConfigProfile) -> ConfigOptions {
         queue_at_cap,
         method_not_allowed,
         ws_max_message,
+        ws_ping_interval_ms,
+        ws_pong_timeout_ms,
+        ws_close_timeout_ms,
+        ws_idle_timeout_ms,
+        ws_max_lifetime_ms,
+        ws_queue_messages,
+        ws_queue_bytes,
+        ws_backpressure,
         config: config_map_from_values(config),
     }
 }
@@ -410,7 +464,9 @@ priv fn apply_raw_config(mut e: Engine, move raw: RawConfigFile, profile: str) -
     let RawConfigFile {
         max_body, max_conns, drain_ms, idle_ms, read_progress_ms, write_ms, linger_ms,
         linger_max_bytes, max_requests, max_chunked_wire, tick_ms, queue_at_cap,
-        method_not_allowed, ws_max_message, config, profiles,
+        method_not_allowed, ws_max_message, ws_ping_interval_ms, ws_pong_timeout_ms,
+        ws_close_timeout_ms, ws_idle_timeout_ms, ws_max_lifetime_ms, ws_queue_messages,
+        ws_queue_bytes, ws_backpressure, config, profiles,
     } = move raw
     let base: ConfigOptions = ConfigOptions {
         max_body,
@@ -427,6 +483,14 @@ priv fn apply_raw_config(mut e: Engine, move raw: RawConfigFile, profile: str) -
         queue_at_cap,
         method_not_allowed,
         ws_max_message,
+        ws_ping_interval_ms,
+        ws_pong_timeout_ms,
+        ws_close_timeout_ms,
+        ws_idle_timeout_ms,
+        ws_max_lifetime_ms,
+        ws_queue_messages,
+        ws_queue_bytes,
+        ws_backpressure,
         config: config_map_from_values(config),
     }
     Engine.apply_config_options(mut e, base)
@@ -794,6 +858,14 @@ priv fn env_options_from_map(entries: Map<str, str>) -> ConfigOptions {
     match map_bool(entries, "VEIN_QUEUE_AT_CAP") { .Some(v) => { opts.queue_at_cap = v }, .None => {} }
     match map_bool(entries, "VEIN_METHOD_NOT_ALLOWED") { .Some(v) => { opts.method_not_allowed = v }, .None => {} }
     match map_u64(entries, "VEIN_WS_MAX_MESSAGE") { .Some(v) => { opts.ws_max_message = v }, .None => {} }
+    match map_u64(entries, "VEIN_WS_PING_INTERVAL_MS") { .Some(v) => { opts.ws_ping_interval_ms = v }, .None => {} }
+    match map_u64(entries, "VEIN_WS_PONG_TIMEOUT_MS") { .Some(v) => { opts.ws_pong_timeout_ms = v }, .None => {} }
+    match map_u64(entries, "VEIN_WS_CLOSE_TIMEOUT_MS") { .Some(v) => { opts.ws_close_timeout_ms = v }, .None => {} }
+    match map_u64(entries, "VEIN_WS_IDLE_TIMEOUT_MS") { .Some(v) => { opts.ws_idle_timeout_ms = v }, .None => {} }
+    match map_u64(entries, "VEIN_WS_MAX_LIFETIME_MS") { .Some(v) => { opts.ws_max_lifetime_ms = v }, .None => {} }
+    match map_u64(entries, "VEIN_WS_QUEUE_MESSAGES") { .Some(v) => { opts.ws_queue_messages = v }, .None => {} }
+    match map_u64(entries, "VEIN_WS_QUEUE_BYTES") { .Some(v) => { opts.ws_queue_bytes = v }, .None => {} }
+    match entries.get_cloned("VEIN_WS_BACKPRESSURE") { .Some(v) => { opts.ws_backpressure = v }, .None => {} }
     opts
 }
 
@@ -828,7 +900,10 @@ priv fn env_bool(name: str) -> Option<bool> needs { std.sys.Env } {
 /// `VEIN_MAX_BODY`, `VEIN_MAX_CONNS`, `VEIN_DRAIN_MS`, `VEIN_IDLE_MS`,
 /// `VEIN_READ_PROGRESS_MS`, `VEIN_WRITE_MS`, `VEIN_LINGER_MS`, `VEIN_LINGER_MAX_BYTES`,
 /// `VEIN_MAX_REQUESTS`, `VEIN_MAX_CHUNKED_WIRE`, `VEIN_TICK_MS`, `VEIN_QUEUE_AT_CAP`,
-/// `VEIN_METHOD_NOT_ALLOWED`, `VEIN_WS_MAX_MESSAGE`. Unset/malformed variables are ignored.
+/// `VEIN_METHOD_NOT_ALLOWED`, `VEIN_WS_MAX_MESSAGE`, `VEIN_WS_PING_INTERVAL_MS`,
+/// `VEIN_WS_PONG_TIMEOUT_MS`, `VEIN_WS_CLOSE_TIMEOUT_MS`, `VEIN_WS_IDLE_TIMEOUT_MS`,
+/// `VEIN_WS_MAX_LIFETIME_MS`, `VEIN_WS_QUEUE_MESSAGES`, `VEIN_WS_QUEUE_BYTES`,
+/// `VEIN_WS_BACKPRESSURE`. Unset/malformed variables are ignored.
 /// Precedence: apply config files first, then call this to let the process environment win.
 pub fn Engine.apply_env_config(mut e: Engine) needs { std.sys.Env } {
     let opts: ConfigOptions = ConfigOptions {}
@@ -846,6 +921,17 @@ pub fn Engine.apply_env_config(mut e: Engine) needs { std.sys.Env } {
     match env_bool("VEIN_QUEUE_AT_CAP") { .Some(v) => { opts.queue_at_cap = v }, .None => {} }
     match env_bool("VEIN_METHOD_NOT_ALLOWED") { .Some(v) => { opts.method_not_allowed = v }, .None => {} }
     match env_u64("VEIN_WS_MAX_MESSAGE") { .Some(v) => { opts.ws_max_message = v }, .None => {} }
+    match env_u64("VEIN_WS_PING_INTERVAL_MS") { .Some(v) => { opts.ws_ping_interval_ms = v }, .None => {} }
+    match env_u64("VEIN_WS_PONG_TIMEOUT_MS") { .Some(v) => { opts.ws_pong_timeout_ms = v }, .None => {} }
+    match env_u64("VEIN_WS_CLOSE_TIMEOUT_MS") { .Some(v) => { opts.ws_close_timeout_ms = v }, .None => {} }
+    match env_u64("VEIN_WS_IDLE_TIMEOUT_MS") { .Some(v) => { opts.ws_idle_timeout_ms = v }, .None => {} }
+    match env_u64("VEIN_WS_MAX_LIFETIME_MS") { .Some(v) => { opts.ws_max_lifetime_ms = v }, .None => {} }
+    match env_u64("VEIN_WS_QUEUE_MESSAGES") { .Some(v) => { opts.ws_queue_messages = v }, .None => {} }
+    match env_u64("VEIN_WS_QUEUE_BYTES") { .Some(v) => { opts.ws_queue_bytes = v }, .None => {} }
+    match std.sys.Env.var("VEIN_WS_BACKPRESSURE") {
+        .Some(v) => { opts.ws_backpressure = v },
+        .None => {},
+    }
     Engine.apply_config_options(mut e, opts)
 }
 

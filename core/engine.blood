@@ -147,6 +147,10 @@ pub struct Engine {
     priv ws_queue_messages: u64 = 256u64,
     priv ws_queue_bytes: u64 = 1_048_576u64,
     priv ws_backpressure: vein.ws.BackpressurePolicy = .DisconnectSlowClient,
+    /// Optional request header whose value names a recovery session for WebSocket routes.
+    priv ws_session_header: str = "",
+    /// Shared Hub backing route WebSocket sessions (rooms, topics, presence, recovery, federation).
+    priv ws_hub: vein.ws.Hub = vein.ws.Hub.new(),
     /// Whether automatic `OPTIONS` responses list allowed methods for a path.
     priv auto_options: bool = false,
     /// Custom template filters registered with `Engine.template_filter`.
@@ -209,6 +213,8 @@ pub fn Engine.new() -> Engine {
         ws_queue_messages: 256u64,
         ws_queue_bytes: 1_048_576u64,
         ws_backpressure: .DisconnectSlowClient,
+        ws_session_header: "",
+        ws_hub: vein.ws.Hub.new(),
         auto_options: false,
         template_filters: [],
         openapi_servers: [],
@@ -279,6 +285,8 @@ pub fn Engine.share(e: Engine) -> Engine {
         ws_queue_messages: e.ws_queue_messages,
         ws_queue_bytes: e.ws_queue_bytes,
         ws_backpressure: e.ws_backpressure,
+        ws_session_header: e.ws_session_header.clone(),
+        ws_hub: vein.ws.Hub.share(e.ws_hub),
         auto_options: e.auto_options,
         template_filters: e.template_filters.clone(),
         openapi_servers: e.openapi_servers.clone(),
@@ -433,6 +441,19 @@ pub fn Engine.set_websocket_backpressure(mut e: Engine, max_messages: u64, max_b
     e.ws_queue_messages = max_messages
     e.ws_queue_bytes = max_bytes
     e.ws_backpressure = policy
+}
+
+/// Names a request header whose value selects a recovery session key for `Engine.websocket`
+/// upgrades (empty disables sessions, the default). Sessions restore rooms/topics/presence and
+/// replay unacknowledged pending frames on reconnect.
+pub fn Engine.set_websocket_session_header(mut e: Engine, header_name: str) {
+    e.ws_session_header = header_name.clone()
+}
+
+/// Returns a shared handle to the engine's WebSocket route `Hub` (rooms, pub/sub, presence,
+/// recovery sessions, federation/ClusterNode). Release with `vein.ws.Hub.release(handle)`.
+pub fn Engine.websocket_hub(e: Engine) -> vein.ws.Hub {
+    vein.ws.Hub.share(e.ws_hub)
 }
 
 /// Whether `set_handle_method_not_allowed(true)` is currently enabled.

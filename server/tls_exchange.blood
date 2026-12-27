@@ -1,0 +1,700 @@
+/// TLS 1.3 termination for full `VeinExchange` routes (HTTP, SSE and WebSocket upgrades). A
+/// non-blocking `tls.io` front decrypts accepted connections and proxies the plaintext stream to
+/// an internal loopback HTTP exchange server sharing the same engine (routes, store and WebSocket
+/// `Hub`), so `Engine.websocket` upgrades work over TLS exactly like cleartext routes.
+namespace vein
+
+priv enum ProxyTls {
+    Empty,
+    Handshake { hs: tls.io.Handshake },
+    Open { stream: tls.io.Stream },
+}
+
+priv struct ProxyMeta {
+    client_fd_raw: i32 = 0i32,
+    backend_fd_raw: i32 = 0i32,
+    to_backend: std.bytes.Bytes = std.bytes.Bytes.new(),
+    to_backend_off: u64 = 0u64,
+    to_tls: std.bytes.Bytes = std.bytes.Bytes.new(),
+    client_wants_write: bool = false,
+    backend_wants_write: bool = false,
+    deadline_ms: u64 = 0u64,
+    backend_eof: bool = false,
+}
+
+fn tx_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn tx_seed(key: u64, now_ms: u64) -> [u8; 32] needs { std.sys.Random } {
+    let seed: [u8; 32] = [0u8; 32]
+    let res: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(32u64)
+    match res {
+        .Ok(bytes) => {
+            let i: u64 = 0u64
+            while i < 32u64 && i < bytes.len() {
+                seed[i] = bytes[i]
+                i += 1u64
+            }
+        },
+        .Err(_) => {
+            let i: u64 = 0u64
+            while i < 32u64 {
+                seed[i] = ((key >> ((i % 8u64) * 8u64)) ^ (now_ms >> ((i % 8u64) * 4u64)) ^ i).to_u8()
+                i += 1u64
+            }
+        },
+    }
+    seed
+}
+
+fn tx_close_raw(raw: i32) needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn proxy_tls_drop(move p: ProxyTls) needs { std.sys.Net } {
+    match move p {
+        .Empty => (),
+        .Handshake { hs } => tls.io.Handshake.close(move hs),
+        .Open { stream } => {
+            let sh: tls.io.Shutdown = tls.io.Stream.shutdown_write(move stream)
+            let _ = tls.io.Shutdown.close(move sh)
+        },
+    }
+}
+
+fn proxy_tls_wants_write(p: ProxyTls) -> bool {
+    match p {
+        .Empty => false,
+        .Handshake { hs } => tls.io.Handshake.wants_write(hs),
+        .Open { stream } => tls.io.Stream.wants_write(stream),
+    }
+}
+
+fn proxy_tls_read(move peer: ProxyTls, mut out: std.bytes.Bytes) -> (ProxyTls, bool) needs { std.sys.Net } {
+    match move peer {
+        .Open { stream } => {
+            let result: (ProxyTls, bool) = loop (cur: tls.io.Stream = stream) {
+                let pair: (tls.io.Stream, tls.io.Flow) = tls.io.Stream.read(move cur, mut out)
+                let (next, flow) = pair
+                match flow {
+                    .Moved { .. } => continue(next),
+                    .Blocked => break (ProxyTls.Open { stream: next }, true),
+                    .Ended | .Failed { .. } => {
+                        tls.io.Stream.close(move next)
+                        break (ProxyTls.Empty, false)
+                    },
+                }
+            }
+            result
+        },
+        .Empty => (ProxyTls.Empty, false),
+        .Handshake { hs } => {
+            tls.io.Handshake.close(move hs)
+            (ProxyTls.Empty, false)
+        },
+    }
+}
+
+fn proxy_tls_write(move peer: ProxyTls, mut data: std.bytes.Bytes) -> (ProxyTls, bool) needs { std.sys.Net } {
+    match move peer {
+        .Open { stream } => {
+            let result: (ProxyTls, bool) = loop (cur: tls.io.Stream = stream) {
+                if data.len() == 0u64 {
+                    let flushed: tls.io.Flush = tls.io.Stream.flush(mut cur)
+                    match flushed {
+                        .Done | .Pending => break (ProxyTls.Open { stream: cur }, true),
+                        .Failed { .. } => {
+                            tls.io.Stream.close(move cur)
+                            break (ProxyTls.Empty, false)
+                        },
+                    }
+                }
+                let pair: (tls.io.Stream, tls.io.Flow) = tls.io.Stream.write(move cur, data.view_of())
+                let (next, flow) = pair
+                match flow {
+                    .Moved { n } => {
+                        if n > 0u64 {
+                            if n >= data.len() { data.clear() } else { data.consume(n) }
+                        }
+                        continue(next)
+                    },
+                    .Blocked => break (ProxyTls.Open { stream: next }, true),
+                    .Ended | .Failed { .. } => {
+                        tls.io.Stream.close(move next)
+                        break (ProxyTls.Empty, false)
+                    },
+                }
+            }
+            result
+        },
+        .Empty => (ProxyTls.Empty, false),
+        .Handshake { hs } => {
+            tls.io.Handshake.close(move hs)
+            (ProxyTls.Empty, false)
+        },
+    }
+}
+
+/// Sends pending decrypted bytes to the backend loopback socket.
+fn proxy_flush_backend(mut meta: ProxyMeta) -> bool needs { std.sys.Net } {
+    loop {
+        if meta.to_backend_off >= meta.to_backend.len() {
+            if meta.to_backend.len() > 0u64 { meta.to_backend.clear() }
+            meta.to_backend_off = 0u64
+            return true
+        }
+        let fd: std.os.Fd = std.os.from_raw(meta.backend_fd_raw)
+        let off: u64 = meta.to_backend_off
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, meta.to_backend, off)
+        let _ = std.os.into_raw(move fd)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                meta.to_backend_off += n
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock { break }
+                return false
+            },
+        }
+    }
+    true
+}
+
+/// Reads available plaintext from the backend loopback socket into `to_tls`. Returns false on a
+/// fatal socket error; EOF sets `backend_eof`.
+fn proxy_read_backend(mut meta: ProxyMeta) -> bool needs { std.sys.Net } {
+    loop {
+        let fd: std.os.Fd = std.os.from_raw(meta.backend_fd_raw)
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut meta.to_tls, 65_536u64)
+        let _ = std.os.into_raw(move fd)
+        match res {
+            .Ok(0) => {
+                meta.backend_eof = true
+                break
+            },
+            .Ok(_) => {},
+            .Err(err) => {
+                if err.kind is .WouldBlock { break }
+                return false
+            },
+        }
+    }
+    true
+}
+
+/// Drives one proxy connection turn. Returns `(peer, alive)`; when `alive` is false the peer has
+/// already been closed and the caller retires the slot/backend fd.
+priv fn proxy_step(move peer: ProxyTls, mut meta: ProxyMeta, readable: bool, writable: bool, failed: bool, now_ms: u64) -> (ProxyTls, bool) needs { std.sys.Net } {
+    if failed {
+        proxy_tls_drop(move peer)
+        return (ProxyTls.Empty, false)
+    }
+    let current: ProxyTls = match move peer {
+        .Empty => return (ProxyTls.Empty, false),
+        .Open { stream } => ProxyTls.Open { stream },
+        .Handshake { hs } => {
+            if meta.deadline_ms > 0u64 && now_ms >= meta.deadline_ms {
+                tls.io.Handshake.close(move hs)
+                return (ProxyTls.Empty, false)
+            }
+            if !readable && !writable {
+                return (ProxyTls.Handshake { hs: hs }, true)
+            }
+            let adv: Result<tls.io.Drive, tls.Error> = try {
+                Result.Ok(tls.io.Handshake.advance(move hs)?)
+            } catch { err => Result.Err(err) }
+            match adv {
+                .Ok(drive) => match drive {
+                    .Waiting { hs: hs2 } => return (ProxyTls.Handshake { hs: hs2 }, true),
+                    .Open { stream } => ProxyTls.Open { stream },
+                },
+                .Err(_) => return (ProxyTls.Empty, false),
+            }
+        },
+    }
+    let peer_open = current
+    let read_res: (ProxyTls, bool) = proxy_tls_read(move peer_open, mut meta.to_backend)
+    let (peer_after_read, alive) = read_res
+    if !alive {
+        proxy_tls_drop(move peer_after_read)
+        return (ProxyTls.Empty, false)
+    }
+    if !proxy_flush_backend(mut meta) {
+        proxy_tls_drop(move peer_after_read)
+        return (ProxyTls.Empty, false)
+    }
+    let write_res: (ProxyTls, bool) = proxy_tls_write(move peer_after_read, mut meta.to_tls)
+    let (peer_after_write, wrote) = write_res
+    if !wrote {
+        proxy_tls_drop(move peer_after_write)
+        return (ProxyTls.Empty, false)
+    }
+    if meta.backend_eof && meta.to_tls.len() == 0u64 {
+        proxy_tls_drop(move peer_after_write)
+        return (ProxyTls.Empty, false)
+    }
+    (peer_after_write, true)
+}
+
+fn proxy_interest(want_write: bool) -> std.sys.Interest {
+    if want_write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+}
+
+fn proxy_refresh(mut poller: std.sys.Poller, idx: u64, peer: ProxyTls, mut meta: ProxyMeta) needs { std.sys.Poll } {
+    let id: u64 = idx + 1u64
+    let client_tok: u64 = id * 2u64
+    let backend_tok: u64 = client_tok + 1u64
+    let want_client: bool = proxy_tls_wants_write(peer) || meta.to_tls.len() > 0u64
+    if want_client != meta.client_wants_write {
+        match try std.sys.Poll.modify(mut poller, meta.client_fd_raw, std.sys.Token { raw: client_tok }, proxy_interest(want_client)) {
+            .Ok(_) => { meta.client_wants_write = want_client },
+            .Err(_) => {},
+        }
+    }
+    let want_backend: bool = meta.to_backend_off < meta.to_backend.len()
+    if want_backend != meta.backend_wants_write {
+        match try std.sys.Poll.modify(mut poller, meta.backend_fd_raw, std.sys.Token { raw: backend_tok }, proxy_interest(want_backend)) {
+            .Ok(_) => { meta.backend_wants_write = want_backend },
+            .Err(_) => {},
+        }
+    }
+}
+
+fn proxy_insert(
+    mut poller: std.sys.Poller,
+    mut peers: Vec<ProxyTls>,
+    mut meta: Vec<Option<ProxyMeta>>,
+    mut free: Vec<u64>,
+    move peer: ProxyTls,
+    move m: ProxyMeta,
+) -> u64 needs { std.sys.Net } {
+    let popped: Option<u64> = match try free.pop() {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+    match popped {
+        .Some(idx) => {
+            let old: ProxyTls = std.mem.replace<ProxyTls>(mut peers[idx], move peer)
+            proxy_tls_drop(move old)
+            meta[idx] = Option.Some(m)
+            idx
+        },
+        .None => {
+            let idx: u64 = peers.len_linear()
+            peers.push(move peer)
+            meta.push(Option.Some(m))
+            idx
+        },
+    }
+}
+
+fn proxy_cleanup(
+    mut poller: std.sys.Poller,
+    mut peers: Vec<ProxyTls>,
+    mut meta: Vec<Option<ProxyMeta>>,
+    idx: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let peer: ProxyTls = std.mem.replace<ProxyTls>(mut peers[idx], ProxyTls.Empty)
+    let meta_opt: Option<ProxyMeta> = std.mem.take(mut meta[idx])
+    match meta_opt {
+        .Some(m) => {
+            match try std.sys.Poll.deregister(mut poller, m.client_fd_raw) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            match try std.sys.Poll.deregister(mut poller, m.backend_fd_raw) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            tx_close_raw(m.backend_fd_raw)
+        },
+        .None => {},
+    }
+    proxy_tls_drop(move peer)
+}
+
+fn proxy_close_peer_stream(mut poller: std.sys.Poller, mut peers: Vec<ProxyTls>, mut meta: Vec<Option<ProxyMeta>>, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+    proxy_cleanup(mut poller, mut peers, mut meta, idx)
+}
+
+fn proxy_accept(
+    mut poller: std.sys.Poller,
+    listener_raw: i32,
+    server: tls.TlsServer,
+    backend_port: u16,
+    mut peers: Vec<ProxyTls>,
+    mut meta: Vec<Option<ProxyMeta>>,
+    mut free: Vec<u64>,
+    now_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    loop {
+        let lfd: std.os.Fd = std.os.from_raw(listener_raw)
+        let accept_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(lfd)
+        let _ = std.os.into_raw(move lfd)
+        let client_fd: std.os.Fd = match accept_res {
+            .Ok(fd) => fd,
+            .Err(err) => {
+                if err.kind is .WouldBlock { break }
+                break
+            },
+        }
+        match try std.sys.Net.set_nonblocking(client_fd, true) {
+            .Ok(_) => {},
+            .Err(_) => {
+                std.sys.Net.close_quiet(move client_fd)
+                continue
+            },
+        }
+        let client_raw: i32 = client_fd.borrow().raw_fd()
+        // Connect to the internal cleartext exchange server on loopback.
+        let baddr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2_130_706_433u32), backend_port)
+        let bres: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(baddr, Option.None)
+        let backend_fd: std.os.Fd = match bres {
+            .Ok(fd) => fd,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move client_fd)
+                continue
+            },
+        }
+        match try std.sys.Net.set_nonblocking(backend_fd, true) {
+            .Ok(_) => {},
+            .Err(_) => {
+                std.sys.Net.close_quiet(move backend_fd)
+                std.sys.Net.close_quiet(move client_fd)
+                continue
+            },
+        }
+        let backend_raw: i32 = std.os.into_raw(move backend_fd)
+        let idx: u64 = peers.len_linear()
+        let id: u64 = idx + 1u64
+        let client_tok: u64 = id * 2u64
+        let backend_tok: u64 = client_tok + 1u64
+        let seed: [u8; 32] = tx_seed(id, now_ms)
+        let hs: tls.io.Handshake = tls.io.Handshake.server_manual(server, move client_fd, seed)
+        match try std.sys.Poll.register(mut poller, client_raw, std.sys.Token { raw: client_tok }, std.sys.Interest.of(.Readable)) {
+            .Ok(_) => {},
+            .Err(_) => {
+                tls.io.Handshake.close(move hs)
+                tx_close_raw(backend_raw)
+                continue
+            },
+        }
+        match try std.sys.Poll.register(mut poller, backend_raw, std.sys.Token { raw: backend_tok }, std.sys.Interest.of(.Readable)) {
+            .Ok(_) => {},
+            .Err(_) => {
+                match try std.sys.Poll.deregister(mut poller, client_raw) {
+                    .Ok(_) => {},
+                    .Err(_) => {},
+                }
+                tls.io.Handshake.close(move hs)
+                tx_close_raw(backend_raw)
+                continue
+            },
+        }
+        let m: ProxyMeta = ProxyMeta {
+            client_fd_raw: client_raw,
+            backend_fd_raw: backend_raw,
+            to_backend: std.bytes.Bytes.new(),
+            to_backend_off: 0u64,
+            to_tls: std.bytes.Bytes.new(),
+            client_wants_write: false,
+            backend_wants_write: false,
+            deadline_ms: now_ms + 10_000u64,
+            backend_eof: false,
+        }
+        let peer: ProxyTls = ProxyTls.Handshake { hs: hs }
+        // Slot index must be stable for token mapping; reuse free slots only when sizes match.
+        let _ = proxy_insert(mut poller, mut peers, mut meta, mut free, move peer, move m)
+    }
+}
+
+priv fn run_exchange_tls_loop(
+    move e: Engine,
+    addr: str,
+    move server: tls.TlsServer,
+    on_tick: |u64| -> http.TickAction,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    defer tls.TlsServer.close(move server)
+    let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
+    let bind_any: bool = false
+    let port: u16 = 0u16
+    match parsed {
+        .Ok(v) => {
+            bind_any = v.0
+            port = v.1
+        },
+        .Err(err) => {
+            drop_engine(move e)
+            fail err
+        },
+    }
+    let s_fail: Option<SentinelFailure> = e.check_sentinels()
+    if s_fail is .Some(sf) {
+        let s_name: str = sf.name.clone()
+        let s_msg: str = sf.message.clone()
+        drop_engine(move e)
+        fail Error.SentinelFailed { name: s_name, message: s_msg }
+    }
+    let options: http.ServeOptions = serve_options(e, bind_any)
+    let pipe_cfg: http.PipeConfig = match e.pipe_config {
+        .Some(c) => c,
+        .None => default_proxy_pipe_config(),
+    }
+    let stop: Shutdown = e.shutdown_handle()
+    defer Shutdown.release(move stop)
+    let outcome: Result<(), Error> = provide { VeinExchange(move e), http.WorkerLane.None, http.DnsLookup, http.PipeLane.Live(pipe_cfg) } {
+        let router_res: Result<http.Router, http.RouteConflict> = try http.compile_exchange()
+        let router: http.Router = match router_res {
+            .Ok(r) => r,
+            .Err(err) => {
+                Shutdown.request(stop)
+                fail Error.RouteConflict {}
+            },
+        }
+        // Internal cleartext exchange listener on loopback.
+        let internal_listener_res: Result<std.os.Fd, std.sys.IoError> = try http.listen_on(2_130_706_433u32, 0u16)
+        let internal_listener: std.os.Fd = match internal_listener_res {
+            .Ok(fd) => fd,
+            .Err(_) => {
+                Shutdown.request(stop)
+                fail Error.ServeFailed {}
+            },
+        }
+        defer std.sys.Net.close_quiet(move internal_listener)
+        let backend_port: u16 = match try std.sys.Net.local_port(internal_listener) {
+            .Ok(p) => p,
+            .Err(_) => {
+                Shutdown.request(stop)
+                fail Error.ServeFailed {}
+            },
+        }
+        let lraw: i32 = internal_listener.borrow().raw_fd()
+        let max_conns: u64 = if options.max_conns == 0u64 { 1024u64 } else { options.max_conns }
+        let session: http.ExchangeSession = http.ExchangeSession.new()
+        defer session.close()
+        std.sys.Net.set_nonblocking(internal_listener, true) ?? ()
+        let r_res: Result<http.Reactor, std.sys.IoError> = try http.Reactor.open(options.config, lraw, max_conns)
+        let r: http.Reactor = match r_res {
+            .Ok(v) => v,
+            .Err(_) => fail Error.ServeFailed {},
+        }
+        let transport: http.SocketTransport = http.SocketTransport { listener: lraw }
+        let rid: u64 = r.id()
+        defer r.close_sockets(transport)
+        defer r.release_pipe_lane()
+        let waker_res: Result<std.sys.Waker, std.sys.IoError> = try r.waker()
+        let waker: std.sys.Waker = match waker_res {
+            .Ok(v) => v,
+            .Err(_) => fail Error.ServeFailed {},
+        }
+        let claimed: bool = http.SseHub.claim_reactor(rid, http.OffloadWake.from_waker(move waker))
+        let _ = claimed
+        defer http.SseHub.release_reactor(rid)
+        let worker_claimed: bool = false
+        if http.WorkerLane.is_active() {
+            let worker_waker_res: Result<std.sys.Waker, std.sys.IoError> = try r.waker()
+            let worker_waker: std.sys.Waker = match worker_waker_res {
+                .Ok(v) => v,
+                .Err(_) => fail Error.ServeFailed {},
+            }
+            worker_claimed = http.WorkerLane.claim_reactor(rid, http.OffloadWake.from_waker(move worker_waker))
+        }
+        defer { if worker_claimed { http.WorkerLane.release_reactor(rid) } }
+        let date_cache: http.DateCache = http.DateCache.new()
+        let ws_poll_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+        let ws_poll: std.sys.Poller = match ws_poll_res {
+            .Ok(v) => v,
+            .Err(_) => fail Error.ServeFailed {},
+        }
+        defer close_poller_quiet(mut ws_poll)
+        let ws_live: Map<u64, WsLive> = Map.new()
+        let ws_events: Vec<std.sys.PollEvent> = []
+        let ws_hub: vein.ws.Hub = WsControl.hub_handle()
+        defer vein.ws.Hub.release(move ws_hub)
+        // External TLS front listener and its proxy poller.
+        let ext_res: Result<std.os.Fd, std.sys.IoError> = try http.listen_on(options.addr, port)
+        let ext_listener: std.os.Fd = match ext_res {
+            .Ok(fd) => fd,
+            .Err(_) => {
+                Shutdown.request(stop)
+                fail Error.ServeFailed {}
+            },
+        }
+        defer std.sys.Net.close_quiet(move ext_listener)
+        std.sys.Net.set_nonblocking(ext_listener, true) ?? ()
+        let ext_raw: i32 = ext_listener.borrow().raw_fd()
+        let tls_poll_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+        let tls_poll: std.sys.Poller = match tls_poll_res {
+            .Ok(v) => v,
+            .Err(_) => fail Error.ServeFailed {},
+        }
+        defer close_poller_quiet(mut tls_poll)
+        match try std.sys.Poll.register(mut tls_poll, ext_raw, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable)) {
+            .Ok(_) => {},
+            .Err(_) => {
+                Shutdown.request(stop)
+                fail Error.ServeFailed {}
+            },
+        }
+        let peers: Vec<ProxyTls> = Vec.new_linear<ProxyTls>()
+        let meta: Vec<Option<ProxyMeta>> = Vec.new()
+        let free: Vec<u64> = Vec.new()
+        let eff_tick: Option<u64> = normalize_tick_ms(options.tick_ms)
+        let next_tick_ms: u64 = first_tick_at(eff_tick, std.sys.Clock.now() / 1_000_000u64)
+        let stopping: bool = false
+        let draining_until: u64 = 0u64
+        let stop_loop: bool = false
+        while !stop_loop {
+            if std.tasks.scope_cancelled() {
+                stop_loop = true
+                break
+            }
+            let before_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+            let proxy_events: Vec<std.sys.PollEvent> = []
+            match try std.sys.Poll.wait(mut tls_poll, mut proxy_events, Option.Some(5_000_000u64)) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            // --- pump TLS/plaintext proxy sockets ---
+            for i in 0..proxy_events.len() {
+                let ev: std.sys.PollEvent = proxy_events[i]
+                let tok: u64 = ev.token.raw
+                if tok == 0u64 {
+                    proxy_accept(mut tls_poll, ext_raw, server, backend_port, mut peers, mut meta, mut free, before_ms)
+                } else {
+                    let idx: u64 = (tok / 2u64) - 1u64
+                    let side: u64 = tok % 2u64
+                    if idx >= peers.len_linear() { continue }
+                    let old: ProxyTls = std.mem.replace<ProxyTls>(mut peers[idx], ProxyTls.Empty)
+                    let meta_opt: Option<ProxyMeta> = std.mem.take(mut meta[idx])
+                    let .Some(m) = meta_opt else {
+                        proxy_tls_drop(move old)
+                        continue
+                    }
+                    let m_mut = m
+                    let alive_io: bool = true
+                    if side == 1u64 {
+                        if ev.readable {
+                            if !proxy_read_backend(mut m_mut) { alive_io = false }
+                        }
+                        if alive_io && !proxy_flush_backend(mut m_mut) { alive_io = false }
+                    }
+                    if !alive_io {
+                        proxy_tls_drop(move old)
+                        match try std.sys.Poll.deregister(mut tls_poll, m_mut.client_fd_raw) {
+                            .Ok(_) => {},
+                            .Err(_) => {},
+                        }
+                        match try std.sys.Poll.deregister(mut tls_poll, m_mut.backend_fd_raw) {
+                            .Ok(_) => {},
+                            .Err(_) => {},
+                        }
+                        tx_close_raw(m_mut.backend_fd_raw)
+                        meta[idx] = Option.None
+                        continue
+                    }
+                    let step_res: (ProxyTls, bool) = proxy_step(move old, mut m_mut, side == 0u64 && ev.readable, side == 0u64 && ev.writable, ev.error, before_ms)
+                    let (next_peer, alive) = step_res
+                    if !alive {
+                        proxy_tls_drop(move next_peer)
+                        match try std.sys.Poll.deregister(mut tls_poll, m_mut.client_fd_raw) {
+                            .Ok(_) => {},
+                            .Err(_) => {},
+                        }
+                        match try std.sys.Poll.deregister(mut tls_poll, m_mut.backend_fd_raw) {
+                            .Ok(_) => {},
+                            .Err(_) => {},
+                        }
+                        tx_close_raw(m_mut.backend_fd_raw)
+                        meta[idx] = Option.None
+                        continue
+                    }
+                    proxy_refresh(mut tls_poll, idx, next_peer, mut m_mut)
+                    let prev: ProxyTls = std.mem.replace<ProxyTls>(mut peers[idx], move next_peer)
+                    proxy_tls_drop(move prev)
+                    meta[idx] = Option.Some(m_mut)
+                }
+            }
+            // --- non-blocking HTTP/SSE/WebSocket exchange turn on the internal listener ---
+            match try r.wait_until(before_ms, Option.Some { value: 0u64 }) {
+                .Ok(_) => {},
+                .Err(_) => { stop_loop = true },
+            }
+            if stop_loop { break }
+            let cur: http.Now = date_cache.now()
+            if !r.is_draining() {
+                if stopping || Shutdown.is_requested(stop) || std.tasks.scope_cancelled() {
+                    stopping = true
+                    if http.WorkerLane.in_flight() == 0u64 {
+                        r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+                        draining_until = sat_add_ms(cur.ms, options.drain_ms)
+                    }
+                } else {
+                    let _cron_fired: u64 = CronControl.tick(cur.ms)
+                    match tick_due(eff_tick, cur.ms, next_tick_ms) {
+                        .Some(ms) => match on_tick(ms) {
+                            .Stop => {
+                                stopping = true
+                                Shutdown.request(stop)
+                                if http.WorkerLane.in_flight() == 0u64 {
+                                    r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+                                    draining_until = sat_add_ms(cur.ms, options.drain_ms)
+                                }
+                            },
+                            .Continue => next_tick_ms = next_tick_after(eff_tick, cur.ms, next_tick_ms),
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            match try exchange_turn(mut r, transport, router, session, cur, mut ws_poll, mut ws_live, mut ws_events, ws_hub, r.is_draining(), draining_until) {
+                .Ok(_) => {},
+                .Err(_) => { stop_loop = true },
+            }
+            if stop_loop { break }
+            if stopping && !r.is_draining() && http.WorkerLane.in_flight() == 0u64 {
+                r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+                draining_until = sat_add_ms(cur.ms, options.drain_ms)
+            }
+            if r.is_drained() && ws_live.len() == 0u64 { break }
+            if std.tasks.scope_cancelled() && !r.is_draining() && ws_live.len() == 0u64 {
+                // Cancellation still shuts the internal server down cleanly.
+                r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+                stop_loop = true
+            }
+        }
+        // Clean up TLS proxy slots and backend sockets.
+        let n_slots: u64 = peers.len_linear()
+        for i in 0..n_slots {
+            proxy_cleanup(mut tls_poll, mut peers, mut meta, i)
+        }
+        for p in move peers {
+            proxy_tls_drop(move p)
+        }
+        match try std.sys.Poll.deregister(mut tls_poll, ext_raw) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        Result.Ok(())
+    }
+    match outcome {
+        .Ok(_) => {},
+        .Err(err) => fail err,
+    }
+}
+
+/// Serves the engine over TLS 1.3, including HTTP, SSE and WebSocket upgrades, by terminating TLS
+/// in a non-blocking `tls.io` front proxy and forwarding plaintext to an internal loopback exchange
+/// server sharing the same engine. Stops when the task scope is cancelled or `Shutdown` is
+/// requested. `pkg/tls` is pre-alpha and unaudited.
+pub fn Engine.run_exchange_tls(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    run_exchange_tls_loop(move e, addr, move server, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+}
+
+/// Top-level form of `Engine.run_exchange_tls`.
+pub fn run_exchange_tls(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    e.run_exchange_tls(addr, move server)?
+}

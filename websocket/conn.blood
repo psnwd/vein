@@ -63,6 +63,11 @@ pub struct WsConn {
     priv key: u64 = 0u64,
     /// Topics this session receives broadcasts for (`WsConn.subscribe`).
     priv subscriptions: Vec<str> = [],
+    /// Borrowed route Hub state and mirror connection id (None/0 in mock handlers).
+    priv hub_state: Option<view std.sync.Shared<std.sync.Mutex<vein.ws.HubState>>> = Option.None,
+    priv hub_id: u64 = 0u64,
+    /// Recovery session key selected for this route session ("" when sessions are disabled).
+    priv session_key: str = "",
 }
 
 /// One upgraded WebSocket connection handed from `VeinExchange.on_upgrade` to the poll loop
@@ -74,6 +79,8 @@ pub struct WsJob {
     pub buffered: std.bytes.Bytes,
     pub max_message: u64 = 1_048_576u64,
     pub deflate: bool = false,
+    /// Mirror Hub connection id for route Hub features (`0` in legacy driver unit tests).
+    pub hub_id: u64 = 0u64,
     /// Connection engine settings for this session (`Engine.set_websocket_*`).
     pub ping_interval_ms: u64 = 0u64,
     pub pong_timeout_ms: u64 = 0u64,
@@ -118,6 +125,8 @@ priv struct WsOpenInfo {
     priv path_str: str = "",
     priv pattern: str = "",
     priv deflate: bool = false,
+    priv hub_id: u64 = 0u64,
+    priv session_key: str = "",
 }
 
 // ---------------------------------------------------------------------------
@@ -274,6 +283,125 @@ pub fn WsConn.broadcast(ws: WsConn, topic: str, text: str) {
     })
 }
 
+/// Hub mirror connection id for this route session (`0` when no Hub is attached).
+pub fn WsConn.hub_connection_id(ws: WsConn) -> u64 { ws.hub_id }
+
+/// Recovery session key selected for this route session (`""` when none).
+pub fn WsConn.session_key(ws: WsConn) -> str { ws.session_key.clone() }
+
+/// Joins a `vein.ws.Hub` room for this route session.
+pub fn WsConn.hub_join_room(ws: WsConn, room: str) -> bool {
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_join_room(state, ws.hub_id, room),
+        .None => false,
+    }
+}
+
+pub fn WsConn.hub_leave_room(ws: WsConn, room: str) -> bool {
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_leave_room(state, ws.hub_id, room),
+        .None => false,
+    }
+}
+
+/// Subscribes this route session to a Hub pub/sub `topic`.
+pub fn WsConn.hub_subscribe_topic(ws: WsConn, topic: str) -> bool {
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_subscribe(state, ws.hub_id, topic),
+        .None => false,
+    }
+}
+
+pub fn WsConn.hub_unsubscribe_topic(ws: WsConn, topic: str) -> bool {
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_unsubscribe(state, ws.hub_id, topic),
+        .None => false,
+    }
+}
+
+/// Publishes `text` to a Hub pub/sub topic.
+pub fn WsConn.hub_publish_text(ws: WsConn, topic: str, text: str) -> vein.ws.PublishReport {
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_publish_text(state, topic, text, 0u64),
+        .None => vein.ws.PublishReport {},
+    }
+}
+
+/// Publishes binary `data` to a Hub pub/sub topic.
+pub fn WsConn.hub_publish_binary(ws: WsConn, topic: str, data: [u8]) -> vein.ws.PublishReport {
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_publish_binary(state, topic, data, 0u64),
+        .None => vein.ws.PublishReport {},
+    }
+}
+
+/// Broadcasts `text` to every route/engine connection in Hub room `room`.
+pub fn WsConn.hub_broadcast_room(ws: WsConn, room: str, text: str) -> vein.ws.BroadcastReport {
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_broadcast_room(state, room, text, 0u64),
+        .None => vein.ws.BroadcastReport {},
+    }
+}
+
+/// Broadcasts `text` to every route/engine connection in the Hub.
+pub fn WsConn.hub_broadcast_all(ws: WsConn, text: str) -> vein.ws.BroadcastReport {
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_broadcast_all(state, text, 0u64),
+        .None => vein.ws.BroadcastReport {},
+    }
+}
+
+pub fn WsConn.hub_presence_join(ws: WsConn, room: str, user: str, status: str) -> bool {
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_presence_join(state, ws.hub_id, room, user, status),
+        .None => false,
+    }
+}
+
+pub fn WsConn.hub_presence_update(ws: WsConn, room: str, status: str) -> bool {
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_presence_update(state, ws.hub_id, room, status),
+        .None => false,
+    }
+}
+
+pub fn WsConn.hub_presence_leave(ws: WsConn, room: str) -> bool {
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_presence_leave(state, ws.hub_id, room),
+        .None => false,
+    }
+}
+
+pub fn WsConn.hub_presence_members(ws: WsConn, room: str) -> Vec<vein.ws.PresenceMember> {
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_presence_members(state, room),
+        .None => [],
+    }
+}
+
+pub fn WsConn.hub_presence_rooms(ws: WsConn) -> Vec<str> {
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_presence_rooms(state),
+        .None => [],
+    }
+}
+
+/// Acknowledges recovery-session pending frames up to and including `seq`.
+pub fn WsConn.hub_ack(ws: WsConn, seq: u64) -> u64 {
+    if ws.session_key.len() == 0u64 { return 0u64 }
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_ack_session(state, ws.session_key, seq),
+        .None => 0u64,
+    }
+}
+
+pub fn WsConn.hub_session_info(ws: WsConn) -> Option<vein.ws.SessionInfo> {
+    if ws.session_key.len() == 0u64 { return Option.None }
+    match ws.hub_state {
+        .Some(state) => vein.ws.hub_view_session_info(state, ws.session_key),
+        .None => Option.None,
+    }
+}
 /// Stores `value` as JSON under `key` in the engine-wide shared store.
 pub fn WsConn.store_set<T: std.Json>(mut ws: WsConn, key: str, value: T) {
     let text: str = std.json.encode(value)
@@ -362,7 +490,8 @@ priv fn ws_handshake_head(result: vein.ws.HandshakeResult) -> Option<http.Respon
         }
     }
     if result.deflate {
-        match try head.headers.set("Sec-WebSocket-Extensions", vein.ws.DEFLATE_RESPONSE) {
+        let ext_value: str = if result.deflate_response.len() > 0u64 { result.deflate_response } else { vein.ws.DEFLATE_RESPONSE }
+        match try head.headers.set("Sec-WebSocket-Extensions", ext_value) {
             .Ok(_) => {},
             .Err(_) => { ok = false },
         }

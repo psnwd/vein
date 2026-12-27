@@ -210,16 +210,22 @@ let replay: Vec<u8> = vein.ws.Hub.next_outbound(hub, again.id, 0u64)
 ```
 
 - `Hub.open_session` creates or resumes a session; a resumed session gets a new connection id,
-  rejoins its saved rooms/topics and replays pending frames (`SessionAttach.replayed_messages` /
-  `replayed_bytes`). Opening over an active session performs a takeover.
+  rejoins its saved rooms/topics/presence rooms and replays pending frames (`SessionAttach.replayed_messages`
+  / `replayed_bytes`). Opening over an active session performs a takeover.
 - `Hub.send_session_text` / `send_session_binary` / `send_session_prepared` deliver to the live
-  connection or buffer for an inactive session.
+  connection or buffer for an inactive session. Online session-target sends are sequenced too.
+- Pending frames carry monotonic sequence numbers (`next_seq`); replayed frames stay in flight
+  until the application acknowledges them with `Hub.ack_session(session_key, seq)`, which drops
+  all pending frames up to `seq` and records `acked_seq`. Unacknowledged frames replay again on
+  the next reconnect.
 - Room broadcasts, global broadcasts and topic publishes also buffer for matching inactive
   sessions (`BroadcastReport.buffered_offline`, `PublishReport.buffered_offline`).
 - `Hub.set_recovery_limits(max_messages, max_bytes)` bounds each pending buffer (defaults 256
   messages / 1 MiB); overflow drops the oldest pending frame and increments `dropped_pending`.
-- `Hub.session_info`, `Hub.session_count`, `Hub.expire_sessions(now_ms, ttl_ms)` (inactive sessions
-  older than the TTL) and `Hub.remove_session` manage stored sessions.
+- `Hub.set_recovery_ttl(ttl_ms)` configures the default expiry window;
+  `Hub.expire_sessions_config(now_ms)` uses it. `Hub.expire_sessions(now_ms, ttl_ms)` takes an
+  explicit TTL, and `Hub.session_info` / `Hub.session_count` / `Hub.remove_session` manage sessions.
+- Presence membership is saved on the session and restored on resume (emitting `Joined` events).
 
 ## Distributed hubs
 
@@ -246,6 +252,17 @@ loop {
   once. `ClusterNode.poll(timeout_ms)` drives accepts, reads, relay and write backpressure and
   returns how many new remote messages were applied. `ClusterNode.close` tears down peers, the
   listener and the shared hub handle.
+- Hardening knobs in `ClusterConfig`:
+  - `auth_token`: shared peer authentication token; every peer link starts with an auth frame and
+    mismatched tokens are rejected (`ClusterStats.auth_failures`).
+  - `heartbeat_interval_ms` / `heartbeat_timeout_ms`: periodic peer heartbeats and silent-peer
+    retirement (`ClusterStats.heartbeats_sent`).
+  - `max_peer_outbound_bytes`: per-peer outbound frame queue cap; overflow drops new frames
+    (`ClusterStats.dropped_outbound`).
+  - `reconnect_ms`: `connect_peer` targets are remembered and retried after disconnects
+    (`ClusterStats.reconnects`).
+  - `ClusterNode.stats(node)` reports peers, authenticated peers, sent/received messages, drops,
+    reconnects, auth failures and heartbeats.
 
 ## TLS termination
 
@@ -274,6 +291,22 @@ loop {
   `broadcast_text`, `broadcast_text_room`, `join_room`, `leave_room` and `close_connection` mirror
   `Server`.
 
+### TLS for full Vein routes (`Engine.run_exchange_tls`)
+
+`Engine.run_exchange_tls(addr, tls_server)` terminates TLS 1.3 in a non-blocking `tls.io` front
+proxy and forwards plaintext to an internal loopback exchange server using the same `Engine`
+(routes, store and WebSocket `Hub`). HTTP routes, SSE and `Engine.websocket` upgrades therefore all
+work over TLS:
+
+```blood
+let .Ok(()) = try engine.run_exchange_tls("127.0.0.1:8443", tls_server)
+// or run_exchange_tls(move engine, addr, move tls_server)
+```
+
+The testkit exposes `vein.live_serve_exchange_tls(build, build_tls, body)` for live tests and
+`Engine.run_exchange_tls` is top-level as `vein.run_exchange_tls`. It stops when the task scope is
+cancelled or the engine's `Shutdown` is requested.
+
 ## Tests
 
 ```sh
@@ -283,10 +316,12 @@ blood test vein
 
 The engine tests cover protocol framing/handshake/deflate, every queue backpressure policy,
 connection lifecycle/timeouts/close handshake, hub rooms/broadcasts/shared handles, pub/sub topics,
-presence rooms and events, session recovery/replay/expiry, federation ingest, two-node cluster
-broadcast/publish/cycle deduplication, TLS 1.3 WebSocket exchange, and live loopback server tests
-(handshake, echo, ping/pong, close, deflate negotiation, rejected upgrades and route heartbeat
-pong-timeout closes).
+presence rooms and events, session recovery/replay/ack/expiry/presence restore, federation ingest,
+two-node cluster broadcast/publish/cycle deduplication plus cluster auth/heartbeats/outbound cap/
+auto-reconnect, TLS 1.3 WebSocket exchange, TLS route upgrades through `run_exchange_tls`, route
+Hub helpers/recovery, deflate parameter negotiation, stress tests (128-connection broadcast bursts,
+256 KiB fragmented messages, 32 recovery sessions), and live loopback server tests (handshake,
+echo, ping/pong, close, rejected upgrades and route heartbeat pong-timeout closes).
 
 ## Engine in Vein routes
 
@@ -299,22 +334,43 @@ pong-timeout closes).
   strict UTF-8/close validation, deflate, pong/close queueing and outbound queue limits.
 - Handler outgoing frames are encoded by the engine codec and queued through
   `Connection`, so slow-client backpressure and close state apply to route sessions too.
-- Route session settings come from the engine:
+- Route session settings come from the engine (also available as config-file keys with the same
+  names and `VEIN_WS_*` environment variables):
   - `Engine.set_websocket_max_message(bytes)` (default 1 MiB)
   - `Engine.set_websocket_heartbeat(ping_interval_ms, pong_timeout_ms)` (pings disabled by default)
   - `Engine.set_websocket_close_timeout(ms)` (default 5 s)
   - `Engine.set_websocket_idle_timeout(ms)` / `Engine.set_websocket_max_lifetime(ms)` (disabled by default)
   - `Engine.set_websocket_backpressure(max_messages, max_bytes, policy)` (defaults 256 / 1 MiB / `.DisconnectSlowClient`)
+  - Config/env keys: `ws_ping_interval_ms` / `VEIN_WS_PING_INTERVAL_MS`,
+    `ws_pong_timeout_ms` / `VEIN_WS_PONG_TIMEOUT_MS`, `ws_close_timeout_ms` /
+    `VEIN_WS_CLOSE_TIMEOUT_MS`, `ws_idle_timeout_ms` / `VEIN_WS_IDLE_TIMEOUT_MS`,
+    `ws_max_lifetime_ms` / `VEIN_WS_MAX_LIFETIME_MS`, `ws_queue_messages` /
+    `VEIN_WS_QUEUE_MESSAGES`, `ws_queue_bytes` / `VEIN_WS_QUEUE_BYTES`, and `ws_backpressure` /
+    `VEIN_WS_BACKPRESSURE` (`disconnect`, `drop-newest`, `drop-oldest`, `block`).
+- Route handlers can use the engine `Hub` through `WsConn` helpers:
+  `hub_join_room` / `hub_leave_room`, `hub_subscribe_topic` / `hub_unsubscribe_topic`,
+  `hub_publish_text` / `hub_publish_binary`, `hub_broadcast_room` / `hub_broadcast_all`,
+  `hub_presence_join` / `hub_presence_update` / `hub_presence_leave` / `hub_presence_members` /
+  `hub_presence_rooms`, `hub_ack`, `hub_session_info`, `hub_connection_id` and `session_key`.
+  Frames queued by Hub rooms/pub-sub/recovery replay on a route's Hub mirror connection are
+  drained and written by the poll driver.
+- `Engine.set_websocket_session_header(header_name)` selects a recovery session from that request
+  header on upgrade (e.g. `X-Session-Id`): reconnecting with the same value restores rooms, topics,
+  presence and unacknowledged replay frames. `WsConn.hub_ack(seq)` acknowledges replay.
+- `Engine.websocket_hub()` returns a shared handle to the engine's route Hub for external
+  broadcasts, rooms, presence, recovery and `ClusterNode` federation; release it with
+  `Hub.release`.
 - The `WsConn` handler API (`Engine.websocket`, `WsConn.send_text`, `subscribe`, `broadcast`, ...)
-  is unchanged. Route TLS termination is not handled by `Engine.run_tls` (HTTP exchange upgrades
-  are not supported on that `pkg/http` path); terminate TLS in front of the route server or use
-  `WsTlsServer` directly.
+  is unchanged. For TLS on routes use `Engine.run_exchange_tls` (or put a TLS proxy in front).
 
 Hub rooms, pub/sub, presence, recovery sessions and federation remain available directly through
 `vein.ws.Hub` for applications that want them outside the route handler API.
 
-## Not included yet
+## Extensions
 
-- Extensions beyond `permessage-deflate`.
-- TLS upgrade support on `Engine.websocket` routes served by `Engine.run_tls` / `run_exchange_tls`
-  (use a TLS-terminating proxy or `WsTlsServer` for engine sessions).
+`permessage-deflate` negotiation validates extension parameters (no-context-takeover flags, window
+bit ranges, duplicate/unknown parameters), skips unsupported offers (for example a smaller
+`server_max_window_bits` than the 15-bit compressor window), and echoes an explicit
+`client_max_window_bits=N` when offered. Because Blood's `std.compress.deflate` exposes a
+stateless codec without persistent compressor/decompressor windows, responses always require
+no-context-takeover in both directions; other framing extensions are not implemented.

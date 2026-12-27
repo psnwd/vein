@@ -44,7 +44,8 @@ vein.live_serve_h2_tls(build, build_tls, |srv| ...)
 
 They need `std.sys.Host` services plus an `http.SseHub` (`http.SseHub.None` works without SSE
 routes). `run_tls*` serves HTTP/1.1 over TLS 1.3 (no WebSocket upgrade on that path, per
-`pkg/http`); `run_h2` accepts concurrent HTTP/2 prior-knowledge connections and multiplexed
+`pkg/http`; use `Engine.run_exchange_tls` / `vein.run_exchange_tls` for full exchange routes
+including SSE and WebSocket upgrades over TLS); `run_h2` accepts concurrent HTTP/2 prior-knowledge connections and multiplexed
 streams in a non-blocking accept/poll loop and dispatches each stream through
 `http.call_exchange` (SSE/WebSocket upgrades are not negotiated on HTTP/2);
 `run_h2_tls` negotiates ALPN `h2` with `http.accept_tls` (HTTP/1.1 negotiations are closed;

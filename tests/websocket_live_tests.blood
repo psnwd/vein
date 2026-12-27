@@ -353,6 +353,10 @@ priv layer WltControlLive(): WsControl, WltProbe {
         []
     }
 
+    fn hub_handle() -> vein.ws.Hub {
+        vein.ws.Hub.new()
+    }
+
     fn invoke(key: u64, ev: u8, move payload: Vec<u8>) -> WsInvoke {
         let keys: Map<str, str> = Map.new()
         keys.insert("user", "admin")

@@ -12,7 +12,7 @@
 /// (multipart), `render/` (formats and templates), `server/` (`VeinApp` / `VeinExchange`
 /// layers and test clients), `websocket/` (handler API, non-blocking driver and the pure
 /// `vein.ws` engine core: frame codec, handshake, queue, connection runtime, hub, cluster and
-/// TLS/plain servers), `tests/`,
+/// TLS/plain servers), TLS route termination (`server/tls_exchange.blood`), `tests/`,
 /// and `examples/` (a separate workspace package).
 Package {
     name: "vein"

@@ -7,6 +7,37 @@ namespace vein.ws
 pub struct ClusterConfig {
     pub node_id: str = "node",
     pub max_peers: u64 = 64u64,
+    /// Shared peer authentication token (`""` accepts any peer, still authenticated by frame).
+    pub auth_token: str = "",
+    /// Peer heartbeat interval in milliseconds (`0` disables periodic heartbeats).
+    pub heartbeat_interval_ms: u64 = 0u64,
+    /// Drop a peer after this long without any received message (`0` disables).
+    pub heartbeat_timeout_ms: u64 = 30_000u64,
+    /// Reconnect delay for watched peers (`0` disables automatic reconnects).
+    pub reconnect_ms: u64 = 0u64,
+    /// Per-peer outbound queue cap in bytes (`0` unlimited); overflow drops new frames.
+    pub max_peer_outbound_bytes: u64 = 1_048_576u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ClusterStats {
+    pub peers: u64 = 0u64,
+    pub authenticated_peers: u64 = 0u64,
+    pub sent_messages: u64 = 0u64,
+    pub received_messages: u64 = 0u64,
+    pub dropped_outbound: u64 = 0u64,
+    pub reconnects: u64 = 0u64,
+    pub auth_failures: u64 = 0u64,
+    pub heartbeats_sent: u64 = 0u64,
+}
+
+@derive(Copy)
+struct ClusterTarget {
+    addr_bits: u32,
+    port: u16,
+    peer_key: u64,
+    connected: bool,
+    next_ms: u64,
 }
 
 struct ClusterPeer {
@@ -16,6 +47,9 @@ struct ClusterPeer {
     tx: std.bytes.Bytes,
     tx_off: u64,
     wants_write: bool,
+    authenticated: bool,
+    last_rx_ms: u64,
+    last_heartbeat_ms: u64,
 }
 
 /// A node in the hub cluster. Create with `ClusterNode.bind` (listening socket) or connect to
@@ -26,10 +60,17 @@ pub struct ClusterNode {
     poller: std.sys.Poller,
     hub: Hub,
     peers: Map<u64, ClusterPeer>,
+    targets: Vec<ClusterTarget>,
     seen: Map<str, u64>,
     next_key: u64,
     config: ClusterConfig,
     now_ms: u64,
+    sent_messages: u64,
+    received_messages: u64,
+    dropped_outbound: u64,
+    reconnects: u64,
+    auth_failures: u64,
+    heartbeats_sent: u64,
 }
 
 pub fn ClusterNode.bind(addr_bits: u32, port: u16, hub: Hub, config: ClusterConfig) -> Result<ClusterNode, std.sys.IoError> needs { std.sys.Net, std.sys.Poll } {
@@ -83,10 +124,17 @@ pub fn ClusterNode.bind(addr_bits: u32, port: u16, hub: Hub, config: ClusterConf
         poller: poller,
         hub: shared,
         peers: Map.new(),
+        targets: [],
         seen: Map.new(),
         next_key: 1u64,
         config: config.clone(),
         now_ms: 0u64,
+        sent_messages: 0u64,
+        received_messages: 0u64,
+        dropped_outbound: 0u64,
+        reconnects: 0u64,
+        auth_failures: 0u64,
+        heartbeats_sent: 0u64,
     }
     Result.Ok(move node)
 }
@@ -98,6 +146,26 @@ pub fn ClusterNode.bind_loopback(port: u16, hub: Hub, config: ClusterConfig) -> 
 pub fn ClusterNode.port(node: ClusterNode) -> u16 { node.port }
 
 pub fn ClusterNode.hub_handle(node: ClusterNode) -> Hub { Hub.share(node.hub) }
+
+pub fn ClusterNode.stats(node: ClusterNode) -> ClusterStats {
+    let authenticated: u64 = 0u64
+    for key in node.peers.keys() {
+        match node.peers.get_view(key) {
+            .Some(peer) => if peer.authenticated { authenticated += 1u64 },
+            .None => {},
+        }
+    }
+    ClusterStats {
+        peers: node.peers.len(),
+        authenticated_peers: authenticated,
+        sent_messages: node.sent_messages,
+        received_messages: node.received_messages,
+        dropped_outbound: node.dropped_outbound,
+        reconnects: node.reconnects,
+        auth_failures: node.auth_failures,
+        heartbeats_sent: node.heartbeats_sent,
+    }
+}
 
 fn cluster_close_raw(move raw: i32) needs { std.sys.Net } {
     let fd: std.os.Fd = std.os.from_raw(raw)
@@ -273,31 +341,81 @@ fn cluster_flush_peer(mut peer: ClusterPeer) -> bool needs { std.sys.Net } {
     true
 }
 
-fn cluster_queue_body(mut peer: ClusterPeer, body: [u8]) {
+fn cluster_queue_body(mut peer: ClusterPeer, body: [u8], limit: u64) -> bool {
     if peer.tx_off >= peer.tx.len() && peer.tx.len() > 0u64 {
         peer.tx.clear()
         peer.tx_off = 0u64
     }
+    let msg_len: u64 = 4u64 + body.len
+    let queued: u64 = if peer.tx.len() >= peer.tx_off { peer.tx.len() - peer.tx_off } else { 0u64 }
+    if limit > 0u64 && queued + msg_len > limit { return false }
     let head: Vec<u8> = []
     cluster_push_u32_be(mut head, body.len().to_u32())
     peer.tx.push_bytes(head.view_of())
     peer.tx.push_bytes(body)
+    true
+}
+
+fn cluster_encode_auth(token: str, node_id: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte(0u8)
+    let token_bytes: Vec<u8> = std.bytes.of_str(token)
+    cluster_push_u16_be(mut out, token_bytes.len().to_u16())
+    out.push_bytes(token_bytes.view_of())
+    let node_bytes: Vec<u8> = std.bytes.of_str(node_id)
+    cluster_push_u16_be(mut out, node_bytes.len().to_u16())
+    out.push_bytes(node_bytes.view_of())
+    out
+}
+
+fn cluster_auth_ok(body: [u8], token: str) -> bool {
+    let n: u64 = body.len
+    if n < 3u64 || body[0u64] != 0u8 { return false }
+    let token_len: u64 = cluster_read_u16(body, 1u64).to_u64()
+    let at0: u64 = 3u64
+    if at0 + token_len + 2u64 > n { return false }
+    let got: str = match try std.bytes.to_str(body[at0..at0 + token_len]) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    if got != token { return false }
+    let node_len: u64 = cluster_read_u16(body, at0 + token_len).to_u64()
+    at0 + token_len + 2u64 + node_len <= n
+}
+
+fn cluster_peer_new(key: u64, fd_raw: i32, token: str, node_id: str, limit: u64, now_ms: u64) -> ClusterPeer {
+    let peer: ClusterPeer = ClusterPeer {
+        key: key,
+        fd_raw: fd_raw,
+        inbox: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        tx_off: 0u64,
+        wants_write: false,
+        authenticated: false,
+        last_rx_ms: now_ms,
+        last_heartbeat_ms: now_ms,
+    }
+    let auth: Vec<u8> = cluster_encode_auth(token, node_id)
+    let _ = cluster_queue_body(mut peer, auth.view_of(), limit)
+    peer
 }
 
 /// Queues one encoded message body on every current peer (the caller removes the source peer
-/// from the map first when forwarding, so it is excluded automatically).
+/// from the map first when forwarding, so it is excluded automatically). Enforces the per-peer
+/// outbound byte cap and counts drops.
 fn cluster_queue_to_peers(mut node: ClusterNode, body: [u8]) {
     let keys: Vec<u64> = node.peers.keys()
     for key in keys {
         let peer_opt: Option<ClusterPeer> = node.peers.remove(key)
         let .Some(peer) = peer_opt else { continue }
         let peer_mut = peer
-        cluster_queue_body(mut peer_mut, body)
+        let queued: bool = cluster_queue_body(mut peer_mut, body, node.config.max_peer_outbound_bytes)
+        if queued { node.sent_messages += 1u64 } else { node.dropped_outbound += 1u64 }
         node.peers.insert(key, move peer_mut)
     }
 }
 
-/// Parses and applies one remote body; returns true when it was new and applied (and forwarded).
+/// Parses and applies one remote data body; returns true when it was new and applied (forwarded).
 fn cluster_process_remote(mut node: ClusterNode, body: Vec<u8>, now_ms: u64) -> bool {
     let msg_opt: Option<ClusterMessage> = cluster_decode_body(body.view_of())
     let .Some(msg) = msg_opt else { return false }
@@ -313,15 +431,26 @@ fn cluster_process_remote(mut node: ClusterNode, body: Vec<u8>, now_ms: u64) -> 
     true
 }
 
-fn cluster_retire_peer(mut node: ClusterNode, move peer: ClusterPeer) needs { std.sys.Net, std.sys.Poll } {
+fn cluster_retire_peer(mut node: ClusterNode, move peer: ClusterPeer, now_ms: u64, mark_target: bool) needs { std.sys.Net, std.sys.Poll } {
     match try std.sys.Poll.deregister(mut node.poller, peer.fd_raw) {
         .Ok(_) => {},
         .Err(_) => {},
     }
     cluster_close_raw(peer.fd_raw)
+    if mark_target {
+        for i in 0..node.targets.len() {
+            if node.targets[i].peer_key == peer.key {
+                node.targets[i].peer_key = 0u64
+                node.targets[i].connected = false
+                if node.config.reconnect_ms > 0u64 {
+                    node.targets[i].next_ms = now_ms + node.config.reconnect_ms
+                }
+            }
+        }
+    }
 }
 
-fn cluster_accept(mut node: ClusterNode) needs { std.sys.Net, std.sys.Poll } {
+fn cluster_accept(mut node: ClusterNode, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
     loop {
         let lfd: std.os.Fd = std.os.from_raw(node.listener_raw)
         let accept_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(lfd)
@@ -342,14 +471,9 @@ fn cluster_accept(mut node: ClusterNode) needs { std.sys.Net, std.sys.Poll } {
                 let key: u64 = node.next_key
                 node.next_key += 1u64
                 let raw: i32 = std.os.into_raw(move client_fd)
-                let peer: ClusterPeer = ClusterPeer {
-                    key: key,
-                    fd_raw: raw,
-                    inbox: std.bytes.Bytes.new(),
-                    tx: std.bytes.Bytes.new(),
-                    tx_off: 0u64,
-                    wants_write: false,
-                }
+                let peer: ClusterPeer = cluster_peer_new(
+                    key, raw, node.config.auth_token, node.config.node_id, node.config.max_peer_outbound_bytes, now_ms,
+                )
                 match try std.sys.Poll.register(mut node.poller, raw, std.sys.Token { raw: key }, std.sys.Interest.of(.Readable)) {
                     .Ok(_) => { node.peers.insert(key, move peer) },
                     .Err(_) => { cluster_close_raw(move raw) },
@@ -363,55 +487,85 @@ fn cluster_accept(mut node: ClusterNode) needs { std.sys.Net, std.sys.Poll } {
     }
 }
 
-/// Connects this node to a peer's cluster listener. Returns false when the connection could not
-/// be established or registered.
-pub fn ClusterNode.connect_peer(mut node: ClusterNode, addr_bits: u32, port: u16) -> bool needs { std.sys.Net, std.sys.Poll } {
-    if node.peers.len() >= node.config.max_peers { return false }
+/// Opens one outbound peer socket and registers it. Returns the new peer key or `0` on failure.
+fn cluster_open_outbound(mut node: ClusterNode, addr_bits: u32, port: u16, now_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    if node.peers.len() >= node.config.max_peers { return 0u64 }
     let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr_bits), port)
     let conn_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, Option.None)
     let fd: std.os.Fd = match conn_res {
         .Ok(f) => f,
-        .Err(_) => return false,
+        .Err(_) => return 0u64,
     }
     match try std.sys.Net.set_nonblocking(fd, true) {
         .Ok(_) => {},
         .Err(_) => {
             std.sys.Net.close_quiet(move fd)
-            return false
+            return 0u64
         },
     }
     let key: u64 = node.next_key
     node.next_key += 1u64
     let raw: i32 = std.os.into_raw(move fd)
-    let peer: ClusterPeer = ClusterPeer {
-        key: key,
-        fd_raw: raw,
-        inbox: std.bytes.Bytes.new(),
-        tx: std.bytes.Bytes.new(),
-        tx_off: 0u64,
-        wants_write: false,
-    }
+    let peer: ClusterPeer = cluster_peer_new(
+        key, raw, node.config.auth_token, node.config.node_id, node.config.max_peer_outbound_bytes, now_ms,
+    )
     match try std.sys.Poll.register(mut node.poller, raw, std.sys.Token { raw: key }, std.sys.Interest.of(.Readable)) {
         .Ok(_) => {
             node.peers.insert(key, move peer)
-            true
+            key
         },
         .Err(_) => {
             cluster_close_raw(move raw)
-            false
+            0u64
         },
     }
 }
 
-/// Reads available bytes from peer `key`, processes complete cluster messages, relays new ones
-/// and advances queued output. Returns the number of new remote messages applied.
+/// Connects this node to a peer's cluster listener. Returns false when the connection could not
+/// be established or registered. With `reconnect_ms > 0` the target is remembered and retried by
+/// `ClusterNode.poll`.
+pub fn ClusterNode.connect_peer(mut node: ClusterNode, addr_bits: u32, port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let key: u64 = cluster_open_outbound(mut node, addr_bits, port, now_ms)
+    if node.config.reconnect_ms > 0u64 {
+        node.targets.push(ClusterTarget {
+            addr_bits: addr_bits,
+            port: port,
+            peer_key: key,
+            connected: key != 0u64,
+            next_ms: if key == 0u64 { now_ms + node.config.reconnect_ms } else { 0u64 },
+        })
+    }
+    key != 0u64
+}
+
+fn cluster_reconnect_targets(mut node: ClusterNode, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    if node.config.reconnect_ms == 0u64 { return }
+    for i in 0..node.targets.len() {
+        if !node.targets[i].connected && now_ms >= node.targets[i].next_ms {
+            let key: u64 = cluster_open_outbound(
+                mut node, node.targets[i].addr_bits, node.targets[i].port, now_ms,
+            )
+            if key != 0u64 {
+                node.targets[i].peer_key = key
+                node.targets[i].connected = true
+                node.reconnects += 1u64
+            } else {
+                node.targets[i].next_ms = now_ms + node.config.reconnect_ms
+            }
+        }
+    }
+}
+
+/// Reads available bytes from peer `key`, authenticates it, processes complete cluster messages,
+/// relays new ones and advances queued output. Returns the number of new remote messages applied.
 priv fn cluster_handle_peer(mut node: ClusterNode, key: u64, readable: bool, writable: bool, hangup: bool, failed: bool, now_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
     let _ = writable
     let peer_opt: Option<ClusterPeer> = node.peers.remove(key)
     let .Some(peer) = peer_opt else { return 0u64 }
     let peer_mut = peer
     if failed {
-        cluster_retire_peer(mut node, move peer_mut)
+        cluster_retire_peer(mut node, move peer_mut, now_ms, true)
         return 0u64
     }
     let eof: bool = false
@@ -425,7 +579,7 @@ priv fn cluster_handle_peer(mut node: ClusterNode, key: u64, readable: bool, wri
                 .Ok(_) => {},
                 .Err(err) => {
                     if err.kind is .WouldBlock { break }
-                    cluster_retire_peer(mut node, move peer_mut)
+                    cluster_retire_peer(mut node, move peer_mut, now_ms, true)
                     return 0u64
                 },
             }
@@ -435,15 +589,40 @@ priv fn cluster_handle_peer(mut node: ClusterNode, key: u64, readable: bool, wri
     loop {
         let body_opt: Option<Vec<u8>> = cluster_take_body(mut peer_mut.inbox)
         let .Some(body) = body_opt else { break }
-        if cluster_process_remote(mut node, body, now_ms) { processed += 1u64 }
+        if body.len() == 0u64 { continue }
+        let kind: u8 = body[0u64]
+        if !peer_mut.authenticated {
+            if kind != 0u8 {
+                node.auth_failures += 1u64
+                cluster_retire_peer(mut node, move peer_mut, now_ms, true)
+                return processed
+            }
+            if !cluster_auth_ok(body.view_of(), node.config.auth_token) {
+                node.auth_failures += 1u64
+                cluster_retire_peer(mut node, move peer_mut, now_ms, true)
+                return processed
+            }
+            peer_mut.authenticated = true
+            peer_mut.last_rx_ms = now_ms
+            continue
+        }
+        if kind == 0u8 || kind == 5u8 {
+            peer_mut.last_rx_ms = now_ms
+            continue
+        }
+        peer_mut.last_rx_ms = now_ms
+        if cluster_process_remote(mut node, body, now_ms) {
+            processed += 1u64
+            node.received_messages += 1u64
+        }
     }
     if eof {
-        cluster_retire_peer(mut node, move peer_mut)
+        cluster_retire_peer(mut node, move peer_mut, now_ms, true)
         return processed
     }
     let alive: bool = cluster_flush_peer(mut peer_mut)
     if !alive {
-        cluster_retire_peer(mut node, move peer_mut)
+        cluster_retire_peer(mut node, move peer_mut, now_ms, true)
         return processed
     }
     cluster_refresh_peer(mut node, mut peer_mut)
@@ -451,12 +630,13 @@ priv fn cluster_handle_peer(mut node: ClusterNode, key: u64, readable: bool, wri
     processed
 }
 
-/// Drives the node once: drains local federation events, waits up to `timeout_ms` for socket
-/// readiness, accepts inbound peers, applies received messages and flushes peer output. Returns
-/// how many new remote messages were applied this turn.
+/// Drives the node once: reconnects watched peers, waits up to `timeout_ms` for socket
+/// readiness, accepts/auths peers, applies received messages, sends heartbeats and flushes peer
+/// output. Returns how many new remote messages were applied this turn.
 pub fn ClusterNode.poll(mut node: ClusterNode, timeout_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
     node.now_ms = now_ms
+    cluster_reconnect_targets(mut node, now_ms)
     let events_out: Vec<std.sys.PollEvent> = []
     match try std.sys.Poll.wait(mut node.poller, mut events_out, Option.Some(timeout_ms * 1_000_000u64)) {
         .Ok(_) => {},
@@ -467,7 +647,7 @@ pub fn ClusterNode.poll(mut node: ClusterNode, timeout_ms: u64) -> u64 needs { s
         let ev: std.sys.PollEvent = events_out[i]
         let key: u64 = ev.token.raw
         if key == 0u64 {
-            cluster_accept(mut node)
+            cluster_accept(mut node, now_ms)
         } else {
             processed += cluster_handle_peer(mut node, key, ev.readable, ev.writable, ev.hangup, ev.error, now_ms)
         }
@@ -484,17 +664,30 @@ pub fn ClusterNode.poll(mut node: ClusterNode, timeout_ms: u64) -> u64 needs { s
         let peer_opt: Option<ClusterPeer> = node.peers.remove(key)
         let .Some(peer) = peer_opt else { continue }
         let peer_mut = peer
+        if node.config.heartbeat_timeout_ms > 0u64
+            && now_ms >= peer_mut.last_rx_ms
+            && now_ms - peer_mut.last_rx_ms >= node.config.heartbeat_timeout_ms {
+            cluster_retire_peer(mut node, move peer_mut, now_ms, true)
+            continue
+        }
+        if node.config.heartbeat_interval_ms > 0u64
+            && now_ms >= peer_mut.last_heartbeat_ms
+            && now_ms - peer_mut.last_heartbeat_ms >= node.config.heartbeat_interval_ms {
+            let hb: Vec<u8> = [5u8]
+            let _ = cluster_queue_body(mut peer_mut, hb.view_of(), node.config.max_peer_outbound_bytes)
+            peer_mut.last_heartbeat_ms = now_ms
+            node.heartbeats_sent += 1u64
+        }
         let alive: bool = cluster_flush_peer(mut peer_mut)
         if alive {
             cluster_refresh_peer(mut node, mut peer_mut)
             node.peers.insert(key, move peer_mut)
         } else {
-            cluster_retire_peer(mut node, move peer_mut)
+            cluster_retire_peer(mut node, move peer_mut, now_ms, true)
         }
     }
     processed
 }
-
 /// Closes all peer links, the listener and the poller, and releases the node's hub handle.
 pub fn ClusterNode.close(move node: ClusterNode) needs { std.sys.Net, std.sys.Poll } {
     let keys: Vec<u64> = node.peers.keys()

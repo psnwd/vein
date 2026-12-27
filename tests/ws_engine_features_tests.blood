@@ -156,12 +156,28 @@ test "ws hub: recovery sessions restore rooms/topics, replay and drop bounded pe
     assert vein.ws.Hub.topic_subscribers(hub, "alerts") == [second.id]
     let info_on = vein.ws.Hub.session_info(hub, "session-a")
     let .Some(online) = info_on else { assert false; return }
-    assert online.active && online.pending_messages == 0u64 && online.connection_id == second.id
+    // Replayed frames stay in-flight (unacknowledged) until the application calls ack_session.
+    assert online.active && online.pending_messages == 2u64 && online.connection_id == second.id
+    assert online.next_seq == 4u64 && online.acked_seq == 0u64
+    assert vein.ws.Hub.ack_session(hub, "session-a", 3u64) == 2u64
+    let info_acked = vein.ws.Hub.session_info(hub, "session-a")
+    let .Some(acked) = info_acked else { assert false; return }
+    assert acked.pending_messages == 0u64 && acked.acked_seq == 3u64
 
     let live_rep = vein.ws.Hub.broadcast_text_room(hub, "chat", "live", 50u64)
     assert live_rep.recipients == 1u64 && live_rep.enqueued == 1u64 && live_rep.buffered_offline == 0u64
     let live_out: Vec<u8> = vein.ws.Hub.next_outbound(hub, second.id, 0u64)
     assert wfe_collect_texts(live_out) == ["live"]
+
+    // Online session-target sends are sequenced too and replay until acknowledged.
+    assert vein.ws.Hub.send_session_text(hub, "session-a", "online-1", 55u64) is .Enqueued
+    let online_out: Vec<u8> = vein.ws.Hub.next_outbound(hub, second.id, 0u64)
+    assert wfe_collect_texts(online_out) == ["online-1"]
+    let info_seq = vein.ws.Hub.session_info(hub, "session-a")
+    let .Some(seq_info) = info_seq else { assert false; return }
+    assert seq_info.pending_messages == 1u64 && seq_info.next_seq == 5u64
+    assert vein.ws.Hub.ack_session(hub, "session-a", 4u64) == 1u64
+    assert vein.ws.Hub.ack_session(hub, "session-a", 4u64) == 0u64
 
     // Expiry only removes inactive sessions past the TTL.
     assert vein.ws.Hub.remove(hub, second.id)
@@ -169,6 +185,36 @@ test "ws hub: recovery sessions restore rooms/topics, replay and drop bounded pe
     assert vein.ws.Hub.expire_sessions(hub, 2000u64, 1000u64) == 1u64
     assert vein.ws.Hub.session_info(hub, "session-a") is .None
     assert vein.ws.Hub.session_count(hub) == 0u64
+    vein.ws.Hub.release(hub)
+}
+
+test "ws hub: recovery restores presence and supports configured TTL" {
+    let hub: vein.ws.Hub = vein.ws.Hub.new()
+    let cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig { ping_interval_ms: 0u64 }
+    let first = vein.ws.Hub.open_session(hub, "presence-session", cfg.clone(), 100u64)
+    assert vein.ws.Hub.presence_join(hub, first.id, "lobby", "alice", "online")
+    let _ = vein.ws.Hub.take_presence_events(hub)
+    assert vein.ws.Hub.remove(hub, first.id)
+    assert vein.ws.Hub.presence_members(hub, "lobby").len() == 0u64
+    let left: Vec<vein.ws.PresenceEvent> = vein.ws.Hub.take_presence_events(hub)
+    assert left.len() == 1u64
+    let second = vein.ws.Hub.open_session(hub, "presence-session", cfg.clone(), 150u64)
+    assert second.resumed
+    let members: Vec<vein.ws.PresenceMember> = vein.ws.Hub.presence_members(hub, "lobby")
+    assert members.len() == 1u64 && members[0u64].user == "alice" && members[0u64].status == "online"
+    let restored: Vec<vein.ws.PresenceEvent> = vein.ws.Hub.take_presence_events(hub)
+    assert restored.len() == 1u64
+    let joined_ok: bool = match restored[0u64] {
+        .Joined { room, member } => room == "lobby" && member.user == "alice" && member.id == second.id,
+        _ => false,
+    }
+    assert joined_ok
+
+    assert vein.ws.Hub.set_recovery_ttl(hub, 500u64)
+    assert vein.ws.Hub.remove(hub, second.id)
+    assert vein.ws.Hub.expire_sessions_config(hub, 600u64) == 0u64
+    assert vein.ws.Hub.expire_sessions_config(hub, 1000u64) == 1u64
+    assert vein.ws.Hub.session_info(hub, "presence-session") is .None
     vein.ws.Hub.release(hub)
 }
 
@@ -506,20 +552,7 @@ priv fn wfe_tls_connect(port: u16) -> Option<tls.io.Stream> needs { std.sys.Net,
             .Err(_) => break Option.None,
         }
     }
-    let .Some(stream) = stream_opt else { return .None }
-    // Switch to blocking mode for the test client's simple request/echo exchange.
-    let raw: i32 = tls.io.Stream.borrow_fd(stream).raw_fd()
-    let raw_fd: std.os.Fd = std.os.from_raw(raw)
-    let nb_res: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(raw_fd, false)
-    let _ = std.os.into_raw(move raw_fd)
-    match nb_res {
-        .Ok(_) => {},
-        .Err(_) => {
-            tls.io.Stream.close(move stream)
-            return .None
-        },
-    }
-    Option.Some(move stream)
+    stream_opt
 }
 
 priv fn wfe_tls_write(move stream: tls.io.Stream, data: [u8]) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Clock } {
@@ -705,6 +738,450 @@ test "ws tls: TLS-terminating server upgrades, echoes and closes over TLS 1.3" {
         vein.ws.WsTlsServer.close(srv)
         assert client_ok
         std.sync.Shared.release_mutex<u32>(move done)
+    }
+}
+
+priv fn wfe_route_hub_ws(mut ws: vein.WsConn) {
+    if ws.kind() is .Open {
+        let room: str = ws.param("room")
+        let _ = ws.hub_join_room(room)
+        let _ = ws.hub_subscribe_topic("topic")
+        let _ = ws.hub_presence_join(room, "alice", "online")
+        ws.send_text("ready")
+    } else if ws.kind() is .Text {
+        let t: str = ws.text()
+        if t == "members" {
+            let n: u64 = ws.hub_presence_members("lobby").len()
+            ws.send_text("members:$n")
+        } else if t == "rooms" {
+            let n: u64 = ws.hub_presence_rooms().len()
+            ws.send_text("rooms:$n")
+        } else if t == "room" {
+            let _ = ws.hub_broadcast_room("lobby", "room-msg")
+        } else if t == "topic" {
+            let _ = ws.hub_publish_text("topic", "topic-msg")
+        } else if t == "ack" {
+            let _ = ws.hub_ack(1000u64)
+            ws.send_text("acked")
+        } else {
+            ws.send_text("echo:$t")
+        }
+    }
+}
+
+priv fn wfe_build_route_hub() -> vein.Engine {
+    let e = vein.new()
+    e.set_websocket_session_header("X-Session-Id")
+    e.websocket("/ws/:room", wfe_route_hub_ws)
+    e
+}
+
+priv fn wfe_wait_members(mut ws: http.WsConn, want: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let tries: u64 = 0u64
+    while tries < 100u64 {
+        if !vein.ws_send_text(mut ws, "members") { return false }
+        match vein.ws_recv_text(mut ws, 500u64) {
+            .Some(v) => if v == want { return true },
+            .None => {},
+        }
+        tries += 1u64
+    }
+    false
+}
+
+priv fn wfe_dial_ok(srv: vein.LiveServer, target: str, headers: Vec<(str, str)>) -> Option<http.WsConn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match vein.ws_dial(srv, target, Option.None, headers) {
+        .Ok(conn) => Option.Some(conn),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn wfe_cluster_auth_cap_scenario() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cfg_conn: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig { ping_interval_ms: 0u64 }
+    let hub_a: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub_a)
+    let hub_b: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub_b)
+    let cb: u64 = vein.ws.Hub.open(hub_b, cfg_conn.clone(), 0u64)
+    let na_res = vein.ws.ClusterNode.bind_loopback(0u16, hub_a, vein.ws.ClusterConfig {
+        node_id: "alpha", auth_token: "secret", heartbeat_interval_ms: 10u64, heartbeat_timeout_ms: 30_000u64,
+    })
+    let .Ok(na) = na_res else { return false }
+    defer vein.ws.ClusterNode.close(move na)
+    let nb_res = vein.ws.ClusterNode.bind_loopback(0u16, hub_b, vein.ws.ClusterConfig {
+        node_id: "beta", auth_token: "secret", heartbeat_interval_ms: 10u64,
+    })
+    let .Ok(nb) = nb_res else { return false }
+    defer vein.ws.ClusterNode.close(move nb)
+    assert vein.ws.ClusterNode.connect_peer(mut nb, vein.ws.SERVER_LOOPBACK, vein.ws.ClusterNode.port(na))
+    let pi: u64 = 0u64
+    while pi < 40u64 {
+        let _ = vein.ws.ClusterNode.poll(mut na, 1u64)
+        let _ = vein.ws.ClusterNode.poll(mut nb, 0u64)
+        pi += 1u64
+    }
+    let sa = vein.ws.ClusterNode.stats(na)
+    let sb = vein.ws.ClusterNode.stats(nb)
+    assert sa.auth_failures == 0u64
+    assert sa.authenticated_peers == 1u64
+    assert sb.authenticated_peers == 1u64
+    assert sa.heartbeats_sent > 0u64
+    let _ = vein.ws.Hub.broadcast_text(hub_a, "auth-ok", 20u64)
+    let pi2: u64 = 0u64
+    while pi2 < 40u64 {
+        let _ = vein.ws.ClusterNode.poll(mut na, 0u64)
+        let _ = vein.ws.ClusterNode.poll(mut nb, 1u64)
+        pi2 += 1u64
+    }
+    let bo: Vec<u8> = vein.ws.Hub.next_outbound(hub_b, cb, 0u64)
+    assert wfe_collect_texts(bo) == ["auth-ok"]
+
+    // Wrong token is rejected.
+    let hub_c: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub_c)
+    let nc_res = vein.ws.ClusterNode.bind_loopback(0u16, hub_c, vein.ws.ClusterConfig {
+        node_id: "gamma", auth_token: "wrong", heartbeat_timeout_ms: 0u64,
+    })
+    let .Ok(nc) = nc_res else { return false }
+    defer vein.ws.ClusterNode.close(move nc)
+    assert vein.ws.ClusterNode.connect_peer(mut nc, vein.ws.SERVER_LOOPBACK, vein.ws.ClusterNode.port(na))
+    let pi3: u64 = 0u64
+    while pi3 < 20u64 {
+        let _ = vein.ws.ClusterNode.poll(mut na, 0u64)
+        let _ = vein.ws.ClusterNode.poll(mut nc, 1u64)
+        pi3 += 1u64
+    }
+    let total_auth_fail: u64 = vein.ws.ClusterNode.stats(na).auth_failures + vein.ws.ClusterNode.stats(nc).auth_failures
+    assert total_auth_fail >= 1u64
+
+    // Outbound cap: a frame larger than the per-peer cap is dropped.
+    let hub_x: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub_x)
+    let hub_y: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub_y)
+    let cx: u64 = vein.ws.Hub.open(hub_x, cfg_conn.clone(), 0u64)
+    let cy: u64 = vein.ws.Hub.open(hub_y, cfg_conn.clone(), 0u64)
+    let nx_res = vein.ws.ClusterNode.bind_loopback(0u16, hub_x, vein.ws.ClusterConfig {
+        node_id: "x", max_peer_outbound_bytes: 24u64, heartbeat_timeout_ms: 0u64,
+    })
+    let .Ok(nx) = nx_res else { return false }
+    defer vein.ws.ClusterNode.close(move nx)
+    let ny_res = vein.ws.ClusterNode.bind_loopback(0u16, hub_y, vein.ws.ClusterConfig {
+        node_id: "y", heartbeat_timeout_ms: 0u64,
+    })
+    let .Ok(ny) = ny_res else { return false }
+    defer vein.ws.ClusterNode.close(move ny)
+    assert vein.ws.ClusterNode.connect_peer(mut ny, vein.ws.SERVER_LOOPBACK, vein.ws.ClusterNode.port(nx))
+    let ci: u64 = 0u64
+    while ci < 40u64 {
+        let _ = vein.ws.ClusterNode.poll(mut nx, 1u64)
+        let _ = vein.ws.ClusterNode.poll(mut ny, 0u64)
+        ci += 1u64
+    }
+    assert vein.ws.ClusterNode.stats(nx).authenticated_peers == 1u64
+    let _ = vein.ws.Hub.broadcast_text(hub_x, "this-message-exceeds-the-outbound-cap", 30u64)
+    let _ = vein.ws.ClusterNode.poll(mut nx, 0u64)
+    assert vein.ws.ClusterNode.stats(nx).dropped_outbound >= 1u64
+    let ci2: u64 = 0u64
+    while ci2 < 20u64 {
+        let _ = vein.ws.ClusterNode.poll(mut nx, 0u64)
+        let _ = vein.ws.ClusterNode.poll(mut ny, 1u64)
+        ci2 += 1u64
+    }
+    assert vein.ws.Hub.next_outbound(hub_y, cy, 0u64).len() == 0u64
+    let _ = cx
+    true
+}
+
+priv fn wfe_cluster_heartbeat_scenario() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hub_d: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub_d)
+    let hub_e: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub_e)
+    let nd_res = vein.ws.ClusterNode.bind_loopback(0u16, hub_d, vein.ws.ClusterConfig {
+        node_id: "d", heartbeat_interval_ms: 20u64, heartbeat_timeout_ms: 120u64,
+    })
+    let .Ok(nd) = nd_res else { return false }
+    defer vein.ws.ClusterNode.close(move nd)
+    let ne_res = vein.ws.ClusterNode.bind_loopback(0u16, hub_e, vein.ws.ClusterConfig {
+        node_id: "e", heartbeat_interval_ms: 20u64, heartbeat_timeout_ms: 0u64,
+    })
+    let .Ok(ne) = ne_res else { return false }
+    defer vein.ws.ClusterNode.close(move ne)
+    assert vein.ws.ClusterNode.connect_peer(mut ne, vein.ws.SERVER_LOOPBACK, vein.ws.ClusterNode.port(nd))
+    let hi: u64 = 0u64
+    while hi < 30u64 {
+        let _ = vein.ws.ClusterNode.poll(mut nd, 1u64)
+        let _ = vein.ws.ClusterNode.poll(mut ne, 0u64)
+        hi += 1u64
+    }
+    assert vein.ws.ClusterNode.stats(nd).authenticated_peers == 1u64
+    let ht: u64 = 0u64
+    while ht < 30u64 {
+        let _ = vein.ws.ClusterNode.poll(mut nd, 2u64)
+        std.sys.Clock.sleep(std.time.millis(2))
+        ht += 1u64
+    }
+    assert vein.ws.ClusterNode.stats(nd).peers == 0u64
+    true
+}
+
+priv fn wfe_cluster_reconnect_scenario() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cfg_conn: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig { ping_interval_ms: 0u64 }
+    let hub_f: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub_f)
+    let hub_g: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub_g)
+    let cg: u64 = vein.ws.Hub.open(hub_g, cfg_conn.clone(), 0u64)
+    let nf_res = vein.ws.ClusterNode.bind_loopback(0u16, hub_f, vein.ws.ClusterConfig {
+        node_id: "f1", heartbeat_timeout_ms: 0u64,
+    })
+    let .Ok(nf) = nf_res else { return false }
+    let port_f: u16 = vein.ws.ClusterNode.port(nf)
+    let ng_res = vein.ws.ClusterNode.bind_loopback(0u16, hub_g, vein.ws.ClusterConfig {
+        node_id: "g", reconnect_ms: 20u64, heartbeat_timeout_ms: 0u64,
+    })
+    let .Ok(ng) = ng_res else { vein.ws.ClusterNode.close(move nf); return false }
+    defer vein.ws.ClusterNode.close(move ng)
+    assert vein.ws.ClusterNode.connect_peer(mut ng, vein.ws.SERVER_LOOPBACK, port_f)
+    let r0: u64 = 0u64
+    while r0 < 30u64 {
+        let _ = vein.ws.ClusterNode.poll(mut nf, 1u64)
+        let _ = vein.ws.ClusterNode.poll(mut ng, 0u64)
+        r0 += 1u64
+    }
+    assert vein.ws.ClusterNode.stats(ng).authenticated_peers == 1u64
+    vein.ws.ClusterNode.close(move nf)
+    let r1: u64 = 0u64
+    while r1 < 10u64 {
+        let _ = vein.ws.ClusterNode.poll(mut ng, 1u64)
+        r1 += 1u64
+    }
+    let hub_f2: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub_f2)
+    let nf2_res = vein.ws.ClusterNode.bind_loopback(port_f, hub_f2, vein.ws.ClusterConfig {
+        node_id: "f2", heartbeat_timeout_ms: 0u64,
+    })
+    let .Ok(nf2) = nf2_res else { return false }
+    defer vein.ws.ClusterNode.close(move nf2)
+    let r2: u64 = 0u64
+    while r2 < 120u64 && vein.ws.ClusterNode.stats(ng).reconnects == 0u64 {
+        let _ = vein.ws.ClusterNode.poll(mut ng, 1u64)
+        let _ = vein.ws.ClusterNode.poll(mut nf2, 1u64)
+        std.sys.Clock.sleep(std.time.millis(2))
+        r2 += 1u64
+    }
+    assert vein.ws.ClusterNode.stats(ng).reconnects >= 1u64
+    let r3: u64 = 0u64
+    while r3 < 40u64 {
+        let _ = vein.ws.ClusterNode.poll(mut nf2, 0u64)
+        let _ = vein.ws.ClusterNode.poll(mut ng, 1u64)
+        r3 += 1u64
+    }
+    let _ = vein.ws.Hub.broadcast_text(hub_f2, "reconnected", 90u64)
+    let r4: u64 = 0u64
+    while r4 < 60u64 {
+        let _ = vein.ws.ClusterNode.poll(mut nf2, 0u64)
+        let _ = vein.ws.ClusterNode.poll(mut ng, 1u64)
+        r4 += 1u64
+    }
+    let go: Vec<u8> = vein.ws.Hub.next_outbound(hub_g, cg, 0u64)
+    assert wfe_collect_texts(go) == ["reconnected"]
+    true
+}
+
+test "ws cluster: auth token and outbound cap" {
+    provide { std.sys.Host } {
+        assert wfe_cluster_auth_cap_scenario()
+    }
+}
+
+test "ws cluster: heartbeat timeout retires silent peer" {
+    provide { std.sys.Host } {
+        assert wfe_cluster_heartbeat_scenario()
+    }
+}
+
+test "ws cluster: auto reconnect reestablishes link" {
+    provide { std.sys.Host } {
+        assert wfe_cluster_reconnect_scenario()
+    }
+}
+test "ws deflate negotiation: validates parameters and negotiates client window bits" {
+    assert vein.ws.offers_deflate("permessage-deflate")
+    assert vein.ws.offers_deflate("permessage-deflate; client_max_window_bits")
+    assert vein.ws.offers_deflate("permessage-deflate; client_max_window_bits=12")
+    assert vein.ws.offers_deflate("x-ext; a=1, permessage-deflate; client_no_context_takeover")
+    assert vein.ws.offers_deflate("permessage-deflate; server_max_window_bits=15")
+    assert !vein.ws.offers_deflate("permessage-deflate; server_max_window_bits=10")
+    assert !vein.ws.offers_deflate("permessage-deflate; client_max_window_bits=7")
+    assert !vein.ws.offers_deflate("permessage-deflate; client_max_window_bits=12; client_max_window_bits=11")
+    assert !vein.ws.offers_deflate("permessage-deflate; unknown_param")
+    assert !vein.ws.offers_deflate("permessage-deflate; server_no_context_takeover=1")
+
+    let neg: (bool, str) = vein.ws.negotiate_deflate(true, "permessage-deflate; client_max_window_bits=12")
+    assert neg.0
+    assert neg.1 == "permessage-deflate; server_no_context_takeover; client_no_context_takeover; client_max_window_bits=12"
+    let neg2: (bool, str) = vein.ws.negotiate_deflate(true, "permessage-deflate; client_max_window_bits")
+    assert neg2.0 && neg2.1 == vein.ws.DEFLATE_RESPONSE
+    assert vein.ws.negotiate_deflate(false, "permessage-deflate").0 == false
+
+    let headers: Vec<(str, str)> = [
+        ("Host", "localhost"),
+        ("Upgrade", "websocket"),
+        ("Connection", "Upgrade"),
+        ("Sec-WebSocket-Version", "13"),
+        ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ("Sec-WebSocket-Extensions", "permessage-deflate; client_max_window_bits=12"),
+    ]
+    let req: vein.ws.UpgradeRequest = vein.ws.UpgradeRequest {
+        method: "GET", target: "/ws", version: "HTTP/1.1", headers: headers,
+    }
+    let cfg: vein.ws.HandshakeConfig = vein.ws.HandshakeConfig { enabled_deflate: true }
+    let res = vein.ws.validate_upgrade(req, cfg)
+    let .Ok(hr) = res else { assert false; return }
+    assert hr.deflate
+    assert hr.deflate_response == "permessage-deflate; server_no_context_takeover; client_no_context_takeover; client_max_window_bits=12"
+    let raw: str = vein.ws.build_upgrade_response(hr)
+    assert raw.contains("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover; client_max_window_bits=12\r\n")
+}
+
+test "ws route hub: rooms, pub/sub and presence work through WsConn handlers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+        let ok = vein.live_serve_exchange(wfe_build_route_hub, |srv: vein.LiveServer| -> bool {
+            let headers: Vec<(str, str)> = []
+            let a_opt: Option<http.WsConn> = wfe_dial_ok(srv, "/ws/lobby", headers)
+            let .Some(ws_a) = a_opt else { return false }
+            defer vein.ws_close(move ws_a, 1000u16, "done")
+            assert vein.ws_recv_text(mut ws_a, 2_000u64) == .Some("ready")
+            assert vein.ws_send_text(mut ws_a, "members")
+            assert vein.ws_recv_text(mut ws_a, 2_000u64) == .Some("members:1")
+
+            let b_opt: Option<http.WsConn> = wfe_dial_ok(srv, "/ws/lobby", headers)
+            let .Some(ws_b) = b_opt else { return false }
+            assert vein.ws_recv_text(mut ws_b, 2_000u64) == .Some("ready")
+            assert vein.ws_send_text(mut ws_a, "members")
+            assert vein.ws_recv_text(mut ws_a, 2_000u64) == .Some("members:2")
+            assert vein.ws_send_text(mut ws_a, "rooms")
+            assert vein.ws_recv_text(mut ws_a, 2_000u64) == .Some("rooms:1")
+
+            // Room broadcast reaches both route connections through Hub mirror queues.
+            assert vein.ws_send_text(mut ws_a, "room")
+            assert vein.ws_recv_text(mut ws_a, 2_000u64) == .Some("room-msg")
+            assert vein.ws_recv_text(mut ws_b, 2_000u64) == .Some("room-msg")
+            // Topic publish reaches both subscribed route connections.
+            assert vein.ws_send_text(mut ws_a, "topic")
+            assert vein.ws_recv_text(mut ws_a, 2_000u64) == .Some("topic-msg")
+            assert vein.ws_recv_text(mut ws_b, 2_000u64) == .Some("topic-msg")
+
+            // Closing B removes its Hub mirror connection and presence member.
+            vein.ws_close(move ws_b, 1000u16, "bye")
+            assert wfe_wait_members(mut ws_a, "members:1")
+            true
+        })
+        assert ok == .Some(true)
+    }
+}
+
+test "ws route hub: header-selected recovery sessions replay missed room frames and honor ack" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+        let ok = vein.live_serve_exchange(wfe_build_route_hub, |srv: vein.LiveServer| -> bool {
+            let h1: Vec<(str, str)> = [("X-Session-Id", "route-sess-1")]
+            let h2: Vec<(str, str)> = [("X-Session-Id", "route-sess-2")]
+            let a_opt: Option<http.WsConn> = wfe_dial_ok(srv, "/ws/lobby", h1)
+            let .Some(ws_a) = a_opt else { return false }
+            assert vein.ws_recv_text(mut ws_a, 2_000u64) == .Some("ready")
+            let b_opt: Option<http.WsConn> = wfe_dial_ok(srv, "/ws/lobby", h2)
+            let .Some(ws_b) = b_opt else {
+                vein.ws_close(move ws_a, 1000u16, "done")
+                return false
+            }
+            defer vein.ws_close(move ws_b, 1000u16, "done")
+            assert vein.ws_recv_text(mut ws_b, 2_000u64) == .Some("ready")
+            // Closing A and observing the remaining member count confirms its session is offline.
+            vein.ws_close(move ws_a, 1000u16, "gone")
+            assert wfe_wait_members(mut ws_b, "members:1")
+            // Broadcast while A's session is offline buffers a recovery frame.
+            assert vein.ws_send_text(mut ws_b, "room")
+            assert vein.ws_recv_text(mut ws_b, 2_000u64) == .Some("room-msg")
+
+            let a2_opt: Option<http.WsConn> = wfe_dial_ok(srv, "/ws/lobby", h1)
+            let .Some(ws_a2) = a2_opt else { return false }
+            assert vein.ws_recv_text(mut ws_a2, 2_000u64) == .Some("ready")
+            assert vein.ws_recv_text(mut ws_a2, 2_000u64) == .Some("room-msg")
+            assert vein.ws_send_text(mut ws_a2, "ack")
+            assert vein.ws_recv_text(mut ws_a2, 2_000u64) == .Some("acked")
+            vein.ws_close(move ws_a2, 1000u16, "gone")
+            assert wfe_wait_members(mut ws_b, "members:1")
+
+            // Acked frames are not replayed on a third attach.
+            let a3_opt: Option<http.WsConn> = wfe_dial_ok(srv, "/ws/lobby", h1)
+            let .Some(ws_a3) = a3_opt else { return false }
+            defer vein.ws_close(move ws_a3, 1000u16, "done")
+            assert vein.ws_recv_text(mut ws_a3, 2_000u64) == .Some("ready")
+            let extra = vein.ws_next(mut ws_a3, 150u64)
+            assert extra is .None
+            true
+        })
+        assert ok == .Some(true)
+    }
+}
+
+priv fn wfe_build_tls_route() -> vein.Engine {
+    let e = vein.new()
+    e.websocket("/ws", wfe_tls_on_ws)
+    e
+}
+
+test "ws tls route: Engine.run_exchange_tls serves WebSocket upgrades over TLS 1.3" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+        let ok = vein.live_serve_exchange_tls(wfe_build_tls_route, wfe_build_tls_server, |srv: vein.LiveServer| -> bool {
+            let stream_opt: Option<tls.io.Stream> = wfe_tls_connect(srv.port)
+            let .Some(stream) = stream_opt else { assert false; return false }
+            let request: str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            let req_buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(request))
+            let (s1, sent) = wfe_tls_write(move stream, req_buf.view_of())
+            assert sent
+            let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+            let (s2, end_opt, got_header) = wfe_tls_wait_header(move s1, mut inbox)
+            let .Some(end) = end_opt else {
+                assert false
+                tls.io.Stream.close(move s2)
+                return false
+            }
+            let head: str = std.bytes.to_str(inbox.view_range(0u64, end)) ?? ""
+            assert head.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+            let hdr_len: u64 = end + 4u64
+            if hdr_len < inbox.len() { inbox.consume(hdr_len) } else { inbox.clear() }
+            let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+            let text_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Text, b"hello", Option.Some(mask))
+            let (s3, sent2) = wfe_tls_write(move s2, text_wire.view_of())
+            if !sent2 {
+                tls.io.Stream.close(move s3)
+                return false
+            }
+            let (s4, reply_opt) = wfe_tls_read_frame(move s3, mut inbox)
+            let .Some(reply) = reply_opt else {
+                tls.io.Stream.close(move s4)
+                return false
+            }
+            let echo_ok: bool = reply.opcode is .Text && ((std.bytes.to_str(reply.payload.view_of()) ?? "") == "echo:hello")
+            let close_payload: Vec<u8> = vein.ws.close_payload(Option.Some(1001u16), "bye")
+            let close_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Close, close_payload.view_of(), Option.Some(mask))
+            let (s5, sent3) = wfe_tls_write(move s4, close_wire.view_of())
+            if !sent3 {
+                tls.io.Stream.close(move s5)
+                return echo_ok
+            }
+            let (s6, cframe_opt) = wfe_tls_read_frame(move s5, mut inbox)
+            let close_ok: bool = match cframe_opt {
+                .Some(cf) => cf.opcode is .Close,
+                .None => false,
+            }
+            tls.io.Stream.close(move s6)
+            echo_ok && close_ok
+        })
+        assert ok == .Some(true)
     }
 }
 

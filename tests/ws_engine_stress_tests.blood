@@ -1,0 +1,142 @@
+namespace vein.tests
+
+// WebSocket engine stress tests: many hub connections, large fragmented messages, recovery load.
+
+priv fn wst_text_frames(batch: Vec<u8>) -> u64 {
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    let total: u64 = batch.len()
+    while pos < total {
+        match vein.ws.parse_frame(batch[pos..total], false, 0u64, true) {
+            .Complete { frame, consumed } => {
+                if frame.opcode is .Text { count += 1u64 }
+                pos += consumed
+            },
+            _ => break,
+        }
+    }
+    count
+}
+
+test "ws stress: many hub connections receive broadcast bursts" {
+    let hub: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub)
+    let cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig {
+        ping_interval_ms: 0u64,
+        max_queue_messages: 256u64,
+        max_queue_bytes: 1_048_576u64,
+    }
+    let ids: Vec<u64> = []
+    for _ in 0..128u64 {
+        let id: u64 = vein.ws.Hub.open(hub, cfg.clone(), 0u64)
+        let _ = vein.ws.Hub.subscribe(hub, id, "burst")
+        ids.push(id)
+    }
+    let published: u64 = 0u64
+    for i in 0..40u64 {
+        let text: str = "msg-$i"
+        let rep = vein.ws.Hub.publish_text(hub, "burst", text, i)
+        assert rep.subscribers == 128u64
+        assert rep.enqueued == 128u64
+        published += rep.enqueued
+    }
+    assert published == 5120u64
+    let total_frames: u64 = 0u64
+    for id in ids {
+        let batch: Vec<u8> = vein.ws.Hub.next_outbound(hub, id, 0u64)
+        assert wst_text_frames(batch) == 40u64
+        total_frames += 40u64
+    }
+    assert total_frames == 5120u64
+    assert vein.ws.Hub.stats(hub).broadcast_enqueued == 5120u64
+}
+
+test "ws stress: large fragmented binary message reassembles over incremental chunks" {
+    let cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig {
+        ping_interval_ms: 0u64,
+        max_message: 1_048_576u64,
+    }
+    let conn: vein.ws.Connection = vein.ws.Connection.new(1u64, cfg, 0u64)
+    let payload: Vec<u8> = []
+    let size: u64 = 262_144u64
+    let i: u64 = 0u64
+    while i < size {
+        payload.push_byte(((i * 31u64 + 7u64) % 256u64).to_u8())
+        i += 1u64
+    }
+    let mask: [u8; 4] = [9u8, 8u8, 7u8, 6u8]
+    let wire: Vec<u8> = []
+    let part: u64 = 32_768u64
+    let off: u64 = 0u64
+    let first: bool = true
+    while off < size {
+        let end: u64 = if off + part > size { size } else { off + part }
+        let fin: bool = end >= size
+        let opcode: vein.ws.Opcode = if first { .Binary } else { .Continuation }
+        let chunk: Vec<u8> = vein.ws.encode_frame(fin, false, opcode, payload[off..end], Option.Some(mask))
+        wire.push_bytes(chunk.view_of())
+        first = false
+        off = end
+    }
+    // Feed the wire in 1 KiB socket-sized chunks (frame boundaries split arbitrarily).
+    let messages: u64 = 0u64
+    let seen_len: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < wire.len() {
+        let end: u64 = if pos + 1024u64 > wire.len() { wire.len() } else { pos + 1024u64 }
+        let events: Vec<vein.ws.ConnEvent> = vein.ws.Connection.feed_rx(mut conn, wire[pos..end], 0u64)
+        for ev in move events {
+            match ev {
+                .Message { message } => {
+                    messages += 1u64
+                    assert message.opcode is .Binary
+                    assert message.payload.len() == size
+                    assert message.payload[0u64] == payload[0u64]
+                    assert message.payload[size - 1u64] == payload[size - 1u64]
+                    seen_len = message.payload.len()
+                },
+                _ => {},
+            }
+        }
+        pos = end
+    }
+    assert messages == 1u64 && seen_len == size
+    assert vein.ws.Connection.bytes_received(conn) == wire.len()
+}
+
+test "ws stress: recovery session replay and ack across many sessions" {
+    let hub: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub)
+    assert vein.ws.Hub.set_recovery_limits(hub, 64u64, 65_536u64)
+    let cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig { ping_interval_ms: 0u64 }
+    let sessions: Vec<str> = []
+    for s in 0..32u64 {
+        let key: str = "stress-session-$s"
+        let first = vein.ws.Hub.open_session(hub, key, cfg.clone(), 0u64)
+        let _ = vein.ws.Hub.subscribe(hub, first.id, "load")
+        let _ = vein.ws.Hub.remove(hub, first.id)
+        for m in 0..12u64 {
+            assert vein.ws.Hub.send_session_text(hub, key, "offline-$s-$m", 10u64) is .Enqueued
+        }
+        sessions.push(key)
+    }
+    let resumed_ok: u64 = 0u64
+    for key in sessions {
+        let attach = vein.ws.Hub.open_session(hub, key, cfg.clone(), 100u64)
+        assert attach.resumed
+        assert attach.replayed_messages == 12u64
+        let out: Vec<u8> = vein.ws.Hub.next_outbound(hub, attach.id, 0u64)
+        assert wst_text_frames(out) == 12u64
+        assert vein.ws.Hub.ack_session(hub, key, 1000u64) == 12u64
+        let info_opt = vein.ws.Hub.session_info(hub, key)
+        let .Some(info) = info_opt else { assert false; return }
+        assert info.pending_messages == 0u64
+        assert vein.ws.Hub.remove(hub, attach.id)
+        resumed_ok += 1u64
+    }
+    assert resumed_ok == 32u64
+    assert vein.ws.Hub.session_count(hub) == 32u64
+    assert vein.ws.Hub.expire_sessions_config(hub, 200u64) == 0u64
+    assert vein.ws.Hub.set_recovery_ttl(hub, 50u64)
+    assert vein.ws.Hub.expire_sessions_config(hub, 200u64) == 32u64
+}

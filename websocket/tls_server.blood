@@ -287,6 +287,7 @@ fn tls_server_handshake_plain(mut s: WsTlsServer, mut meta: TlsMeta, data: [u8],
             meta.pending_tx.push_bytes(std.bytes.of_str(response).view_of())
             let cfg: ConnectionConfig = s.config.connection.clone()
             cfg.deflate = result.deflate
+            // Response text is built below; deflate_response is already part of HandshakeResult.
             let id: u64 = Hub.open(s.hub, cfg, now_ms)
             meta.hub_id = id
             meta.handshaken = true
