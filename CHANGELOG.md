@@ -11,6 +11,8 @@ version heading before tagging a release.
 
 ## [Unreleased]
 
+## [0.1.100] - 2026-12-27
+
 ### Added
 
 - **Validation metadata and localization**: `FieldError` gains optional `code`, `expected` and
