@@ -1,4 +1,4 @@
-/// Token-bucket rate-limiting middleware backed by `pkg/ratelimit`.
+/// Token-bucket and fixed/sliding-window rate-limiting middleware backed by `pkg/ratelimit`.
 namespace vein
 
 /// Config key holding the token replenishment rate (requests per second).
@@ -18,6 +18,10 @@ pub const RATE_LIMIT_WINDOW_MAX_CONFIG: str = "vein.ratelimit.window.max"
 /// Config key holding the window length in seconds for fixed/sliding window limiters.
 pub const RATE_LIMIT_WINDOW_SECS_CONFIG: str = "vein.ratelimit.window.secs"
 
+priv const RATE_LIMIT_SPECS_COUNT_CONFIG: str = "vein.ratelimit.specs.count"
+priv const RATE_LIMIT_SPEC_PREFIX: str = "vein.ratelimit.spec."
+priv const RATE_LIMIT_INSTALLED_CONFIG: str = "vein.ratelimit.installed"
+
 /// Counter state for one fixed or sliding window rate-limit bucket.
 @derive(Copy, std.Eq, std.Show)
 pub struct RateWindowState {
@@ -30,6 +34,10 @@ pub struct RateWindowState {
 /// may burst up to `burst` requests and is replenished at `requests_per_second` tokens per
 /// second. Rejected requests get `429 Too Many Requests`, `Retry-After` (whole seconds), and
 /// `{"error":"rate limit exceeded"}` without running the handler.
+///
+/// Multiple limiter builders can be stacked on the same stack or group (for example a token
+/// bucket plus a fixed window cap); each registered limiter is enforced once, in registration
+/// order, against its own bucket state.
 ///
 ///     e.rate_limit(100, 20)
 pub fn Engine.rate_limit(mut e: Engine, requests_per_second: u64, burst: u64) {
@@ -46,11 +54,7 @@ pub fn Engine.rate_limit_global(mut e: Engine, requests_per_second: u64, burst: 
 /// `"header:<Name>"` (arbitrary request header). Missing credentials fall back to the client IP
 /// so unauthenticated callers share an IP bucket rather than one global bucket.
 pub fn Engine.rate_limit_with(mut e: Engine, requests_per_second: u64, burst: u64, key_source: str) {
-    e.set_config(RATE_LIMIT_RPS_CONFIG, rate_limit_decimal(requests_per_second))
-    e.set_config(RATE_LIMIT_BURST_CONFIG, rate_limit_decimal(burst))
-    e.set_config(RATE_LIMIT_SCOPE_CONFIG, key_source)
-    e.set_config(RATE_LIMIT_ALGORITHM_CONFIG, "token_bucket")
-    e.use(rate_limit_guard)
+    rate_limit_register(mut e, "token_bucket", requests_per_second, burst, key_source)
 }
 
 /// Adds a fixed-window rate limiter: each key may make at most `max_requests` requests per
@@ -69,11 +73,38 @@ pub fn Engine.rate_limit_sliding(mut e: Engine, max_requests: u64, window_secs: 
 
 /// Shared setup for window-based limiters; `algorithm` is `"fixed_window"` or `"sliding_window"`.
 pub fn Engine.rate_limit_window(mut e: Engine, max_requests: u64, window_secs: u64, key_source: str, algorithm: str) {
-    e.set_config(RATE_LIMIT_ALGORITHM_CONFIG, algorithm)
-    e.set_config(RATE_LIMIT_WINDOW_MAX_CONFIG, rate_limit_decimal(max_requests))
-    e.set_config(RATE_LIMIT_WINDOW_SECS_CONFIG, rate_limit_decimal(window_secs))
-    e.set_config(RATE_LIMIT_SCOPE_CONFIG, key_source)
-    e.use(rate_limit_guard)
+    rate_limit_register(mut e, algorithm, max_requests, window_secs, key_source)
+}
+
+/// Records one limiter on the engine config (`kind|a|b|scope`) and installs the single guard in
+/// the current middleware stack when it is not already present. Each limiter gets its own config
+/// slot so stacking token-bucket and window limiters no longer overwrites or double-runs them.
+priv fn rate_limit_register(mut e: Engine, kind: str, a: u64, b: u64, scope: str) {
+    let count_text: Option<str> = e.config(RATE_LIMIT_SPECS_COUNT_CONFIG)
+    let count: u64 = match count_text {
+        .Some(raw) => std.num.parse_u64(raw.trim()) ?? 0u64,
+        .None => 0u64,
+    }
+    let idx_text: str = rate_limit_decimal(count)
+    let spec: str = "${kind}|${rate_limit_decimal(a)}|${rate_limit_decimal(b)}|${scope}"
+    e.set_config("${RATE_LIMIT_SPEC_PREFIX}${idx_text}", spec)
+    e.set_config(RATE_LIMIT_SPECS_COUNT_CONFIG, rate_limit_decimal(count + 1u64))
+    // Keep the legacy single-limiter keys in sync for introspection and manual guard setups.
+    if kind == "token_bucket" {
+        e.set_config(RATE_LIMIT_RPS_CONFIG, rate_limit_decimal(a))
+        e.set_config(RATE_LIMIT_BURST_CONFIG, rate_limit_decimal(b))
+        e.set_config(RATE_LIMIT_SCOPE_CONFIG, scope)
+        e.set_config(RATE_LIMIT_ALGORITHM_CONFIG, "token_bucket")
+    } else {
+        e.set_config(RATE_LIMIT_ALGORITHM_CONFIG, kind)
+        e.set_config(RATE_LIMIT_WINDOW_MAX_CONFIG, rate_limit_decimal(a))
+        e.set_config(RATE_LIMIT_WINDOW_SECS_CONFIG, rate_limit_decimal(b))
+        e.set_config(RATE_LIMIT_SCOPE_CONFIG, scope)
+    }
+    if e.config(RATE_LIMIT_INSTALLED_CONFIG) is .None {
+        e.set_config(RATE_LIMIT_INSTALLED_CONFIG, "1")
+        e.use(rate_limit_guard)
+    }
 }
 
 priv fn rate_limit_ip_part(c: Context) -> str {
@@ -121,20 +152,39 @@ priv fn rate_limit_client_key(c: Context, scope: str) -> str {
     ip
 }
 
-priv fn rate_limit_window_guard(mut c: Context, algorithm: str) {
-    let max_requests: u64 = std.num.parse_u64((c.config(RATE_LIMIT_WINDOW_MAX_CONFIG) ?? "0").trim()) ?? 0u64
-    if max_requests == 0u64 {
-        c.next()
-        return
-    }
-    let secs: u64 = std.num.parse_u64((c.config(RATE_LIMIT_WINDOW_SECS_CONFIG) ?? "1").trim()) ?? 1u64
+priv fn rate_limit_token_check(c: Context, rps: u64, burst: u64, scope: str, slot: str) -> ratelimit.Decision {
+    let client: str = rate_limit_client_key(c, scope)
+    let bucket_key: str = "$slot:$rps:$burst:$scope:$client"
+    let now: u64 = std.perf.now_ns()
+    std.sync.Shared.with_mutex<TelemetryState, ratelimit.Decision>(c.telemetry, |mut st: TelemetryState| -> ratelimit.Decision {
+        if st.limiters.len() >= 4096u64 && !st.limiters.contains(bucket_key) {
+            st.limiters.clear()
+        }
+        let existing: Option<ratelimit.Limiter> = st.limiters.remove(bucket_key.clone())
+        match move existing {
+            .Some(lim) => {
+                let d: ratelimit.Decision = lim.check(now)
+                st.limiters.insert(bucket_key.clone(), move lim)
+                d
+            },
+            .None => {
+                let lim: ratelimit.Limiter = ratelimit.Limiter.new(ratelimit.Config.per_second(rps, burst))
+                let d: ratelimit.Decision = lim.check(now)
+                st.limiters.insert(bucket_key.clone(), move lim)
+                d
+            },
+        }
+    })
+}
+
+priv fn rate_limit_window_check(c: Context, algorithm: str, max_requests: u64, secs: u64, scope: str, slot: str) -> (bool, u64) {
+    if max_requests == 0u64 { return (true, 0u64) }
     let safe_secs: u64 = if secs == 0u64 { 1u64 } else if secs > 1_000_000_000u64 { 1_000_000_000u64 } else { secs }
     let window_ns: u64 = safe_secs * 1_000_000_000u64
-    let scope: str = c.config(RATE_LIMIT_SCOPE_CONFIG) ?? "ip"
     let client: str = rate_limit_client_key(c, scope)
-    let bucket_key: str = "$algorithm:$max_requests:$safe_secs:$scope:$client"
+    let bucket_key: str = "$slot:$algorithm:$max_requests:$safe_secs:$scope:$client"
     let now: u64 = std.perf.now_ns()
-    let result: (bool, u64) = std.sync.Shared.with_mutex<TelemetryState, (bool, u64)>(c.telemetry, |mut st: TelemetryState| -> (bool, u64) {
+    std.sync.Shared.with_mutex<TelemetryState, (bool, u64)>(c.telemetry, |mut st: TelemetryState| -> (bool, u64) {
         if st.windows.len() >= 4096u64 && !st.windows.contains(bucket_key) {
             st.windows.clear()
         }
@@ -190,23 +240,84 @@ priv fn rate_limit_window_guard(mut c: Context, algorithm: str) {
         st.windows.insert(bucket_key.clone(), state)
         (allowed, retry_ns)
     })
-    if result.0 {
-        c.next()
-    } else {
-        let secs_wait: u64 = (result.1 + 999_999_999u64) / 1_000_000_000u64
-        let wait: u64 = if secs_wait == 0u64 { 1u64 } else { secs_wait }
-        c.header_set("Retry-After", rate_limit_decimal(wait))
-        c.abort_with_json<BindError>(429u16, BindError { error: "rate limit exceeded" })
-    }
 }
+
+priv fn rate_limit_reject(mut c: Context, retry_ns: u64) {
+    let secs_wait: u64 = (retry_ns + 999_999_999u64) / 1_000_000_000u64
+    let wait: u64 = if secs_wait == 0u64 { 1u64 } else { secs_wait }
+    c.header_set("Retry-After", rate_limit_decimal(wait))
+    c.abort_with_json<BindError>(429u16, BindError { error: "rate limit exceeded" })
+}
+
 /// Rate-limit middleware; see `Engine.rate_limit`.
 ///
 /// State lives in the engine-wide telemetry table (bounded to 4096 limiter buckets; the table is
-/// cleared when full so unique spoofed client keys cannot grow memory without bound).
+/// cleared when full so unique spoofed client keys cannot grow memory without bound). A route
+/// snapshot can carry several limiter specs; they are checked in registration order and the first
+/// denial answers `429`. When no specs are configured (`Engine.rate_limit_*` was not used), the
+/// guard falls back to the legacy single-limiter config keys.
 pub fn rate_limit_guard(mut c: Context) {
+    let count_text: Option<str> = c.config(RATE_LIMIT_SPECS_COUNT_CONFIG)
+    let count: u64 = match count_text {
+        .Some(raw) => std.num.parse_u64(raw.trim()) ?? 0u64,
+        .None => 0u64,
+    }
+    if count > 0u64 {
+        let i: u64 = 0u64
+        while i < count {
+            let slot: str = rate_limit_decimal(i)
+            let spec_opt: Option<str> = c.config("${RATE_LIMIT_SPEC_PREFIX}${slot}")
+            match spec_opt {
+                .Some(spec) => {
+                    let parts: Vec<str> = spec.split("|")
+                    if parts.len() >= 4u64 {
+                        let kind: str = parts[0u64].trim().clone()
+                        let a: u64 = std.num.parse_u64(parts[1u64].trim()) ?? 0u64
+                        let b: u64 = std.num.parse_u64(parts[2u64].trim()) ?? 0u64
+                        let scope: str = parts[3u64].trim().clone()
+                        if kind == "token_bucket" {
+                            if a > 0u64 {
+                                let decision: ratelimit.Decision = rate_limit_token_check(c, a, b, scope, slot)
+                                match decision {
+                                    .Allowed => {},
+                                    .Denied { retry_after_ns } => {
+                                        rate_limit_reject(mut c, retry_after_ns)
+                                        return
+                                    },
+                                    .ExceedsBurst => {
+                                        rate_limit_reject(mut c, 1_000_000_000u64)
+                                        return
+                                    },
+                                }
+                            }
+                        } else {
+                            let result: (bool, u64) = rate_limit_window_check(c, kind, a, b, scope, slot)
+                            if !result.0 {
+                                rate_limit_reject(mut c, result.1)
+                                return
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+            i += 1u64
+        }
+        c.next()
+        return
+    }
+    // Legacy path: manual config keys plus `e.use(rate_limit_guard)` without a builder call.
     let algorithm: str = c.config(RATE_LIMIT_ALGORITHM_CONFIG) ?? "token_bucket"
     if algorithm == "fixed_window" || algorithm == "sliding_window" {
-        rate_limit_window_guard(mut c, algorithm)
+        let max_requests: u64 = std.num.parse_u64((c.config(RATE_LIMIT_WINDOW_MAX_CONFIG) ?? "0").trim()) ?? 0u64
+        let secs: u64 = std.num.parse_u64((c.config(RATE_LIMIT_WINDOW_SECS_CONFIG) ?? "1").trim()) ?? 1u64
+        let scope: str = c.config(RATE_LIMIT_SCOPE_CONFIG) ?? "ip"
+        let result: (bool, u64) = rate_limit_window_check(c, algorithm, max_requests, secs, scope, "legacy")
+        if result.0 {
+            c.next()
+        } else {
+            rate_limit_reject(mut c, result.1)
+        }
         return
     }
     let rps_opt: Option<str> = c.config(RATE_LIMIT_RPS_CONFIG)
@@ -215,45 +326,20 @@ pub fn rate_limit_guard(mut c: Context) {
         return
     }
     let rps: u64 = std.num.parse_u64(rps_text.trim()) ?? 0u64
+    if rps == 0u64 {
+        c.next()
+        return
+    }
     let burst: u64 = match c.config(RATE_LIMIT_BURST_CONFIG) {
         .Some(v) => std.num.parse_u64(v.trim()) ?? rps,
         .None => rps,
     }
     let scope: str = c.config(RATE_LIMIT_SCOPE_CONFIG) ?? "ip"
-    let client: str = rate_limit_client_key(c, scope)
-    let bucket_key: str = "$rps:$burst:$scope:$client"
-    let now: u64 = std.perf.now_ns()
-    let decision: ratelimit.Decision = std.sync.Shared.with_mutex<TelemetryState, ratelimit.Decision>(c.telemetry, |mut st: TelemetryState| -> ratelimit.Decision {
-        if st.limiters.len() >= 4096u64 && !st.limiters.contains(bucket_key) {
-            st.limiters.clear()
-        }
-        let existing: Option<ratelimit.Limiter> = st.limiters.remove(bucket_key.clone())
-        match move existing {
-            .Some(lim) => {
-                let d: ratelimit.Decision = lim.check(now)
-                st.limiters.insert(bucket_key.clone(), move lim)
-                d
-            },
-            .None => {
-                let lim: ratelimit.Limiter = ratelimit.Limiter.new(ratelimit.Config.per_second(rps, burst))
-                let d: ratelimit.Decision = lim.check(now)
-                st.limiters.insert(bucket_key.clone(), move lim)
-                d
-            },
-        }
-    })
+    let decision: ratelimit.Decision = rate_limit_token_check(c, rps, burst, scope, "legacy")
     match decision {
         .Allowed => c.next(),
-        .Denied { retry_after_ns } => {
-            let secs: u64 = (retry_after_ns + 999_999_999u64) / 1_000_000_000u64
-            let wait: u64 = if secs == 0u64 { 1u64 } else { secs }
-            c.header_set("Retry-After", rate_limit_decimal(wait))
-            c.abort_with_json<BindError>(429u16, BindError { error: "rate limit exceeded" })
-        },
-        .ExceedsBurst => {
-            c.header_set("Retry-After", "1")
-            c.abort_with_json<BindError>(429u16, BindError { error: "rate limit exceeded" })
-        },
+        .Denied { retry_after_ns } => rate_limit_reject(mut c, retry_after_ns),
+        .ExceedsBurst => rate_limit_reject(mut c, 1_000_000_000u64),
     }
 }
 

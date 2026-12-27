@@ -74,10 +74,32 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
     }
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let worker_max_body: Option<u64> = engine.worker_pool_cfg.max_request_bytes
         for i in 0..engine.route_table.len() {
             let r = engine.route_table[i]
-            b.add(r.method, r.router_path, i.to_u32(), http.RoutePolicy { route_kind: r.kind })?
+            let plan: http.BodyPlan = if r.worker {
+                http.BodyPlan.Worker { max_bytes: worker_max_body }
+            } else {
+                http.BodyPlan.Buffer {}
+            }
+            b.add(r.method, r.router_path, i.to_u32(), http.RoutePolicy { route_kind: r.kind, body_plan: plan })?
         }
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let rid: u32 = req.route_id()
+        if req.match_status == 200u16 && rid != http.NO_ROUTE && rid.to_u64() < engine.route_table.len() {
+            let r = engine.route_table[rid.to_u64()]
+            if r.worker {
+                if Engine.is_shutdown_requested(engine) {
+                    return http.ExchangeHeadVerdict.Reply(http.Response.text(503u16, "Service Unavailable"))
+                }
+                if !route_accepts_request(r, req) {
+                    return http.ExchangeHeadVerdict.Reply(http.Response.text(404u16, "404 page not found"))
+                }
+            }
+        }
+        http.ExchangeHeadVerdict.Proceed
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -785,6 +807,27 @@ priv fn ws_drive_sockets(
     }
 }
 
+/// Wait bound for the exchange loop while a shutdown is pending. When worker requests are
+/// still in flight, defer starting the reactor drain (which would close their deferred
+/// connections as idle `Phase.Upgraded` slots) and wake promptly to harvest their completions.
+priv fn exchange_shutdown_wait_cap(
+    stopping: bool,
+    draining: bool,
+    ws_live_count: u64,
+    tick_ms: Option<u64>,
+    now_ms: u64,
+    next_tick_ms: u64,
+    cron_next_ms: Option<u64>,
+) -> Option<u64> needs { http.WorkerLane } {
+    if stopping && !draining {
+        if http.WorkerLane.in_flight() > 0u64 {
+            return Option.Some { value: WS_SERVICE_MS }
+        }
+        return Option.Some { value: 0u64 }
+    }
+    exchange_wait_cap(draining, ws_live_count, tick_ms, now_ms, next_tick_ms, cron_next_ms)
+}
+
 /// One reactor turn for the exchange loop: dispatch HTTP/SSE work, flush SSE frames, adopt
 /// upgrades, start WebSocket sessions, and drive them. While `draining`, live sessions get their
 /// `1001 going away` close (new sessions are closed without running `Open`) and sessions still
@@ -861,6 +904,12 @@ priv fn serve_exchange_poll(
     let claimed: bool = http.SseHub.claim_reactor(rid, http.OffloadWake.from_waker(move waker))
     let _ = claimed
     defer http.SseHub.release_reactor(rid)
+    let worker_claimed: bool = false
+    if http.WorkerLane.is_active() {
+        let worker_waker: std.sys.Waker = r.waker()?
+        worker_claimed = http.WorkerLane.claim_reactor(rid, http.OffloadWake.from_waker(move worker_waker))
+    }
+    defer { if worker_claimed { http.WorkerLane.release_reactor(rid) } }
     let date_cache: http.DateCache = http.DateCache.new()
     // Non-blocking WebSocket sessions: our own poller, driven every turn (never blocks).
     let ws_poll: std.sys.Poller = std.sys.Poll.open()?
@@ -869,24 +918,32 @@ priv fn serve_exchange_poll(
     let ws_events: Vec<std.sys.PollEvent> = []
     let eff_tick: Option<u64> = normalize_tick_ms(options.tick_ms)
     let next_tick_ms: u64 = first_tick_at(eff_tick, std.sys.Clock.now() / 1_000_000u64)
+    let stopping: bool = false
     let ws_until_ms: u64 = 0u64
     while true {
         let before_ms: u64 = std.sys.Clock.now() / 1_000_000u64
         let cron_next: Option<u64> = CronControl.next_ms()
-        let wait_cap: Option<u64> = exchange_wait_cap(r.is_draining(), ws_live.len(), eff_tick, before_ms, next_tick_ms, cron_next)
+        let wait_cap: Option<u64> = exchange_shutdown_wait_cap(stopping, r.is_draining(), ws_live.len(), eff_tick, before_ms, next_tick_ms, cron_next)
         r.wait_until(before_ms, wait_cap)?
         let cur: http.Now = date_cache.now()
         if !r.is_draining() {
-            if Shutdown.is_requested(stop) {
-                r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
-                ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+            if stopping || Shutdown.is_requested(stop) {
+                stopping = true
+                if http.WorkerLane.in_flight() == 0u64 {
+                    r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+                    ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+                }
             } else {
                 let _cron_fired: u64 = CronControl.tick(cur.ms)
                 match tick_due(eff_tick, cur.ms, next_tick_ms) {
                     .Some(ms) => match on_tick(ms) {
                         .Stop => {
-                            r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
-                            ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+                            stopping = true
+                            Shutdown.request(stop)
+                            if http.WorkerLane.in_flight() == 0u64 {
+                                r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+                                ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+                            }
                         },
                         .Continue => next_tick_ms = next_tick_after(eff_tick, cur.ms, next_tick_ms),
                     },
@@ -895,6 +952,10 @@ priv fn serve_exchange_poll(
             }
         }
         exchange_turn(mut r, transport, router, session, cur, mut ws_poll, mut ws_live, mut ws_events, r.is_draining(), ws_until_ms)?
+        if stopping && !r.is_draining() && http.WorkerLane.in_flight() == 0u64 {
+            r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+            ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+        }
         if r.is_drained() && ws_live.len() == 0u64 { break }
     }
 }
@@ -923,6 +984,12 @@ priv fn serve_exchange_poll_signals(
     let claimed: bool = http.SseHub.claim_reactor(rid, http.OffloadWake.from_waker(move waker))
     let _ = claimed
     defer http.SseHub.release_reactor(rid)
+    let worker_claimed: bool = false
+    if http.WorkerLane.is_active() {
+        let worker_waker: std.sys.Waker = r.waker()?
+        worker_claimed = http.WorkerLane.claim_reactor(rid, http.OffloadWake.from_waker(move worker_waker))
+    }
+    defer { if worker_claimed { http.WorkerLane.release_reactor(rid) } }
     let watched: bool = false
     match std.sys.Signals.poll_fd(signals) {
         .Some(sfd) => {
@@ -946,18 +1013,23 @@ priv fn serve_exchange_poll_signals(
     let ws_events: Vec<std.sys.PollEvent> = []
     let eff_tick: Option<u64> = normalize_tick_ms(options.tick_ms)
     let next_tick_ms: u64 = first_tick_at(eff_tick, std.sys.Clock.now() / 1_000_000u64)
+    let stopping: bool = false
     let ws_until_ms: u64 = 0u64
     while true {
         let before_ms: u64 = std.sys.Clock.now() / 1_000_000u64
         let cron_next: Option<u64> = CronControl.next_ms()
-        let wait_cap: Option<u64> = exchange_wait_cap(r.is_draining(), ws_live.len(), eff_tick, before_ms, next_tick_ms, cron_next)
+        let wait_cap: Option<u64> = exchange_shutdown_wait_cap(stopping, r.is_draining(), ws_live.len(), eff_tick, before_ms, next_tick_ms, cron_next)
         r.wait_until(before_ms, wait_cap)?
         let cur: http.Now = date_cache.now()
         if !r.is_draining() {
-            let signal_hit: bool = std.sys.Signals.try_recv(signals)? is .Some(_)
-            if signal_hit || Shutdown.is_requested(stop) {
-                r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
-                ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+            let signal_hit: bool = if stopping { false } else { std.sys.Signals.try_recv(signals)? is .Some(_) }
+            if stopping || signal_hit || Shutdown.is_requested(stop) {
+                stopping = true
+                Shutdown.request(stop)
+                if http.WorkerLane.in_flight() == 0u64 {
+                    r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+                    ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+                }
                 if watched {
                     match std.sys.Signals.poll_fd(signals) {
                         .Some(sfd) => r.unwatch_signal_fd(sfd),
@@ -970,8 +1042,12 @@ priv fn serve_exchange_poll_signals(
                 match tick_due(eff_tick, cur.ms, next_tick_ms) {
                     .Some(ms) => match on_tick(ms) {
                         .Stop => {
-                            r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
-                            ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+                            stopping = true
+                            Shutdown.request(stop)
+                            if http.WorkerLane.in_flight() == 0u64 {
+                                r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+                                ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+                            }
                             if watched {
                                 match std.sys.Signals.poll_fd(signals) {
                                     .Some(sfd) => r.unwatch_signal_fd(sfd),
@@ -987,6 +1063,10 @@ priv fn serve_exchange_poll_signals(
             }
         }
         exchange_turn(mut r, transport, router, session, cur, mut ws_poll, mut ws_live, mut ws_events, r.is_draining(), ws_until_ms)?
+        if stopping && !r.is_draining() && http.WorkerLane.in_flight() == 0u64 {
+            r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+            ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+        }
         if r.is_drained() && ws_live.len() == 0u64 { break }
     }
 }
@@ -1150,6 +1230,26 @@ pub fn run_exchange_on_signals(move e: Engine, addr: str) needs { std.sys.Net, s
 /// Top-level form of `Engine.run_exchange_on_signals_with`.
 pub fn run_exchange_on_signals_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
     e.run_exchange_on_signals_with(addr, on_tick)?
+}
+
+/// Top-level form of `Engine.run_exchange_workers`.
+pub fn run_exchange_workers(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+    e.run_exchange_workers(addr)?
+}
+
+/// Top-level form of `Engine.run_exchange_workers_with`.
+pub fn run_exchange_workers_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+    e.run_exchange_workers_with(addr, on_tick)?
+}
+
+/// Top-level form of `Engine.run_exchange_workers_on_signals`.
+pub fn run_exchange_workers_on_signals(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+    e.run_exchange_workers_on_signals(addr)?
+}
+
+/// Top-level form of `Engine.run_exchange_workers_on_signals_with`.
+pub fn run_exchange_workers_on_signals_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+    e.run_exchange_workers_on_signals_with(addr, on_tick)?
 }
 
 // ---------------------------------------------------------------------------

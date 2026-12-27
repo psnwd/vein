@@ -198,6 +198,18 @@ Jobs and cron: `e.job_queue()` returns a `JobQueue`; `c.enqueue_job(...)`; `e.cr
 
 App (buffered) server: `run`, `run_with`, `run_on_signals`, `run_on_signals_with`.
 Exchange (streaming, SSE, WebSocket) server: the same names with `run_exchange_`.
+Exchange worker server: `run_exchange_workers`, `run_exchange_workers_with`,
+`run_exchange_workers_on_signals`, `run_exchange_workers_on_signals_with` (needs an application
+`http.WorkerHandler` layer and `std.tasks.Tasks`). Worker routes: `get_worker`, `post_worker`,
+`put_worker`, `patch_worker`, `delete_worker`, `head_worker`, `any_worker`, `worker_route`,
+`*_named` forms, `worker_routes(e)`, `worker_route_id(e, name)`, `set_worker_pool(config)`,
+`worker_pool_config()`, `WorkerPoolConfig { workers, max_in_flight, retry_after_secs,
+max_response_bytes, max_request_bytes }`. Worker routes dispatch by `meta.route_id`; vein
+middleware does not run on workers. Upstream worker limits: generic `fn(mut Context)` handlers
+cannot be shared to workers yet (Blood P0), queue wait/saturation metrics are unavailable
+(`WorkerPool.in_flight()` is an admitted count, not queue depth), and shutdown cannot interrupt a
+blocked worker (timeouts/deadlines are not cancellation); see
+`docs/guides/serving.md#worker-execution-limitations` and `TODO_LATER.md`.
 Transports: `run_tls*`, `run_unix*`, `run_h2`, `run_h2_tls` (plus top-level `vein.` forms).
 Multiple listeners: `vein.Engine.share(e)` clones routes/hooks/config and shares store,
 shutdown, telemetry and cron state; each linear handle needs its own `run*` call or `close`.
@@ -257,7 +269,7 @@ Exchange in-memory (`provide { ..., http.SseHub.None, vein.VeinExchange(move e) 
 `vein.xpost_json`, `vein.xrequest`, `vein.xrequest_json`.
 
 Live loopback (needs `std.sys.Host`, `std.tasks.PoolTasks`, and an `http.SseHub` for exchange):
-`vein.live_serve`, `vein.live_serve_exchange`, `vein.live_serve_h2`, `vein.live_serve_h2_tls`;
+`vein.live_serve`, `vein.live_serve_exchange`, `vein.live_serve_exchange_workers`, `vein.live_serve_h2`, `vein.live_serve_h2_tls`;
 `vein.live_get`, `vein.live_post_json`, `vein.live_request`, `vein.live_request_bytes`,
 `vein.live_post_bytes`, `vein.live_post_multipart`, `vein.live_multipart_body`, `vein.LiveFile`;
 `vein.live_client(srv)` / `LiveClient` (`get`, `post_json`, `request`, `request_bytes`,

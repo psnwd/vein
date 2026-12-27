@@ -265,7 +265,10 @@ fn ws_echo(mut ws: vein.WsConn) {
   one `run_exchange` server. While any WebSocket session is open, the reactor wait is capped at a
   few milliseconds so the socket poller is serviced promptly; normal reactor events (HTTP, SSE
   publishes) still wake it immediately. As with HTTP handlers, a WebSocket handler must not block:
-  it is called on the reactor thread and returns quickly after queueing its replies.
+  the framework invokes it synchronously on the reactor thread and it returns quickly after
+  queueing its replies. Blood worker threads and structured tasks created in `main` are separate
+  and can be used for background work, but the handler contract itself has no await or resume
+  step.
 
 ## Testing Exchange routes in memory
 

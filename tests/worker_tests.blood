@@ -1,0 +1,583 @@
+namespace vein.tests
+
+// Phase 1 worker-lane tests: `Engine.*_worker` routes run on an application-provided
+// `http.WorkerHandler` through `http.WorkerPool` / `http.WorkerLane.FromPool`, while normal
+// routes stay on the Exchange reactor.
+
+priv shareable service WkGate {
+    fn started() -> u64;
+    fn mark_started();
+    fn released() -> bool;
+    fn wait_released();
+    fn release();
+    fn reset();
+    fn worker_hits() -> u64;
+    fn mark_worker();
+    fn item_hits() -> u64;
+    fn mark_item();
+}
+
+priv layer WkGateMem: WkGate {
+    let started_n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let go: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0u8)
+    let flag: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let wh: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let ih: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn started() -> u64 { started_n.load(std.sync.Ordering.Acquire) }
+    fn mark_started() { let _ = started_n.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn released() -> bool { go.load(std.sync.Ordering.Acquire) != 0u8 }
+    fn wait_released() {
+        while go.load(std.sync.Ordering.Acquire) == 0u8 {
+            let _ = flag.wait_timeout(50_000_000u64)
+        }
+    }
+    fn release() {
+        go.store(1u8, std.sync.Ordering.Release)
+        flag.notify_all()
+    }
+    fn reset() {
+        started_n.store(0u64, std.sync.Ordering.Release)
+        go.store(0u8, std.sync.Ordering.Release)
+    }
+    fn worker_hits() -> u64 { wh.load(std.sync.Ordering.Acquire) }
+    fn mark_worker() { let _ = wh.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn item_hits() -> u64 { ih.load(std.sync.Ordering.Acquire) }
+    fn mark_item() { let _ = ih.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+}
+
+/// Application-provided worker handler. Route ids match `wk_register_all` (index in the engine
+/// route table): 0 `/fast` (reactor), 1 `/work/:id`, 2 `POST /work`, 3 `/block/:tag`,
+/// 4 `/fail`, 5 `/needs`, 6 `/items/:id<int>`, 7 `/shutdown` (reactor), 8 SSE, 9 WebSocket.
+priv layer WkHandler: http.WorkerHandler needs { WkGate, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid: u32 = meta.route_id
+        let resp: http.Response = if rid == 1u32 {
+            WkGate.mark_worker()
+            let id: str = req.param(0u64) ?? ""
+            let r: http.Response = http.Response.text(200u16, "worker:$id")
+            http.Response.with_header(move r, "X-Worker", "1")
+        } else if rid == 2u32 {
+            WkGate.mark_worker()
+            let body_txt: str = (try std.bytes.to_str(req.body_bytes())).ok() ?? ""
+            http.Response.text(200u16, "worker-post:$body_txt")
+        } else if rid == 3u32 {
+            WkGate.mark_worker()
+            let tag: str = req.param(0u64) ?? ""
+            WkGate.mark_started()
+            WkGate.wait_released()
+            http.Response.text(200u16, "unblocked:$tag")
+        } else if rid == 4u32 {
+            WkGate.mark_worker()
+            http.Response.text(500u16, "worker-failed")
+        } else if rid == 5u32 {
+            WkGate.mark_worker()
+            let now: u64 = std.sys.Clock.now()
+            let hits: u64 = WkGate.worker_hits()
+            let label: str = if now > 0u64 { "needs-ok" } else { "needs-bad" }
+            http.Response.text(200u16, "$label:$hits")
+        } else if rid == 6u32 {
+            WkGate.mark_item()
+            let id: str = req.param(0u64) ?? ""
+            http.Response.text(200u16, "item:$id")
+        } else {
+            http.Response.text(500u16, "unknown-worker-route:$rid")
+        }
+        http.Outcome.Reply(move resp)
+    }
+}
+
+pub fn wk_fast(mut c: vein.Context) {
+    c.string(200u16, "fast-ok")
+}
+
+pub fn wk_inline(mut c: vein.Context) {
+    c.string(200u16, "inline-fallback")
+}
+
+pub fn wk_shutdown(mut c: vein.Context) {
+    c.string(200u16, "bye")
+    c.request_shutdown()
+}
+
+pub fn wk_sse(mut c: vein.Context) {
+    c.header_set("X-Stream", "yes")
+}
+
+pub fn wk_ws(mut ws: vein.WsConn) {
+    if ws.kind() is .Open {
+        ws.send_text("ws-ready")
+    } else if ws.kind() is .Text {
+        let t: str = ws.text()
+        ws.send_text("ws:$t")
+    }
+}
+
+priv fn wk_register_all(mut e: vein.Engine, cfg: vein.WorkerPoolConfig) {
+    e.set_worker_pool(cfg)
+    e.set_server_config(vein.ServerConfig { tick_ms: Option.Some(5u64), drain_ms: 2_000u64 })
+    e.get("/fast", wk_fast)
+    e.get_worker_named("work_item", "/work/:id", wk_inline)
+    e.post_worker_named("work_post", "/work", wk_inline)
+    e.get_worker_named("work_block", "/block/:tag", wk_inline)
+    e.get_worker_named("work_fail", "/fail", wk_inline)
+    e.get_worker_named("work_needs", "/needs", wk_inline)
+    e.get_worker_named("work_item_int", "/items/:id<int>", wk_inline)
+    e.get("/shutdown", wk_shutdown)
+    e.sse_named("wk_events", "/events", wk_sse)
+    e.websocket_named("wk_ws_route", "/ws", wk_ws)
+}
+
+priv fn wk_build_main() -> vein.Engine {
+    let e = vein.new()
+    wk_register_all(mut e, vein.WorkerPoolConfig {
+        workers: 1u64,
+        max_in_flight: 1u64,
+        retry_after_secs: Option.Some(3u64),
+        max_response_bytes: 1024u64,
+        max_request_bytes: Option.Some(16u64),
+    })
+    e
+}
+
+priv fn wk_build_keepalive() -> vein.Engine {
+    let e = vein.new()
+    wk_register_all(mut e, vein.WorkerPoolConfig { workers: 2u64, max_in_flight: 8u64 })
+    e
+}
+
+priv fn wk_build_concurrent() -> vein.Engine {
+    let e = vein.new()
+    wk_register_all(mut e, vein.WorkerPoolConfig { workers: 2u64, max_in_flight: 4u64 })
+    e
+}
+
+priv fn wk_build_plain() -> vein.Engine {
+    let e = vein.new()
+    e.get("/fast", wk_fast)
+    e.get_worker_named("work_item", "/work/:id", wk_inline)
+    e
+}
+
+priv fn wk_sleep_ms(ms: u64) {
+    let f: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000u64)
+}
+
+priv fn wk_connect(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let res: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    res
+}
+
+priv fn wk_send(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.send(fd, text) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn wk_read_all(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while true {
+        match try std.sys.Net.recv_upto(fd, mut buf, 4096u64) {
+            .Ok(n) => if n == 0u64 { break },
+            .Err(_) => break,
+        }
+    }
+    std.bytes.to_str(buf.view_of()) ?? ""
+}
+
+priv fn wk_find_head_end(data: [u8]) -> Option<u64> {
+    if data.len < 4u64 { return .None }
+    let limit: u64 = data.len - 3u64
+    let i: u64 = 0u64
+    while i < limit {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn wk_parse_u64(raw: str) -> u64 {
+    let v: Option<u64> = try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    v ?? 0u64
+}
+
+priv fn wk_content_length(head: str) -> u64 {
+    let lines: Vec<str> = head.split("\r\n")
+    for line in lines {
+        if line.starts_with("Content-Length:") {
+            let raw: str = line[15u64..].trim().clone()
+            return wk_parse_u64(raw)
+        }
+    }
+    0u64
+}
+
+priv fn wk_read_one(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while true {
+        let data: [u8] = buf.view_of()
+        let end_opt: Option<u64> = wk_find_head_end(data)
+        if end_opt is .Some(end) {
+            let head_opt: Option<str> = try {
+                .Some(std.bytes.to_str(data[0..end])?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            if head_opt is .Some(head) {
+                let total: u64 = end + 4u64 + wk_content_length(head)
+                if data.len >= total {
+                    let resp_opt: Option<str> = try {
+                        .Some(std.bytes.to_str(data[0..total])?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    return resp_opt
+                }
+            }
+        }
+        match try std.sys.Net.recv_upto(fd, mut buf, 4096u64) {
+            .Ok(n) => if n == 0u64 { return .None },
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
+@timeout(ms: 10000)
+test "worker: worker routes run on worker threads, keep normal/SSE/WS routes on the reactor, shed 503 with Retry-After, enforce body cap and drain" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([17u8; 16]), http.SseHubConfig {}),
+        WkGateMem,
+        WkHandler,
+    } {
+        assert http.WorkerPool.max_workers() >= 1u64
+        let ok = vein.live_serve_exchange_workers(wk_build_main, |srv: vein.LiveServer| -> bool {
+            // Normal routes stay on the reactor and never reach the WorkerHandler.
+            let fast = vein.live_get(srv, "/fast")
+            assert fast.is(200u16)
+            assert fast.text() == "fast-ok"
+            assert WkGate.worker_hits() == 0u64
+
+            // Worker route with a path parameter and header from the handler.
+            let item = vein.live_get(srv, "/work/abc")
+            assert item.is(200u16)
+            assert item.text() == "worker:abc"
+            assert item.header("X-Worker") == .Some("1")
+            assert WkGate.worker_hits() == 1u64
+
+            // Worker POST body arrives intact.
+            let posted = vein.live_request(srv, "POST", "/work", [("Content-Type", "text/plain")], "payload")
+            assert posted.is(200u16)
+            assert posted.text() == "worker-post:payload"
+
+            // The worker handler layer can call other shareable services via `needs`.
+            let needs = vein.live_get(srv, "/needs")
+            assert needs.is(200u16)
+            assert needs.text().contains("needs-ok:")
+
+            // Parameter constraints are enforced before offload: invalid id -> 404, handler not called.
+            let hits_before: u64 = WkGate.item_hits()
+            let good = vein.live_get(srv, "/items/42")
+            assert good.is(200u16)
+            assert good.text() == "item:42"
+            assert WkGate.item_hits() == hits_before + 1u64
+            let bad = vein.live_get(srv, "/items/abc")
+            assert bad.status == 404u16
+            assert bad.text() == "404 page not found"
+            assert WkGate.item_hits() == hits_before + 1u64
+
+            // Per-worker-route request body cap (`max_request_bytes = 16`).
+            let too_big = vein.live_request(srv, "POST", "/work", [("Content-Type", "text/plain")], "0123456789abcdefghij")
+            assert too_big.status == 413u16
+
+            // A worker 500 does not take down the reactor or the worker lane.
+            let failed = vein.live_get(srv, "/fail")
+            assert failed.is(500u16)
+            assert failed.text() == "worker-failed"
+            let after = vein.live_get(srv, "/fast")
+            assert after.is(200u16)
+            assert after.text() == "fast-ok"
+            let item2 = vein.live_get(srv, "/work/after")
+            assert item2.is(200u16)
+            assert item2.text() == "worker:after"
+
+            // SSE and WebSocket routes still run on the reactor alongside worker routes.
+            let sse_opt = vein.sse_open(srv, "/events")
+            let .Some(sse) = sse_opt else { assert false; return false }
+            defer vein.sse_close(move sse)
+            assert sse.status == 200u16
+            assert sse.header("X-Stream") == .Some("yes")
+            assert vein.publish("/events", "tick", "1") == 1u64
+            let ev_opt = vein.sse_next(mut sse, 2_000u64)
+            let .Some(ev) = ev_opt else { assert false; return false }
+            assert ev.event == "tick"
+            assert ev.data == "1"
+
+            let ws_res = vein.ws_dial(srv, "/ws")
+            let ws = match ws_res { .Ok(conn) => conn, .Err(_) => { assert false; return false } }
+            assert vein.ws_recv_text(mut ws, 2_000u64) == .Some("ws-ready")
+            assert vein.ws_send_text(mut ws, "hi")
+            assert vein.ws_recv_text(mut ws, 2_000u64) == .Some("ws:hi")
+            vein.ws_close(move ws, 1000u16, "done")
+
+            // Slow worker request occupies the single admitted slot.
+            let c_slow_opt = wk_connect(srv.port)
+            let .Some(c_slow) = c_slow_opt else { assert false; return false }
+            defer std.sys.Net.close_quiet(move c_slow)
+            assert wk_send(c_slow, "GET /block/slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            let deadline: u64 = std.sys.Clock.now() + 2_000_000_000u64
+            while WkGate.started() < 1u64 && std.sys.Clock.now() < deadline {
+                wk_sleep_ms(1u64)
+            }
+            assert WkGate.started() >= 1u64
+
+            // While the worker is blocked, a fast reactor route still answers immediately.
+            let fast_during = vein.live_get(srv, "/fast")
+            assert fast_during.is(200u16)
+            assert fast_during.text() == "fast-ok"
+
+            // Queue saturation sheds immediately with 503 + Retry-After: 3.
+            let shed = vein.live_get(srv, "/work/shed")
+            assert shed.status == 503u16
+            assert shed.text() == "Service Unavailable"
+            assert shed.header("Retry-After") == .Some("3")
+
+            // Graceful shutdown drains the outstanding worker request instead of dropping it.
+            let bye = vein.live_get(srv, "/shutdown")
+            assert bye.is(200u16)
+            assert bye.text() == "bye"
+            // While the in-flight worker request drains, new worker requests are refused rather
+            // than admitted, so shutdown cannot be extended by fresh work.
+            let hits_late: u64 = WkGate.worker_hits()
+            let late = vein.live_get(srv, "/work/late")
+            assert late.status == 503u16
+            assert late.text() == "Service Unavailable"
+            assert WkGate.worker_hits() == hits_late
+            wk_sleep_ms(20u64)
+            WkGate.release()
+            let slow_text: str = wk_read_all(c_slow)
+            assert slow_text.contains("200 OK")
+            assert slow_text.contains("unblocked:slow")
+            true
+        })
+        assert ok == .Some(true)
+    }
+}
+
+@timeout(ms: 10000)
+test "worker: keep-alive connection serves consecutive worker requests" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([18u8; 16]), http.SseHubConfig {}),
+        WkGateMem,
+        WkHandler,
+    } {
+        let ok = vein.live_serve_exchange_workers(wk_build_keepalive, |srv: vein.LiveServer| -> bool {
+            let fd_opt = wk_connect(srv.port)
+            let .Some(fd) = fd_opt else { assert false; return false }
+            defer std.sys.Net.close_quiet(move fd)
+
+            assert wk_send(fd, "GET /work/ka1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            let r1_opt = wk_read_one(fd)
+            let .Some(r1) = r1_opt else { assert false; return false }
+            assert r1.contains("200 OK")
+            assert r1.contains("worker:ka1")
+            assert r1.contains("X-Worker: 1")
+            assert !r1.contains("Connection: close")
+
+            // Reuse the same connection: the reactor must still be reading after the worker reply.
+            assert wk_send(fd, "POST /work HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi")
+            let r2: str = wk_read_all(fd)
+            assert r2.contains("200 OK")
+            assert r2.contains("worker-post:hi")
+            true
+        })
+        assert ok == .Some(true)
+    }
+}
+
+@timeout(ms: 10000)
+test "worker: concurrent requests to the same worker route run on separate worker tasks" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([19u8; 16]), http.SseHubConfig {}),
+        WkGateMem,
+        WkHandler,
+    } {
+        assert http.WorkerPool.max_workers() >= 1u64
+        if http.WorkerPool.max_workers() < 2u64 { return }
+        let ok = vein.live_serve_exchange_workers(wk_build_concurrent, |srv: vein.LiveServer| -> bool {
+            let fd1_opt = wk_connect(srv.port)
+            let .Some(fd1) = fd1_opt else { assert false; return false }
+            defer std.sys.Net.close_quiet(move fd1)
+            let fd2_opt = wk_connect(srv.port)
+            let .Some(fd2) = fd2_opt else { assert false; return false }
+            defer std.sys.Net.close_quiet(move fd2)
+
+            assert wk_send(fd1, "GET /block/one HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            assert wk_send(fd2, "GET /block/two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            let deadline: u64 = std.sys.Clock.now() + 3_000_000_000u64
+            while WkGate.started() < 2u64 && std.sys.Clock.now() < deadline {
+                wk_sleep_ms(1u64)
+            }
+            let both_started: bool = WkGate.started() >= 2u64
+            WkGate.release()
+            let r1: str = wk_read_all(fd1)
+            let r2: str = wk_read_all(fd2)
+            both_started
+                && r1.contains("unblocked:one")
+                && r2.contains("unblocked:two")
+        })
+        assert ok == .Some(true)
+    }
+}
+
+test "worker: worker routes fall back to inline handlers on plain App and Exchange without a worker lane" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ok = vein.live_serve(wk_build_plain, |srv: vein.LiveServer| -> bool {
+            let w = vein.live_get(srv, "/work/plain")
+            assert w.is(200u16)
+            assert w.text() == "inline-fallback"
+            let f = vein.live_get(srv, "/fast")
+            assert f.is(200u16)
+            assert f.text() == "fast-ok"
+            true
+        })
+        assert ok == .Some(true)
+    }
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([20u8; 16]), http.SseHubConfig {}),
+    } {
+        let ok = vein.live_serve_exchange(wk_build_plain, |srv: vein.LiveServer| -> bool {
+            let w = vein.live_get(srv, "/work/plain")
+            assert w.is(200u16)
+            assert w.text() == "inline-fallback"
+            true
+        })
+        assert ok == .Some(true)
+    }
+}
+
+test "worker: route metadata, stable ids, pool config sharing and OpenAPI execution marker" {
+    let e = vein.new()
+    e.get("/fast", wk_fast)
+    e.get_worker_named("work_item", "/work/:id", wk_inline)
+    e.describe_route("work_item", "Worker item")
+    e.route_tags("work_item", ["work"])
+    e.route_security("work_item", ["bearer"])
+    e.route_query_param("work_item", vein.OpenApiParam { name: "q", ty: "string" })
+    e.post_worker_named("work_post", "/work", wk_inline)
+    e.route_request_schema("work_post", "Body")
+    e.any_worker("/any", wk_inline)
+
+    assert e.worker_route_id("work_item") == .Some(1u32)
+    assert e.worker_route_id("work_post") == .Some(2u32)
+    assert e.worker_route_id("fast") == .None
+
+    let wr: Vec<vein.WorkerRouteInfo> = e.worker_routes()
+    assert wr.len() >= 2u64
+    assert wr[0u64].id == 1u32
+    assert wr[0u64].name == "work_item"
+    assert wr[0u64].method == "GET"
+    assert wr[0u64].path == "/work/:id"
+    assert wr[0u64].summary == "Worker item"
+    assert wr[0u64].params.len() == 1u64
+    assert wr[0u64].params[0u64] == "id"
+
+    let infos: Vec<vein.RouteInfo> = e.route_list()
+    assert infos[0u64].worker == false
+    assert infos[1u64].worker == true
+    assert infos[1u64].name == "work_item"
+    assert infos[1u64].summary == "Worker item"
+    assert infos[1u64].params.len() == 1u64
+    assert infos[1u64].params[0u64] == "id"
+    assert infos[1u64].request_schema == ""
+
+    let cfg: vein.WorkerPoolConfig = vein.WorkerPoolConfig {
+        workers: 2u64,
+        max_in_flight: 5u64,
+        retry_after_secs: Option.Some(2u64),
+        max_response_bytes: 4096u64,
+        max_request_bytes: Option.Some(128u64),
+    }
+    e.set_worker_pool(cfg)
+    assert e.worker_pool_config() == cfg
+
+    let doc: str = e.openapi_with("Worker API", "1.0.0")
+    assert doc.contains("\"x-vein-execution\":\"worker\"")
+    assert doc.contains("\"operationId\":\"work_item\"")
+    assert doc.contains("\"summary\":\"Worker item\"")
+    assert doc.contains("\"tags\":[\"work\"]")
+    assert doc.contains("\"security\":[{\"bearer\":[]}]")
+    assert doc.contains("\"name\":\"q\",\"in\":\"query\",\"required\":false")
+    assert doc.contains("\"requestBody\"")
+    assert doc.contains("\"$$ref\":\"#/components/schemas/Body\"")
+
+    let shared: vein.Engine = vein.Engine.share(e)
+    assert shared.worker_pool_config() == cfg
+    assert shared.worker_route_id("work_item") == .Some(1u32)
+    assert shared.worker_routes().len() == wr.len()
+    shared.close()
+    e.close()
+}
+
+test "worker: startup failure after pool creation returns RouteConflict and invalid worker config returns ServeFailed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, WkGateMem, WkHandler } {
+        let e = vein.new()
+        e.get("/dup", wk_fast)
+        e.get("/dup", wk_inline)
+        e.set_worker_pool(vein.WorkerPoolConfig { workers: 1u64, max_in_flight: 4u64 })
+        let res: Result<(), vein.Error> = try e.run_exchange_workers_with("127.0.0.1:0", |_ms: u64| -> http.TickAction {
+            http.TickAction.Continue
+        })
+        let conflict: bool = match res {
+            .Err(vein.Error.RouteConflict { .. }) => true,
+            _ => false,
+        }
+        assert conflict
+
+        let e2 = vein.new()
+        e2.get_worker("/w", wk_inline)
+        e2.set_worker_pool(vein.WorkerPoolConfig { workers: 1u64, max_in_flight: 0u64 })
+        let res2: Result<(), vein.Error> = try e2.run_exchange_workers_with("127.0.0.1:0", |_ms: u64| -> http.TickAction {
+            http.TickAction.Continue
+        })
+        let bad_cfg: bool = match res2 {
+            .Err(vein.Error.ServeFailed { .. }) => true,
+            _ => false,
+        }
+        assert bad_cfg
+
+        let too_many: u64 = http.WorkerPool.max_workers() + 1u64
+        let e3 = vein.new()
+        e3.get_worker("/w", wk_inline)
+        e3.set_worker_pool(vein.WorkerPoolConfig { workers: too_many, max_in_flight: 4u64 })
+        let res3: Result<(), vein.Error> = try e3.run_exchange_workers_with("127.0.0.1:0", |_ms: u64| -> http.TickAction {
+            http.TickAction.Continue
+        })
+        let pool_cap: bool = match res3 {
+            .Err(vein.Error.ServeFailed { .. }) => true,
+            _ => false,
+        }
+        assert pool_cap
+    }
+}

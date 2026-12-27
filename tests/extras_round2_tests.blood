@@ -614,3 +614,96 @@ test "response cache serves shared GET responses and skips private or authentica
         assert vein.get("/private").text() == "private=2"
     }
 }
+pub fn r2_vary_counter(mut c: vein.Context) {
+    let n: u64 = (c.store_get<u64>("r2.vary.count") ?? 0u64) + 1u64
+    c.store_set("r2.vary.count", n)
+    c.header_set("Vary", "Accept-Language")
+    c.string(200u16, "vary=${n}")
+}
+
+pub fn r2_sse_named(mut c: vein.Context) {
+    c.sse_topic("named")
+}
+
+pub fn r2_ws_named(mut _ws: vein.WsConn) {
+}
+
+test "stacked token bucket and fixed-window rate limiters enforce independently" {
+    let e1 = vein.new()
+    e1.rate_limit(100u64, 10u64)
+    e1.rate_limit_fixed(2u64, 60u64, "header:X-Tenant")
+    e1.get("/ping", r2_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e1) } {
+        assert vein.request("GET", "/ping", headers: "X-Tenant: a").status == 200
+        assert vein.request("GET", "/ping", headers: "X-Tenant: a").status == 200
+        let blocked = vein.request("GET", "/ping", headers: "X-Tenant: a")
+        assert blocked.status == 429
+        assert blocked.header("Retry-After") is .Some(_)
+        assert blocked.text() == r#"{"error":"rate limit exceeded"}"#
+        assert vein.request("GET", "/ping", headers: "X-Tenant: b").status == 200
+    }
+
+    let e2 = vein.new()
+    e2.rate_limit_fixed(5u64, 60u64, "ip")
+    e2.rate_limit(1u64, 2u64)
+    e2.get("/ping", r2_ok)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e2) } {
+        assert vein.get("/ping").status == 200
+        assert vein.get("/ping").status == 200
+        assert vein.get("/ping").status == 429
+    }
+}
+
+test "response cache skips Vary responses and static-file routes" {
+    let e = vein.new()
+    e.response_cache(60u64)
+    e.get("/vary", r2_vary_counter)
+    e.get("/cached", r2_cached)
+    e.static_dir_with("/assets", "public", vein.StaticOptions { dynamic_compression: false, precompressed: false })
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        std.sys.Fs.make_dir_all("public")?
+        std.sys.write_text("public/a.css", "body{color:red}")?
+        let v1 = vein.request("GET", "/vary", headers: "Accept-Language: en")
+        assert v1.status == 200
+        assert v1.text() == "vary=1"
+        assert v1.header("Vary") == .Some("Accept-Language")
+        let v2 = vein.request("GET", "/vary", headers: "Accept-Language: fr")
+        assert v2.status == 200
+        assert v2.text() == "vary=2"
+        assert v2.header("Vary") == .Some("Accept-Language")
+
+        let s1 = vein.get("/assets/a.css")
+        assert s1.status == 200
+        assert s1.text() == "body{color:red}"
+        let s2 = vein.get("/assets/a.css")
+        assert s2.status == 200
+        assert s2.text() == "body{color:red}"
+        assert s2.header("X-Cache") is .None
+
+        assert vein.get("/cached").header("X-Cache") == .Some("MISS")
+        assert vein.get("/cached").header("X-Cache") == .Some("HIT")
+    }
+}
+
+test "named sse and websocket routes expose metadata and openapi" {
+    let e = vein.new()
+    e.sse_named("events", "/events", r2_sse_named)
+    e.websocket_named("ws", "/ws", r2_ws_named)
+    e.describe_route("ws", "Echo socket")
+    e.route_tags("events", ["live"])
+    e.route_security("events", ["bearerAuth"])
+    let info_opt: Option<vein.RouteInfo> = e.route_info("events")
+    let .Some(info) = info_opt else { assert false; return }
+    assert info.kind == "sse"
+    assert info.tags.contains("live")
+    assert info.security.contains("bearerAuth")
+    let ws_opt: Option<vein.RouteInfo> = e.route_info("ws")
+    let .Some(ws_info) = ws_opt else { assert false; return }
+    assert ws_info.kind == "websocket"
+    let doc: str = e.openapi()
+    assert doc.contains("\"operationId\":\"events\"")
+    assert doc.contains("\"tags\":[\"live\"]")
+    assert doc.contains("\"operationId\":\"ws\"")
+    assert doc.contains("\"summary\":\"Echo socket\"")
+    vein.close(move e)
+}

@@ -357,6 +357,7 @@ priv fn route_info_of(r: Route) -> RouteInfo {
         summary: r.summary.clone(),
         params: r.params.clone(),
         constraints: r.constraints.clone(),
+        worker: r.worker,
         request_schema: r.request_schema.clone(),
         response_schema: r.response_schema.clone(),
         tags: r.tags.clone(),

@@ -753,6 +753,10 @@ pub struct Validate.Attrs {
     pub nested: bool = false,
     /// Custom message used for every rule on this field instead of the default text.
     pub message: str = "",
+    /// Documentation description emitted as `description` in the generated JSON Schema.
+    pub description: str = "",
+    /// Documentation example emitted as `example` in the generated JSON Schema.
+    pub example: str = "",
     /// Exact length for strings, lists and `Option` of them (`0` leaves it unset).
     pub length: i64 = 0i64,
     /// Text rule: RFC 4122 / 9562 UUID (version 1 to 8, RFC variant).

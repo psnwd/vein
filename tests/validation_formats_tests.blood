@@ -581,3 +581,21 @@ test "localized validation messages override by rule code with built-in and cust
     assert vein.ValidationMessages.locale("de").get("required") == .Some("ist erforderlich")
     assert vein.ValidationMessages.locale("xx").get("required") == .None
 }
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct ZvDocs {
+    @vein.Validate(required, description: "Work email", example: "ada@taskapi.dev") pub email: str,
+    @vein.Validate(min: 1, max: 10, description: "Retry count", example: "3") pub retries: u64 = 2u64,
+    @vein.Validate(description: "Optional note", example: "hello") pub note: Option<str> = .None,
+}
+
+test "validation schema includes description and example metadata" {
+    let schema: str = vein.json_schema_of<ZvDocs>()
+    assert schema.contains("\"description\":\"Work email\"")
+    assert schema.contains("\"example\":\"ada@taskapi.dev\"")
+    assert schema.contains("\"description\":\"Retry count\"")
+    assert schema.contains("\"example\":3")
+    assert schema.contains("\"description\":\"Optional note\"")
+    assert schema.contains("\"example\":\"hello\"")
+    let errs: Vec<vein.FieldError> = vein.Validate.errors_of(ZvDocs { email: "", retries: 0u64, note: Option.None })
+    assert errs.len() == 2u64
+}

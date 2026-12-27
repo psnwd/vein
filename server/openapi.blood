@@ -231,6 +231,7 @@ priv fn oa_operation_json(info: RouteInfo) -> str {
         }
         op.push("]")
     }
+    if info.worker { op.push(",\"x-vein-execution\":\"worker\"") }
     op.push(",\"parameters\":")
     op.push(oa_params_json(info))
     if info.request_schema.len() > 0u64 {

@@ -123,8 +123,10 @@ fn create_todo(mut c: vein.Context) {
 ```
 
 The store lives as long as the serve call (or the `VeinApp` provide block in tests). It is
-protected by a mutex for the shareable `http.App` contract; the `pkg/http` reactor runs handlers
-on one thread, so read-modify-write sequences inside a single handler are not interleaved. The
+protected by a mutex for the shareable `http.App` contract; the `pkg/http` reactor invokes handler
+chains synchronously on one thread per server (worker threads or structured tasks created in
+`main` are separate), so read-modify-write sequences inside a single handler are not
+interleaved. The
 store lives as long as the serve call (or the `VeinApp` provide block in tests) unless a
 snapshot file is configured (below).
 

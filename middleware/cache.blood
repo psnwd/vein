@@ -311,6 +311,18 @@ priv fn rc_is_private(cc_lower: str) -> bool {
     cc_lower.contains("no-store") || cc_lower.contains("private")
 }
 
+/// Whether a `Vary` header names only `Accept-Encoding` (handled outside the cache by response
+/// compression middleware). Responses that vary on other request headers are not cached, so a
+/// language- or negotiation-specific response can never be replayed to a different request.
+priv fn rc_vary_is_cacheable(raw: str) -> bool {
+    for part in raw.split(",") {
+        let name: str = std.text.ascii_lower_str(part.trim().clone()).clone()
+        if name.len() == 0u64 || name == "accept-encoding" { continue }
+        return false
+    }
+    true
+}
+
 /// Response-cache middleware; see `Engine.response_cache`.
 pub fn response_cache_guard(mut c: Context) {
     let ttl_text: Option<str> = c.config(RESPONSE_CACHE_TTL_CONFIG)
@@ -354,13 +366,19 @@ pub fn response_cache_guard(mut c: Context) {
     }
     c.next()
     if c.status != 200u16 || c.stream_mode || c.send_file_path.len() > 0u64 { return }
+    // Empty or header-only 200 replies (for example static-file routes whose body is produced by
+    // the layer after the middleware chain) must not be cached as empty responses.
+    if c.body.len() == 0u64 { return }
     if c.headers.get("Set-Cookie") is .Some(_) { return }
+    if c.headers.get("Content-Encoding") is .Some(_) { return }
+    let vary_raw: str = match c.headers.get("Vary") { .Some(v) => v.to_owned(), .None => "" }
+    if vary_raw.len() > 0u64 && !rc_vary_is_cacheable(vary_raw) { return }
     let cc_hdr: str = match c.headers.get("Cache-Control") { .Some(v) => v.to_owned(), .None => "" }
     let cc_lower: str = std.text.ascii_lower_str(cc_hdr).clone()
     if rc_is_private(cc_lower) { return }
     let ct: str = match c.headers.content_type() {
         .Some(v) => v.to_owned(),
-        .None => "",
+        .None => { return },
     }
     let cc: str = cc_hdr.clone()
     let etag: str = match c.headers.get("ETag") { .Some(v) => v.to_owned(), .None => "" }

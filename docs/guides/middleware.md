@@ -106,9 +106,10 @@
   `Content-Length` or buffered body exceeds `bytes` get `413` `{"error":"request body too large"}`
   without running the handler. The server-level `Engine.set_max_body` limit still applies first.
 - `e.timeout_ms(ms)`: cooperative request timeout: if the handler chain runs longer than `ms`,
-  the buffered response is replaced with `504` `{"error":"request timeout"}`. Handlers run
-  synchronously on the reactor thread and cannot be preempted mid-run, so a slow handler finishes
-  and its result is discarded. The budget is stored under `timeout_ms`; handlers can check
+  the buffered response is replaced with `504` `{"error":"request timeout"}`. The request path
+  invokes handlers synchronously on the `pkg/http` reactor thread (Blood threads or structured
+  tasks in `main` are separate) and cannot be preempted mid-run, so a slow handler finishes and
+  its result is discarded. The budget is stored under `timeout_ms`; handlers can check
   `c.timeout_remaining_ms()`.
 - `e.rate_limit(requests_per_second, burst)` / `e.rate_limit_global(...)`: token-bucket rate
   limiting backed by `pkg/ratelimit`, keyed by `c.real_client_ip()` (or one global bucket).

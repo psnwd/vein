@@ -71,6 +71,15 @@ pub fn vs_object_schema(s: std.meta.Schema, def: std.meta.Def, depth: u64) -> st
         let first: u8 = f.name.byte(0)
         if first >= '0' && first <= '9' { continue }
         let f_schema: str = vs_field_schema(s, f, depth)?
+        let meta: str = vs_field_meta(s, f)?
+        if meta.len() > 0u64 && f_schema.ends_with("}") {
+            let cut: u64 = f_schema.len() - 1u64
+            let rebuilt: str = f_schema[0u64..cut].clone()
+            rebuilt.push(",")
+            rebuilt.push(meta)
+            rebuilt.push("}")
+            f_schema = rebuilt
+        }
         let qname: str = vs_quote(f.name)
         if props.len() > 0u64 { props.push(",") }
         props.push(qname)
@@ -86,6 +95,32 @@ pub fn vs_object_schema(s: std.meta.Schema, def: std.meta.Def, depth: u64) -> st
         }
     }
     "{\"type\":\"object\",\"properties\":{${props}},\"required\":[${required}]}"
+}
+
+/// Extra documentation metadata for one field: `description` and `example` attributes from
+/// `@vein.Validate(...)`, appended to the field's JSON Schema object.
+pub fn vs_field_meta(s: std.meta.Schema, f: std.meta.Field) -> str fails { std.meta.Refused } {
+    let attrs: Vec<std.meta.AttrArg> = f.attrs
+    let out: str = ""
+    let desc: str = std.meta.attr_str(attrs, "description", "")?
+    if desc.len() > 0u64 {
+        vs_add_prop(mut out, "description", vs_quote(desc))
+    }
+    let example: str = std.meta.attr_str(attrs, "example", "")?
+    if example.len() > 0u64 {
+        let base_ty: std.meta.Ty = match std.meta.instance_item(s, f.ty, "std.Option") {
+            .Some(inner) => inner,
+            .None => f.ty,
+        }
+        let label: str = vs_type_label(base_ty, s)
+        let encoded: str = if label == "integer" || label == "number" || label == "boolean" {
+            example.clone()
+        } else {
+            vs_quote(example)
+        }
+        vs_add_prop(mut out, "example", encoded)
+    }
+    out
 }
 
 priv fn vs_int_text(n: i64) -> str {

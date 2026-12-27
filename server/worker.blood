@@ -1,0 +1,359 @@
+namespace vein
+
+/// Configuration for the Exchange worker lane used by `Engine.run_exchange_workers*`.
+///
+/// Worker routes are marked with `Engine.*_worker` / `Engine.worker_route`. When the Exchange
+/// server runs with a worker pool, matching requests are dispatched to the application-provided
+/// `http.WorkerHandler` on OS worker threads (`std.tasks.PoolTasks`) instead of running vein's
+/// handler chain on the reactor. Applications must provide an `http.WorkerHandler` layer whose
+/// `handle` dispatches by `meta.route_id` (see `Engine.worker_routes` for the stable mapping).
+///
+/// Without a worker lane (`Engine.run_exchange*`), worker routes fall back to the inline vein
+/// handler on the reactor. Plain `Engine.run*` (`VeinApp`) servers always run handlers inline.
+@derive(Copy, std.Eq, std.Show)
+pub struct WorkerPoolConfig {
+    /// Number of concurrent worker tasks (`0` picks `min(max_in_flight, 4)` capped by
+    /// `http.WorkerPool.max_workers()`). One worker pool belongs to one Exchange reactor.
+    pub workers: u64 = 0u64,
+    /// Admission ceiling for queued plus running worker requests (must be `>= 1`;
+    /// `run_exchange_workers*` rejects `0` with `Error.ServeFailed`). Excess submissions
+    /// answer `503 Service Unavailable`.
+    pub max_in_flight: u64 = 64u64,
+    /// Optional `Retry-After` header value (seconds) on overload `503` replies.
+    pub retry_after_secs: Option<u64> = Option.Some(1u64),
+    /// Maximum serialized worker `Outcome.Reply` size (`0` uses pkg/http's default 16 MiB).
+    pub max_response_bytes: u64 = 0u64,
+    /// Optional per-route request-body cap for worker routes (`None` inherits the server body
+    /// limit, `Some(0)` refuses any non-empty body). Passed to `http.BodyPlan.Worker`.
+    pub max_request_bytes: Option<u64> = Option.None,
+}
+
+/// Stable route mapping entry exposed to an application `http.WorkerHandler`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkerRouteInfo {
+    /// Route id passed as `meta.route_id` to `http.WorkerHandler.handle`.
+    pub id: u32,
+    /// Route name (`""` when unnamed).
+    pub name: str,
+    /// HTTP method name (`"GET"`, `"POST"`, ...).
+    pub method: str,
+    /// Route pattern as registered (for example `"/reports/:id"`).
+    pub path: str,
+    /// Route summary set with `Engine.describe_route`.
+    pub summary: str,
+    /// Parameter names in capture order (for `http.Request.param(i)` in the worker handler).
+    pub params: Vec<str> = [],
+}
+
+/// Sets the worker-pool configuration used by `Engine.run_exchange_workers*`.
+pub fn Engine.set_worker_pool(mut e: Engine, cfg: WorkerPoolConfig) {
+    e.worker_pool_cfg = cfg
+}
+
+/// Returns the current worker-pool configuration.
+pub fn Engine.worker_pool_config(e: Engine) -> WorkerPoolConfig {
+    e.worker_pool_cfg
+}
+
+priv fn worker_mark_last(mut e: Engine, name: str) {
+    let n: u64 = e.route_table.len()
+    if n > 0u64 {
+        e.route_table[n - 1u64].worker = true
+        if name.len() > 0u64 {
+            e.route_table[n - 1u64].name = name.clone()
+        }
+    }
+}
+
+/// Registers a worker-offloaded route: `method` (`"GET"`, `"POST"`, ...) and `path` are matched
+/// and documented like normal routes, but `run_exchange_workers*` dispatches matching requests to
+/// the application `http.WorkerHandler` on OS worker threads. The handler `h` is the inline
+/// fallback used by plain `run_exchange*` servers (no worker lane) and by tests.
+///
+/// Application worker handlers own their worker-side middleware and authorization logic; vein's
+/// middleware chain does not run on worker threads.
+pub fn Engine.worker_route(mut e: Engine, method: str, path: str, h: fn(mut Context) -> ()) {
+    let before: u64 = e.route_table.len()
+    e.handle(method, path, [h])
+    if e.route_table.len() > before {
+        worker_mark_last(mut e, "")
+    }
+}
+
+/// Named form of `Engine.worker_route`.
+pub fn Engine.worker_route_named(mut e: Engine, method: str, name: str, path: str, h: fn(mut Context) -> ()) {
+    let before: u64 = e.route_table.len()
+    e.handle(method, path, [h])
+    if e.route_table.len() > before {
+        worker_mark_last(mut e, name)
+    }
+}
+
+/// Worker-offloaded `GET` route.
+pub fn Engine.get_worker(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    e.worker_route("GET", path, h)
+}
+
+/// Worker-offloaded `POST` route.
+pub fn Engine.post_worker(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    e.worker_route("POST", path, h)
+}
+
+/// Worker-offloaded `PUT` route.
+pub fn Engine.put_worker(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    e.worker_route("PUT", path, h)
+}
+
+/// Worker-offloaded `PATCH` route.
+pub fn Engine.patch_worker(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    e.worker_route("PATCH", path, h)
+}
+
+/// Worker-offloaded `DELETE` route.
+pub fn Engine.delete_worker(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    e.worker_route("DELETE", path, h)
+}
+
+/// Worker-offloaded `HEAD` route.
+pub fn Engine.head_worker(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    e.worker_route("HEAD", path, h)
+}
+
+/// Named worker-offloaded `GET` route.
+pub fn Engine.get_worker_named(mut e: Engine, name: str, path: str, h: fn(mut Context) -> ()) {
+    e.worker_route_named("GET", name, path, h)
+}
+
+/// Named worker-offloaded `POST` route.
+pub fn Engine.post_worker_named(mut e: Engine, name: str, path: str, h: fn(mut Context) -> ()) {
+    e.worker_route_named("POST", name, path, h)
+}
+
+/// Worker-offloaded route for every method `Engine.any` registers.
+pub fn Engine.any_worker(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
+    let before: u64 = e.route_table.len()
+    e.any(path, h)
+    for i in before..e.route_table.len() {
+        e.route_table[i].worker = true
+    }
+}
+
+/// Lists every worker route with its stable route id (`meta.route_id`), name, method, path and
+/// summary so an application `http.WorkerHandler` can dispatch by id instead of matching raw URLs.
+pub fn Engine.worker_routes(e: Engine) -> Vec<WorkerRouteInfo> {
+    let out: Vec<WorkerRouteInfo> = []
+    for i in 0..e.route_table.len() {
+        let r = e.route_table[i]
+        if !r.worker { continue }
+        out.push(WorkerRouteInfo {
+            id: i.to_u32(),
+            name: r.name.clone(),
+            method: http.method_name(r.method),
+            path: r.path.clone(),
+            summary: r.summary.clone(),
+            params: r.params.clone(),
+        })
+    }
+    out
+}
+
+/// Looks up the route id of a named worker route, or `None`.
+pub fn Engine.worker_route_id(e: Engine, name: str) -> Option<u32> {
+    for i in 0..e.route_table.len() {
+        let r = e.route_table[i]
+        if r.worker && r.name == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn worker_pool_cfg_valid(cfg: WorkerPoolConfig) -> bool {
+    cfg.max_in_flight > 0u64
+}
+
+/// Like `Engine.run_exchange`, but starts an `http.WorkerPool` on `std.tasks.Tasks` worker
+/// threads and provides `http.WorkerLane.FromPool(pool)` for routes registered with
+/// `Engine.*_worker` / `Engine.worker_route`. Worker routes are dispatched to the application
+/// `http.WorkerHandler` layer (which must be in scope) by `meta.route_id`; see
+/// `Engine.worker_routes(e)` for the stable route-id mapping. Normal routes stay on the reactor.
+///
+/// One pool belongs to this Exchange reactor. Configure it with `Engine.set_worker_pool`
+/// (`WorkerPoolConfig`). Without a worker lane, `Engine.run_exchange*` runs worker routes inline
+/// on the reactor through their registered fallback handlers.
+pub fn Engine.run_exchange_workers(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+    run_exchange_workers_app(move e, addr, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+}
+
+/// `Engine.run_exchange_workers` with a tick hook (see `Engine.run_exchange_with`).
+pub fn Engine.run_exchange_workers_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+    run_exchange_workers_app(move e, addr, on_tick)?
+}
+
+/// `Engine.run_exchange_workers` that also watches `SIGINT` and `SIGTERM`.
+pub fn Engine.run_exchange_workers_on_signals(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+    run_exchange_workers_app_signals(move e, addr, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+}
+
+/// `Engine.run_exchange_workers_on_signals` with a tick hook.
+pub fn Engine.run_exchange_workers_on_signals_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+    run_exchange_workers_app_signals(move e, addr, on_tick)?
+}
+
+priv fn run_exchange_workers_app(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+    let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
+    let bind_any: bool = false
+    let port: u16 = 0u16
+    match parsed {
+        .Ok(v) => {
+            bind_any = v.0
+            port = v.1
+        },
+        .Err(err) => {
+            drop_engine(move e)
+            fail err
+        },
+    }
+    let s_fail: Option<SentinelFailure> = e.check_sentinels()
+    if s_fail is .Some(sf) {
+        let s_name: str = sf.name.clone()
+        let s_msg: str = sf.message.clone()
+        drop_engine(move e)
+        fail Error.SentinelFailed { name: s_name, message: s_msg }
+    }
+    let options: http.ServeOptions = serve_options(e, bind_any)
+    let pipe_cfg: http.PipeConfig = match e.pipe_config {
+        .Some(c) => c,
+        .None => default_proxy_pipe_config(),
+    }
+    let wcfg: WorkerPoolConfig = e.worker_pool_cfg
+    if !worker_pool_cfg_valid(wcfg) {
+        drop_engine(move e)
+        fail Error.ServeFailed {}
+    }
+    let stop: Shutdown = e.shutdown_handle()
+    defer Shutdown.release(move stop)
+    let pool_res: Result<http.WorkerPool, http.WorkerLimitExceeded> = try http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: wcfg.max_in_flight, retry_after_secs: wcfg.retry_after_secs },
+        workers: wcfg.workers,
+        max_response_bytes: wcfg.max_response_bytes,
+    })
+    let pool: http.WorkerPool = match pool_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            drop_engine(move e)
+            fail Error.ServeFailed {}
+        },
+    }
+    defer pool.release()
+    let serve_res: Result<(), Error> = scope {
+        let pool_task = fork { pool.run() }
+        let outcome: Result<(), str> = try {
+            provide { VeinExchange(move e), http.WorkerLane.FromPool(pool), http.DnsLookup, http.PipeLane.Live(pipe_cfg) } {
+                serve_exchange_http(port, options, stop, on_tick)?
+            }
+            Result.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result.Err("io"),
+            _ => Result.Err("route"),
+        }
+        pool.close()
+        let _joined: () = pool_task.join_ok()
+        match outcome {
+            .Ok(_) => Result.Ok(()),
+            .Err(kind) => {
+                if kind == "io" {
+                    Result.Err(Error.ServeFailed {})
+                } else {
+                    Result.Err(Error.RouteConflict {})
+                }
+            },
+        }
+    }
+    match serve_res {
+        .Ok(_) => {},
+        .Err(err) => fail err,
+    }
+}
+
+priv fn run_exchange_workers_app_signals(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+    let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
+    let bind_any: bool = false
+    let port: u16 = 0u16
+    match parsed {
+        .Ok(v) => {
+            bind_any = v.0
+            port = v.1
+        },
+        .Err(err) => {
+            drop_engine(move e)
+            fail err
+        },
+    }
+    let s_fail: Option<SentinelFailure> = e.check_sentinels()
+    if s_fail is .Some(sf) {
+        let s_name: str = sf.name.clone()
+        let s_msg: str = sf.message.clone()
+        drop_engine(move e)
+        fail Error.SentinelFailed { name: s_name, message: s_msg }
+    }
+    let options: http.ServeOptions = serve_options(e, bind_any)
+    let pipe_cfg: http.PipeConfig = match e.pipe_config {
+        .Some(c) => c,
+        .None => default_proxy_pipe_config(),
+    }
+    let wcfg: WorkerPoolConfig = e.worker_pool_cfg
+    if !worker_pool_cfg_valid(wcfg) {
+        drop_engine(move e)
+        fail Error.ServeFailed {}
+    }
+    let stop: Shutdown = e.shutdown_handle()
+    defer Shutdown.release(move stop)
+    let sig_opt: Option<std.sys.SignalWatcher> = open_stop_signals()
+    let .Some(signals) = sig_opt else {
+        drop_engine(move e)
+        fail Error.ServeFailed {}
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let pool_res: Result<http.WorkerPool, http.WorkerLimitExceeded> = try http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: wcfg.max_in_flight, retry_after_secs: wcfg.retry_after_secs },
+        workers: wcfg.workers,
+        max_response_bytes: wcfg.max_response_bytes,
+    })
+    let pool: http.WorkerPool = match pool_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            drop_engine(move e)
+            fail Error.ServeFailed {}
+        },
+    }
+    defer pool.release()
+    let serve_res: Result<(), Error> = scope {
+        let pool_task = fork { pool.run() }
+        let outcome: Result<(), str> = try {
+            provide { VeinExchange(move e), http.WorkerLane.FromPool(pool), http.DnsLookup, http.PipeLane.Live(pipe_cfg) } {
+                serve_exchange_http_signals(port, options, stop, signals, on_tick)?
+            }
+            Result.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result.Err("io"),
+            _ => Result.Err("route"),
+        }
+        pool.close()
+        let _joined: () = pool_task.join_ok()
+        match outcome {
+            .Ok(_) => Result.Ok(()),
+            .Err(kind) => {
+                if kind == "io" {
+                    Result.Err(Error.ServeFailed {})
+                } else {
+                    Result.Err(Error.RouteConflict {})
+                }
+            },
+        }
+    }
+    match serve_res {
+        .Ok(_) => {},
+        .Err(err) => fail err,
+    }
+}

@@ -174,6 +174,40 @@ pub fn live_serve_exchange<T>(build: fn() -> Engine, body: |LiveServer| -> T) ->
     result
 }
 
+/// Like `live_serve_exchange`, but serves `Engine.run_exchange_workers_with` (the Exchange worker
+/// lane) while `body` runs. The caller must provide an `http.WorkerHandler` layer dispatching by
+/// `meta.route_id` (see `Engine.worker_routes`) and `std.tasks.Tasks` with enough carriers for the
+/// worker pool; normal routes keep running on the reactor.
+@inline
+pub fn live_serve_exchange_workers<T>(build: fn() -> Engine, body: |LiveServer| -> T) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } {
+    let port_opt: Option<u16> = live_ephemeral_port()
+    let .Some(port) = port_opt else { return .None }
+    let port_text: str = ""
+    port_text.push_u64(port.to_u64())
+    let addr: str = "127.0.0.1:$port_text"
+    let stop_flag: std.sync.Shared<std.sync.Mutex<u32>> = std.sync.Shared.new_mutex<u32>(0u32)
+    let result: Option<T> = scope {
+        let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let engine: Engine = build()
+            let res: Result<(), Error> = try engine.run_exchange_workers_with(addr, |_ms: u64| -> http.TickAction {
+                if live_flag_get(stop_flag) { http.TickAction.Stop } else { http.TickAction.Continue }
+            })
+            match res {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+        let out: Option<T> = .None
+        if live_wait_ready(port) {
+            out = .Some(body(LiveServer { port }))
+        }
+        live_flag_set(stop_flag)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move task)
+        out
+    }
+    std.sync.Shared.release_mutex<u32>(move stop_flag)
+    result
+}
 /// Like `live_serve_exchange`, but serves `Engine.run_h2` (cleartext HTTP/2 prior knowledge)
 /// for an HTTP/2 client such as `http.H2Socket.connect`. The server task is cancelled when
 /// `body` returns and joined at scope exit.

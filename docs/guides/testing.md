@@ -81,6 +81,9 @@ test "live ping and websocket" {
 - `vein.live_serve(build, body)` serves the buffered `VeinApp` layer (`Engine.run_with`; needs
   `{ std.sys.Host, std.tasks.PoolTasks }`); `vein.live_serve_exchange(build, body)` serves
   `VeinExchange` (`Engine.run_exchange_with`; also needs an `http.SseHub`).
+  `vein.live_serve_exchange_workers(build, body)` serves `Engine.run_exchange_workers_with` and
+  additionally needs an `http.WorkerHandler` layer (worker routes dispatch to it by
+  `meta.route_id`; see [Serving](serving.md#worker-routes-os-thread-offload)).
 - Both pick a free `127.0.0.1` port, wait until the listener accepts connections, run `body` in
   the caller's task (`@inline`, so assertions and local state work), then signal the server's
   tick hook to stop, join the server task, and return `Option<T>` (`None` if no port could be

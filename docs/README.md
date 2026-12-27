@@ -57,8 +57,9 @@ find things in the source. The short versions are:
 ### Serving and testing
 
 11. [Serving, configuration and shutdown](guides/serving.md): `run*`, `run_on_signals*`, `ServerConfig`
-    fields, graceful drain, `Shutdown` handles, `Context.request_shutdown`, and TLS, Unix socket
-    and HTTP/2 transport variants.
+    fields, graceful drain, `Shutdown` handles, `Context.request_shutdown`, worker routes
+    (`run_exchange_workers*`, `WorkerPoolConfig`, application `http.WorkerHandler`), and TLS,
+    Unix socket and HTTP/2 transport variants.
 12. [Streaming, SSE, WebSockets and proxying](guides/streaming.md): `VeinExchange`, chunked and lazily
     produced responses, SSE publish/subscribe with replay and heartbeats, WebSocket routes and
     framing, reverse proxy piping, and Exchange route tests.

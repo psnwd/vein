@@ -142,6 +142,131 @@ state with the original. A shutdown request through either handle drains both se
 state written by a handler on one listener is visible to handlers on the other. Each handle is
 linear and must be consumed by its own `run*` call (or `e.close()`).
 
+## Worker routes (OS-thread offload)
+
+`Engine.run_exchange_workers*` adds an `http.WorkerPool` to an Exchange server so selected
+routes can run on Blood worker threads (`std.tasks.PoolTasks`) while normal routes, SSE and
+WebSocket sessions stay on the reactor. Register worker routes with the same route builder as
+normal routes (`get_worker`, `post_worker`, `put_worker`, `patch_worker`, `delete_worker`,
+`head_worker`, `any_worker`, `worker_route`, and their `*_named` forms):
+
+```blood
+pub fn report_inline(mut c: vein.Context) { c.string(200u16, "inline fallback") }
+
+// Blood 0.0.24: the application supplies the worker handler layer.
+pub layer ReportsWorker: http.WorkerHandler needs { std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 0u32 {                  // route id from Engine.worker_routes(e)
+            let id: str = req.param(0u64) ?? ""
+            let r: http.Response = http.Response.text(200u16, "report:$id")
+            http.Outcome.Reply(http.Response.with_header(move r, "X-Worker", "1"))
+        } else {
+            http.Outcome.Reply(http.Response.text(404u16, "no worker route"))
+        }
+    }
+}
+
+let e = vein.new()
+e.get_worker_named("report_get", "/reports/:id", report_inline)
+e.set_worker_pool(vein.WorkerPoolConfig {
+    workers: 4u64,
+    max_in_flight: 64u64,
+    retry_after_secs: Option.Some(1u64),
+})
+provide {
+    std.sys.Host,
+    http.SseHub.Memory(http.SseHubConfig {}),
+    std.tasks.PoolTasks,
+    ReportsWorker,
+} {
+    vein.run_exchange_workers_on_signals(move e, ":8080")?
+}
+```
+
+Worker routes reuse Vein's route table: path params, host/constraint matching (`:id<int>`),
+route names, metadata helpers, OpenAPI export (with `"x-vein-execution":"worker"` on the
+operation) and `Engine.route_list` all work as usual. Matching and host/constraint checks stay in
+Vein; the route is offloaded only after `VeinExchange.check_head` accepts it (a constraint
+mismatch answers `404` before the body is read). Worker routes dispatch by stable route id
+(`meta.route_id`), not by re-matching raw URLs; `Engine.worker_routes(e)` returns
+`WorkerRouteInfo { id, name, method, path, summary, params }` and
+`Engine.worker_route_id(e, name)` looks one up by name.
+
+Execution and ownership rules:
+
+- `run_exchange_workers`, `_with`, `_on_signals`, `_on_signals_with` (and top-level
+  `vein.run_exchange_workers*`) create one `http.WorkerPool` for that Exchange reactor and
+  provide `http.WorkerLane.FromPool(pool)`. One pool belongs to one reactor; do not share it
+  across reactors. `vein.live_serve_exchange_workers(build, body)` starts the same path in
+  tests.
+- Without a worker lane (`Engine.run_exchange*`), worker routes run their registered handler
+  inline on the reactor. Buffered `Engine.run*` / `VeinApp` servers always run them inline;
+  the worker flag only affects Exchange worker servers.
+- **Middleware and authorization:** Vein's middleware chain does not run on worker threads. The
+  application `http.WorkerHandler` owns worker-side middleware, authentication and validation;
+  `Engine.route_security` and related metadata describe the route but do not enforce it.
+- `WorkerPoolConfig` fields: `workers` (`0` picks up to 4, capped by
+  `http.WorkerPool.max_workers()`), `max_in_flight` (must be `>= 1`; admission cap for queued
+  plus running worker requests), `retry_after_secs` (`Retry-After` seconds on `503` overload
+  replies), `max_response_bytes` (`0` uses pkg/http's default) and `max_request_bytes`
+  (`None` inherits the server body limit, `Some(n)` passes a tighter cap to
+  `http.BodyPlan.Worker`; oversized bodies get `413`).
+- When `max_in_flight` is saturated, Exchange answers `503 Service Unavailable` with
+  `Retry-After` where configured, through the normal Exchange reply path; the reactor keeps
+  serving other connections. A worker handler returning a `500` reply does not affect the reactor
+  or other worker requests.
+- Graceful shutdown waits for in-flight worker replies to finish (new worker submissions during
+  that window answer `503`), then drains the reactor; SSE/WebSocket routes remain reactor-only.
+  A blocked worker handler can hold shutdown indefinitely; see
+  [Worker execution limitations](#worker-execution-limitations).
+- A `http.WorkerHandler` layer can declare `needs` for shareable services (for example `Clock`,
+  database or HTTP client services), so worker handlers can perform effectful work. Blood
+  0.0.24's shareable-layer rules still apply to its captured state.
+- Run the pool under `std.tasks.Tasks` with enough carriers, normally `std.tasks.PoolTasks`
+  (part of the `provide` set above). `WorkerPool.new` fails when `workers` exceeds the carrier
+  cap, and `run_exchange_workers*` reports that as `Error.ServeFailed` without leaving workers
+  running.
+
+### Worker execution limitations
+
+Three boundaries of the Phase 1 worker lane are upstream dependencies, not unfinished Vein
+features that ordinary framework changes can close. They are kept separate because they affect
+different parts of the execution model:
+
+| Limitation | Impact on Vein | Current workaround |
+|---|---|---|
+| **Handler shareability** | Existing `fn(mut Context)` handlers and middleware cannot be generically transferred to worker threads under Blood 0.0.24's `Portable + Shareable` restrictions. | App-provided `http.WorkerHandler` with its own shareable dispatch and services. |
+| **Worker observability** | Queue wait durations and saturation counters are unavailable. | Expose what is actually available: the admission-limit configuration via `Engine.worker_pool_config()`; `http.WorkerPool.in_flight()` is only reachable by an application that owns its own pool (for example a custom Exchange setup) and is an admitted in-flight count, not a queue depth or saturation metric. |
+| **Shutdown cancellation** | An indefinitely blocked worker can prevent graceful shutdown from completing. | Require worker handlers to use bounded operations and timeouts where supported. |
+
+**Handler shareability (upstream P0).** Vein's existing route handlers and middleware are plain
+`fn(mut Context)` values stored in the route table. Blood 0.0.24 rejects function values as
+`Portable + Shareable` service state (even inside `Mutex`), so a generic `VeinWorkerHandler` layer
+cannot carry them to worker threads. Worker routes therefore dispatch by route id to an
+application-provided `http.WorkerHandler` layer. Running ordinary Vein handler and middleware
+chains on workers stays tracked in `TODO_LATER.md` as a Blood dependency.
+
+**Worker observability (upstream P1).** Vein does not report queue depth, queue wait duration,
+saturation ratio, per-worker utilization or refusal counters. Do not present
+`WorkerPool.in_flight()` as any of those: it counts admitted jobs (queued, running, or awaiting
+reactor drain), and the pool created by `run_exchange_workers*` is internal, so that count is not
+exposed through Vein's run API. What is available today is the configured admission ceiling
+(`Engine.worker_pool_config().max_in_flight`), the worker and body/response limits, and the
+`503 Service Unavailable` + optional `Retry-After` overload reply. The missing measurements wait
+on `pkg/http` / Blood worker-pool metrics.
+
+**Shutdown cancellation (upstream P1).** Graceful shutdown waits for active worker handlers to
+return and then closes the pool; it cannot forcibly interrupt an indefinitely blocked operation.
+Timeouts and shutdown deadlines are not guaranteed cancellation: a framework-level timeout can
+stop waiting for a reply, but it cannot terminate a blocked worker unless Blood provides a
+cancellation mechanism. Require worker handlers to use bounded operations and their own service
+timeouts where supported.
+
+**Upstream roadmap.** P0: Blood shareable function values or a thread-safe handler abstraction
+(unblocks generic Vein handler execution). P1: worker queue wait-time and saturation metrics.
+P1: cooperative worker cancellation or interruptible shutdown. See `TODO_LATER.md` for the
+tracked dependency list.
+
 ## OpenAPI and JSON Schema export
 
 `Engine.openapi()` (default title `Vein API`, version `1.0.0`) and
@@ -160,7 +285,8 @@ from `Engine.describe_route`, path `parameters` (`u64`/`uint`/`int` constraints 
 and a default `200` response. `Engine.schema<T>("Name")` stores `vein.json_schema_of<T>()`
 under `components.schemas.Name`; `Engine.schema_json("Name")` reads it back. The same JSON
 Schema is available directly as `vein.json_schema_of<T>()` for request/response documentation.
-`vein.openapi_path("/users/:id<u64>")` exposes the path conversion helper.
+`vein.openapi_path("/users/:id<u64>")` exposes the path conversion helper. Worker routes
+registered with `Engine.*_worker` add `"x-vein-execution":"worker"` to their operation.
 
 Named routes accept extra documentation metadata:
 
