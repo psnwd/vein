@@ -75,8 +75,16 @@ priv fn ws_live_append(mut live: WsLive, bytes: std.bytes.Bytes) {
     ws_live_append_raw(mut live, bytes.view_of())
 }
 
+/// True while raw bytes are still waiting to be accepted by the socket. Queues stay in their
+/// bounded `Connection` outbound queues until then, so slow clients exercise the configured
+/// queue/backpressure policy instead of growing the raw buffer without bound.
+priv fn ws_live_tx_pending(live: WsLive) -> bool {
+    live.tx_off < live.tx.len()
+}
+
 /// Drains queued engine frames (pongs, close echo/errors, broadcasts) into the output buffer.
 priv fn ws_live_drain_conn(mut live: WsLive) {
+    if ws_live_tx_pending(live) { return }
     let batch: Vec<u8> = vein.ws.Connection.next_outbound(mut live.conn, 0u64)
     if batch.len() > 0u64 { ws_live_append_raw(mut live, batch.view_of()) }
 }
@@ -98,7 +106,7 @@ priv fn ws_live_flushed(live: WsLive) -> bool {
 
 /// Drains queued `Hub` mirror frames (rooms, pub/sub, recovery replay) into the output buffer.
 priv fn ws_live_drain_hub(mut live: WsLive, hub: vein.ws.Hub) {
-    if live.hub_id == 0u64 { return }
+    if live.hub_id == 0u64 || ws_live_tx_pending(live) { return }
     let batch: Vec<u8> = vein.ws.Hub.next_outbound(hub, live.hub_id, 0u64)
     if batch.len() > 0u64 { ws_live_append_raw(mut live, batch.view_of()) }
 }
@@ -107,14 +115,25 @@ priv fn ws_live_drain_hub(mut live: WsLive, hub: vein.ws.Hub) {
 /// `false` on a fatal socket error.
 priv fn ws_live_flush(mut live: WsLive) -> bool needs { std.sys.Net } {
     ws_live_drain_conn(mut live)
-    ws_live_flush_raw(mut live)
+    if !ws_live_flush_raw(mut live) { return false }
+    if !ws_live_tx_pending(live) {
+        ws_live_drain_conn(mut live)
+        if !ws_live_flush_raw(mut live) { return false }
+    }
+    true
 }
 
 /// Hub-aware flush: drains both the local connection queue and the mirror Hub connection queue.
 priv fn ws_live_flush_hub(mut live: WsLive, hub: vein.ws.Hub) -> bool needs { std.sys.Net } {
     ws_live_drain_conn(mut live)
     ws_live_drain_hub(mut live, hub)
-    ws_live_flush_raw(mut live)
+    if !ws_live_flush_raw(mut live) { return false }
+    if !ws_live_tx_pending(live) {
+        ws_live_drain_conn(mut live)
+        ws_live_drain_hub(mut live, hub)
+        if !ws_live_flush_raw(mut live) { return false }
+    }
+    true
 }
 
 priv fn ws_live_flush_raw(mut live: WsLive) -> bool needs { std.sys.Net } {

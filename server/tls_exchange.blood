@@ -218,11 +218,13 @@ priv fn proxy_step(move peer: ProxyTls, mut meta: ProxyMeta, readable: bool, wri
     let peer_open = current
     let read_res: (ProxyTls, bool) = proxy_tls_read(move peer_open, mut meta.to_backend)
     let (peer_after_read, alive) = read_res
-    if !alive {
+    // Flush bytes decrypted in the same read that observed TLS EOF/close before retiring,
+    // otherwise final client frames (for example a last broadcast before close) are lost.
+    if !proxy_flush_backend(mut meta) {
         proxy_tls_drop(move peer_after_read)
         return (ProxyTls.Empty, false)
     }
-    if !proxy_flush_backend(mut meta) {
+    if !alive {
         proxy_tls_drop(move peer_after_read)
         return (ProxyTls.Empty, false)
     }
