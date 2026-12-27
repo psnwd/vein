@@ -35,9 +35,14 @@ priv fn ws_live_start(move job: WsJob) -> Option<WsLive> needs { std.sys.Net } {
         max_message: job.max_message,
         deflate: job.deflate,
         deflate_min_size: 1u64,
-        ping_interval_ms: 0u64,
-        pong_timeout_ms: 0u64,
-        close_timeout_ms: 0u64,
+        ping_interval_ms: job.ping_interval_ms,
+        pong_timeout_ms: job.pong_timeout_ms,
+        close_timeout_ms: job.close_timeout_ms,
+        idle_timeout_ms: job.idle_timeout_ms,
+        max_lifetime_ms: job.max_lifetime_ms,
+        max_queue_messages: job.max_queue_messages,
+        max_queue_bytes: job.max_queue_bytes,
+        backpressure: job.backpressure,
     }
     let conn: vein.ws.Connection = vein.ws.Connection.new(job.key, cfg, 0u64)
     .Some(WsLive {
@@ -282,6 +287,31 @@ priv fn ws_deliver_broadcasts(mut ws_poll: std.sys.Poller, mut ws_live: Map<u64,
                     continue
                 }
             }
+            ws_live.insert(key, move live)
+        }
+    }
+}
+
+/// Runs heartbeat/timeout ticks for every live session and flushes any queued ping/close frames.
+priv fn ws_tick_sessions(
+    mut ws_poll: std.sys.Poller,
+    mut ws_live: Map<u64, WsLive>,
+    now_ms: u64,
+) needs { WsControl, std.sys.Net, std.sys.Poll } {
+    if ws_live.len() == 0u64 { return }
+    let keys: Vec<u64> = ws_live.keys()
+    for key in keys {
+        let live_opt: Option<WsLive> = ws_live.remove(key)
+        let .Some(live) = live_opt else { continue }
+        if !live.ending {
+            let events: Vec<vein.ws.ConnEvent> = vein.ws.Connection.tick(mut live.conn, now_ms)
+            if events.len() > 0u64 { let _ = ws_live_handle_events(mut live, move events) }
+        }
+        let flushed: bool = ws_live_flush(mut live)
+        ws_live_refresh_interest(mut live, mut ws_poll)
+        if !flushed || (live.ending && live.tx_off >= live.tx.len()) {
+            ws_live_retire(move live, mut ws_poll)
+        } else {
             ws_live.insert(key, move live)
         }
     }

@@ -9,9 +9,10 @@ The engine is split into layers so applications can use only what they need:
 | --- | --- | --- |
 | Protocol | `websocket/frame.blood`, `websocket/handshake.blood`, `websocket/compression.blood` | Frame codec, incremental parser, message reassembly, RFC 6455 handshake, optional `permessage-deflate` |
 | Connection | `websocket/queue.blood`, `websocket/connection.blood` | Bounded outbound queue, backpressure policy, connection state machine, heartbeat and close handshake |
-| Hub | `websocket/hub.blood` | Shared registry of connections, rooms, prepared broadcast payloads and metrics |
-| Server | `websocket/server.blood` | Poll-reactor adapter over `std.sys.Net` / `std.sys.Poll` that drives a `Hub` for you |
-| Tests | `tests/ws_engine_*_tests.blood` | Protocol, connection and live loopback server tests |
+| Hub | `websocket/hub.blood` | Shared registry of connections, rooms, pub/sub topics, presence, recovery sessions, federation events, prepared broadcasts and metrics |
+| Cluster | `websocket/cluster.blood` | TCP peer mesh (`ClusterNode`) replicating hub broadcasts/publishes between nodes with deduplication |
+| Server | `websocket/server.blood`, `websocket/tls_server.blood` | Poll-reactor adapters over `std.sys.Net` / `std.sys.Poll`, plus a TLS 1.3 terminating server over `pkg/tls` + `tls.io` |
+| Tests | `tests/ws_engine_*_tests.blood` | Protocol, connection, hub feature, cluster, TLS and live loopback server tests |
 
 ## Protocol support
 
@@ -163,6 +164,116 @@ HTTP error for rejected upgrades), feeds frames into the hub, runs hub ticks and
 bytes using write-interest registration. `Server.hub_handle(srv)` returns a shared `Hub` for
 sending/broadcasting from other tasks. Close the server with `Server.close(srv)`.
 
+## Pub/Sub
+
+Topic subscriptions are independent of rooms and complement broadcasts:
+
+```blood
+assert vein.ws.Hub.subscribe(hub, id, "news")
+let report = vein.ws.Hub.publish_text(hub, "news", "hello", now_ms)
+assert vein.ws.Hub.unsubscribe(hub, id, "news")
+let subs: Vec<u64> = vein.ws.Hub.topic_subscribers(hub, "news")
+```
+
+`Hub.publish_prepared` / `publish_text` / `publish_binary` return a `PublishReport`
+(`subscribers`, `enqueued`, `dropped`, `disconnected`, `buffered_offline`). Offline recovery
+sessions subscribed to the topic receive the frame in their pending buffer. Active topic
+membership is removed automatically when a connection closes.
+
+## Presence
+
+Presence rooms track online members with user/status metadata and a drained event queue:
+
+```blood
+assert vein.ws.Hub.presence_join(hub, id, "lobby", "alice", "online")
+assert vein.ws.Hub.presence_update(hub, id, "lobby", "away")
+let members: Vec<vein.ws.PresenceMember> = vein.ws.Hub.presence_members(hub, "lobby")
+let events: Vec<vein.ws.PresenceEvent> = vein.ws.Hub.take_presence_events(hub)
+assert vein.ws.Hub.presence_leave(hub, id, "lobby")
+```
+
+Joining emits `PresenceEvent.Joined` (re-joining the same connection updates metadata without a
+duplicate event); leaving or disconnecting emits `PresenceEvent.Left` and removes empty rooms.
+`Hub.presence_rooms` lists active presence rooms.
+
+## Session recovery
+
+Recovery sessions survive disconnects under an application session key:
+
+```blood
+let first = vein.ws.Hub.open_session(hub, "user:42", cfg, now_ms)
+// ... connection drops; session becomes inactive but keeps rooms/topics ...
+let _ = vein.ws.Hub.send_session_text(hub, "user:42", "missed", now_ms)
+let again = vein.ws.Hub.open_session(hub, "user:42", cfg, now_ms)
+assert again.resumed
+let replay: Vec<u8> = vein.ws.Hub.next_outbound(hub, again.id, 0u64)
+```
+
+- `Hub.open_session` creates or resumes a session; a resumed session gets a new connection id,
+  rejoins its saved rooms/topics and replays pending frames (`SessionAttach.replayed_messages` /
+  `replayed_bytes`). Opening over an active session performs a takeover.
+- `Hub.send_session_text` / `send_session_binary` / `send_session_prepared` deliver to the live
+  connection or buffer for an inactive session.
+- Room broadcasts, global broadcasts and topic publishes also buffer for matching inactive
+  sessions (`BroadcastReport.buffered_offline`, `PublishReport.buffered_offline`).
+- `Hub.set_recovery_limits(max_messages, max_bytes)` bounds each pending buffer (defaults 256
+  messages / 1 MiB); overflow drops the oldest pending frame and increments `dropped_pending`.
+- `Hub.session_info`, `Hub.session_count`, `Hub.expire_sessions(now_ms, ttl_ms)` (inactive sessions
+  older than the TTL) and `Hub.remove_session` manage stored sessions.
+
+## Distributed hubs
+
+`ClusterNode` connects hubs over TCP so broadcasts, room broadcasts and topic publishes propagate
+between nodes:
+
+```blood
+let .Ok(node_a) = vein.ws.ClusterNode.bind_loopback(0u16, hub_a, vein.ws.ClusterConfig { node_id: "a" })
+let .Ok(node_b) = vein.ws.ClusterNode.bind_loopback(0u16, hub_b, vein.ws.ClusterConfig { node_id: "b" })
+assert vein.ws.ClusterNode.connect_peer(mut node_b, vein.ws.SERVER_LOOPBACK, vein.ws.ClusterNode.port(node_a))
+loop {
+    let _ = vein.ws.ClusterNode.poll(mut node_a, 5u64)
+    let _ = vein.ws.ClusterNode.poll(mut node_b, 5u64)
+    // handle server poll events / your application loop
+}
+```
+
+- `Hub.enable_federation(hub, node_id)` is called by `ClusterNode.bind`; local broadcasts and
+  publishes are recorded in a bounded federation outbox (excluded broadcasts are not federated).
+- Peers exchange length-prefixed binary envelopes carrying origin, sequence, target (all / room /
+  topic / session) and the prepared frame. Incoming frames are applied to local active
+  connections and offline recovery sessions without re-recording, then relayed to other peers.
+- `(origin, seq)` deduplication makes cyclic meshes (`A -> B` and `B -> A`) deliver each broadcast
+  once. `ClusterNode.poll(timeout_ms)` drives accepts, reads, relay and write backpressure and
+  returns how many new remote messages were applied. `ClusterNode.close` tears down peers, the
+  listener and the shared hub handle.
+
+## TLS termination
+
+`WsTlsServer` terminates TLS 1.3 for WebSocket engine sessions using `pkg/tls` + `tls.io`
+(`tls.io` is pre-alpha/unaudited, same as Vein's other TLS paths):
+
+```blood
+let config: vein.ws.WsTlsConfig = vein.ws.WsTlsConfig {
+    handshake: vein.ws.HandshakeConfig { subprotocols: ["chat"] },
+    connection: vein.ws.ConnectionConfig { ping_interval_ms: 30_000u64 },
+    handshake_timeout_ms: 5_000u64,
+}
+let .Ok(server) = vein.ws.WsTlsServer.bind_loopback(8443u16, config, tls_server)
+loop {
+    let events: Vec<vein.ws.ServerEvent> = vein.ws.WsTlsServer.poll(mut server, 20u64)
+    // same Connected / Conn events and send/broadcast/room helpers as Server
+}
+```
+
+- `bind` / `bind_loopback` take ownership of a configured `tls.TlsServer`; `close` shuts down every
+  TLS stream, listener, poller, identity and hub handle.
+- Handshakes are non-blocking with `handshake_timeout_ms`; connections that time out or fail are
+  retired. After TLS is open, the HTTP upgrade handshake, `Hub`/`Connection` lifecycle, heartbeat
+  ticks and outbound flushing run exactly like the plaintext `Server`.
+- `WsTlsServer.poll`, `hub_handle`, `send_text`, `send_binary`, `send_prepared`,
+  `broadcast_text`, `broadcast_text_room`, `join_room`, `leave_room` and `close_connection` mirror
+  `Server`.
+
 ## Tests
 
 ```sh
@@ -171,9 +282,11 @@ blood test vein
 ```
 
 The engine tests cover protocol framing/handshake/deflate, every queue backpressure policy,
-connection lifecycle/timeouts/close handshake, hub rooms/broadcasts/shared handles, and live
-loopback server tests (handshake, echo, ping/pong, close, deflate negotiation and rejected
-upgrades).
+connection lifecycle/timeouts/close handshake, hub rooms/broadcasts/shared handles, pub/sub topics,
+presence rooms and events, session recovery/replay/expiry, federation ingest, two-node cluster
+broadcast/publish/cycle deduplication, TLS 1.3 WebSocket exchange, and live loopback server tests
+(handshake, echo, ping/pong, close, deflate negotiation, rejected upgrades and route heartbeat
+pong-timeout closes).
 
 ## Engine in Vein routes
 
@@ -186,16 +299,22 @@ upgrades).
   strict UTF-8/close validation, deflate, pong/close queueing and outbound queue limits.
 - Handler outgoing frames are encoded by the engine codec and queued through
   `Connection`, so slow-client backpressure and close state apply to route sessions too.
+- Route session settings come from the engine:
+  - `Engine.set_websocket_max_message(bytes)` (default 1 MiB)
+  - `Engine.set_websocket_heartbeat(ping_interval_ms, pong_timeout_ms)` (pings disabled by default)
+  - `Engine.set_websocket_close_timeout(ms)` (default 5 s)
+  - `Engine.set_websocket_idle_timeout(ms)` / `Engine.set_websocket_max_lifetime(ms)` (disabled by default)
+  - `Engine.set_websocket_backpressure(max_messages, max_bytes, policy)` (defaults 256 / 1 MiB / `.DisconnectSlowClient`)
 - The `WsConn` handler API (`Engine.websocket`, `WsConn.send_text`, `subscribe`, `broadcast`, ...)
-  is unchanged.
+  is unchanged. Route TLS termination is not handled by `Engine.run_tls` (HTTP exchange upgrades
+  are not supported on that `pkg/http` path); terminate TLS in front of the route server or use
+  `WsTlsServer` directly.
 
-Hub rooms and broadcasts remain available directly through `vein.ws.Hub` for applications that
-want shared room management outside the route handler API.
+Hub rooms, pub/sub, presence, recovery sessions and federation remain available directly through
+`vein.ws.Hub` for applications that want them outside the route handler API.
 
 ## Not included yet
 
-- Pub/Sub, presence, session recovery and distributed hubs.
 - Extensions beyond `permessage-deflate`.
-- TLS termination (run behind a TLS proxy or the Vein transport layer).
-- Heartbeat ping configuration for `Engine.websocket` route sessions (the connection engine
-  supports `ping_interval_ms`/`pong_timeout_ms`, while the route adapter keeps them disabled).
+- TLS upgrade support on `Engine.websocket` routes served by `Engine.run_tls` / `run_exchange_tls`
+  (use a TLS-terminating proxy or `WsTlsServer` for engine sessions).

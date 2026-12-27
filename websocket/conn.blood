@@ -74,6 +74,15 @@ pub struct WsJob {
     pub buffered: std.bytes.Bytes,
     pub max_message: u64 = 1_048_576u64,
     pub deflate: bool = false,
+    /// Connection engine settings for this session (`Engine.set_websocket_*`).
+    pub ping_interval_ms: u64 = 0u64,
+    pub pong_timeout_ms: u64 = 0u64,
+    pub close_timeout_ms: u64 = 0u64,
+    pub idle_timeout_ms: u64 = 0u64,
+    pub max_lifetime_ms: u64 = 0u64,
+    pub max_queue_messages: u64 = 256u64,
+    pub max_queue_bytes: u64 = 1_048_576u64,
+    pub backpressure: vein.ws.BackpressurePolicy = .DisconnectSlowClient,
 }
 
 /// Structured outgoing frame queued by a `WsConn` handler, consumed by the non-blocking driver

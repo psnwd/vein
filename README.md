@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.25" src="https://img.shields.io/badge/Blood-0.0.25-e6194b?style=flat-square"></a>
-  <a href="#tests"><img alt="282 tests passing" src="https://img.shields.io/badge/tests-282%20passing-2ea043?style=flat-square"></a>
+  <a href="#tests"><img alt="289 tests passing" src="https://img.shields.io/badge/tests-289%20passing-2ea043?style=flat-square"></a>
   <a href="docs/README.md"><img alt="Docs" src="https://img.shields.io/badge/docs-read%20the%20guides-1f6feb?style=flat-square"></a>
   <a href="docs/reference/llm-guide.md"><img alt="LLM guide" src="https://img.shields.io/badge/LLM-guide-8250df?style=flat-square"></a>
 </p>

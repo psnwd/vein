@@ -345,7 +345,9 @@ pub fn Connection.tick(mut c: Connection, now_ms: u64) -> Vec<ConnEvent> {
         events.push(move ev)
         return events
     }
-    if c.config.ping_interval_ms > 0u64 && now_ms - c.last_ping_ms >= c.config.ping_interval_ms {
+    // Do not stack another periodic ping while an earlier ping is still awaiting its pong.
+    if c.config.ping_interval_ms > 0u64 && c.pong_deadline_ms == 0u64
+        && now_ms - c.last_ping_ms >= c.config.ping_interval_ms {
         let counter: str = "vein.ws:"
         counter.push_u64(c.pings_sent + 1u64)
         let frame: Vec<u8> = encode_control_frame(.Ping, std.bytes.of_str(counter))

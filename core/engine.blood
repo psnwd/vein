@@ -138,6 +138,15 @@ pub struct Engine {
     priv redirect_trailing_slash: bool = false,
     priv redirect_fixed_path: bool = false,
     priv ws_max_message: u64 = 1_048_576u64,
+    /// Route WebSocket heartbeat/timeout/queue settings (mirrored into `WsJob`/`ConnectionConfig`).
+    priv ws_ping_interval_ms: u64 = 0u64,
+    priv ws_pong_timeout_ms: u64 = 10_000u64,
+    priv ws_close_timeout_ms: u64 = 5_000u64,
+    priv ws_idle_timeout_ms: u64 = 0u64,
+    priv ws_max_lifetime_ms: u64 = 0u64,
+    priv ws_queue_messages: u64 = 256u64,
+    priv ws_queue_bytes: u64 = 1_048_576u64,
+    priv ws_backpressure: vein.ws.BackpressurePolicy = .DisconnectSlowClient,
     /// Whether automatic `OPTIONS` responses list allowed methods for a path.
     priv auto_options: bool = false,
     /// Custom template filters registered with `Engine.template_filter`.
@@ -192,6 +201,14 @@ pub fn Engine.new() -> Engine {
         redirect_trailing_slash: false,
         redirect_fixed_path: false,
         ws_max_message: 1_048_576u64,
+        ws_ping_interval_ms: 0u64,
+        ws_pong_timeout_ms: 10_000u64,
+        ws_close_timeout_ms: 5_000u64,
+        ws_idle_timeout_ms: 0u64,
+        ws_max_lifetime_ms: 0u64,
+        ws_queue_messages: 256u64,
+        ws_queue_bytes: 1_048_576u64,
+        ws_backpressure: .DisconnectSlowClient,
         auto_options: false,
         template_filters: [],
         openapi_servers: [],
@@ -254,6 +271,14 @@ pub fn Engine.share(e: Engine) -> Engine {
         redirect_trailing_slash: e.redirect_trailing_slash,
         redirect_fixed_path: e.redirect_fixed_path,
         ws_max_message: e.ws_max_message,
+        ws_ping_interval_ms: e.ws_ping_interval_ms,
+        ws_pong_timeout_ms: e.ws_pong_timeout_ms,
+        ws_close_timeout_ms: e.ws_close_timeout_ms,
+        ws_idle_timeout_ms: e.ws_idle_timeout_ms,
+        ws_max_lifetime_ms: e.ws_max_lifetime_ms,
+        ws_queue_messages: e.ws_queue_messages,
+        ws_queue_bytes: e.ws_queue_bytes,
+        ws_backpressure: e.ws_backpressure,
         auto_options: e.auto_options,
         template_filters: e.template_filters.clone(),
         openapi_servers: e.openapi_servers.clone(),
@@ -374,6 +399,40 @@ pub fn Engine.websocket_protocol_named(mut e: Engine, name: str, path: str, prot
 /// larger messages close the connection with status `1009`. Defaults to 1 MiB.
 pub fn Engine.set_websocket_max_message(mut e: Engine, bytes: u64) {
     e.ws_max_message = bytes
+}
+
+/// Enables periodic heartbeat pings for `Engine.websocket` sessions: a ping is sent every
+/// `ping_interval_ms` and the peer must answer with a pong within `pong_timeout_ms` (or the
+/// session closes with `1001 pong timeout`). `ping_interval_ms` defaults to `0` (disabled).
+pub fn Engine.set_websocket_heartbeat(mut e: Engine, ping_interval_ms: u64, pong_timeout_ms: u64) {
+    e.ws_ping_interval_ms = ping_interval_ms
+    e.ws_pong_timeout_ms = pong_timeout_ms
+}
+
+/// Closes `Engine.websocket` sessions with status `1001` after `ms` without received bytes
+/// (`0` disables the idle timeout, the default).
+pub fn Engine.set_websocket_idle_timeout(mut e: Engine, ms: u64) {
+    e.ws_idle_timeout_ms = ms
+}
+
+/// Closes `Engine.websocket` sessions with status `1001` after `ms` of total lifetime (`0`
+/// disables the limit, the default).
+pub fn Engine.set_websocket_max_lifetime(mut e: Engine, ms: u64) {
+    e.ws_max_lifetime_ms = ms
+}
+
+/// Bounds how long an `Engine.websocket` close handshake may wait for the peer before the socket
+/// is released. Defaults to `5_000` ms.
+pub fn Engine.set_websocket_close_timeout(mut e: Engine, ms: u64) {
+    e.ws_close_timeout_ms = ms
+}
+
+/// Sets the per-session outbound queue limits and slow-client policy for `Engine.websocket`
+/// routes. Limits of `0` mean unlimited; defaults are 256 messages, 1 MiB, `.DisconnectSlowClient`.
+pub fn Engine.set_websocket_backpressure(mut e: Engine, max_messages: u64, max_bytes: u64, policy: vein.ws.BackpressurePolicy) {
+    e.ws_queue_messages = max_messages
+    e.ws_queue_bytes = max_bytes
+    e.ws_backpressure = policy
 }
 
 /// Whether `set_handle_method_not_allowed(true)` is currently enabled.

@@ -466,7 +466,21 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
         let fd_raw: i32 = std.os.into_raw(move fd)
         let max_message: u64 = info.max_message
         let deflate: bool = info.deflate
-        let job: WsJob = WsJob { key: fid, fd_raw, buffered: move buffered, max_message, deflate }
+        let job: WsJob = WsJob {
+            key: fid,
+            fd_raw,
+            buffered: move buffered,
+            max_message,
+            deflate,
+            ping_interval_ms: engine.ws_ping_interval_ms,
+            pong_timeout_ms: engine.ws_pong_timeout_ms,
+            close_timeout_ms: engine.ws_close_timeout_ms,
+            idle_timeout_ms: engine.ws_idle_timeout_ms,
+            max_lifetime_ms: engine.ws_max_lifetime_ms,
+            max_queue_messages: engine.ws_queue_messages,
+            max_queue_bytes: engine.ws_queue_bytes,
+            backpressure: engine.ws_backpressure,
+        }
         std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
             st.ws_jobs.insert(fid, info.clone())
             st.ws_ready.push(job.clone())
@@ -861,6 +875,7 @@ priv fn exchange_turn(
         }
     }
     ws_deliver_broadcasts(mut ws_poll, mut ws_live)
+    ws_tick_sessions(mut ws_poll, mut ws_live, cur.ms)
     ws_drive_sockets(mut ws_poll, mut ws_live, mut ws_events)
 }
 

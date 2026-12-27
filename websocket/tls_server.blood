@@ -1,0 +1,687 @@
+/// TLS-terminating WebSocket server over `pkg/tls` + `tls.io`: a poll reactor that accepts TCP
+/// sockets, drives non-blocking TLS 1.3 handshakes, then runs the same RFC 6455 HTTP upgrade and
+/// `Hub`/`Connection` pipeline as `Server` over the decrypted TLS stream.
+///
+/// Linear resources (`tls.io.Handshake`, `tls.io.Stream`) live in a linear `Vec<TlsPeer>` slot
+/// table; metadata and the `key -> slot` index map are non-linear.
+namespace vein.ws
+
+@derive(std.Eq, std.Show)
+pub struct WsTlsConfig {
+    pub handshake: HandshakeConfig = HandshakeConfig {},
+    pub connection: ConnectionConfig = ConnectionConfig {},
+    pub max_connections: u64 = 10_000u64,
+    pub handshake_timeout_ms: u64 = 5_000u64,
+}
+
+pub fn WsTlsConfig.default() -> WsTlsConfig {
+    WsTlsConfig {}
+}
+
+priv enum TlsPeer {
+    Empty,
+    Handshake { hs: tls.io.Handshake, deadline_ms: u64 },
+    Open { stream: tls.io.Stream },
+}
+
+priv struct TlsMeta {
+    key: u64 = 0u64,
+    fd_raw: i32 = 0i32,
+    hub_id: u64 = 0u64,
+    handshaken: bool = false,
+    handshake_buf: Vec<u8> = [],
+    pending_tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    wants_write: bool = false,
+    close_after_flush: bool = false,
+}
+
+priv enum TlsStepResult {
+    Alive { peer: TlsPeer, meta: TlsMeta },
+    Retired,
+}
+
+/// TLS-terminating WebSocket server. Linear: consume with `WsTlsServer.close(server)`.
+pub struct WsTlsServer {
+    listener_raw: i32,
+    port: u16,
+    poller: std.sys.Poller,
+    hub: Hub,
+    peers: Vec<TlsPeer>,
+    meta: Vec<Option<TlsMeta>>,
+    free: Vec<u64>,
+    by_key: Map<u64, u64>,
+    next_key: u64,
+    config: WsTlsConfig,
+    tls_server: tls.TlsServer,
+}
+
+fn tls_server_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn tls_server_close_raw(move raw: i32) needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn tls_server_seed(key: u64, now_ms: u64) -> [u8; 32] needs { std.sys.Random } {
+    let seed: [u8; 32] = [0u8; 32]
+    let res: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(32u64)
+    match res {
+        .Ok(bytes) => {
+            let i: u64 = 0u64
+            while i < 32u64 && i < bytes.len() {
+                seed[i] = bytes[i]
+                i += 1u64
+            }
+        },
+        .Err(_) => {
+            let i: u64 = 0u64
+            while i < 32u64 {
+                seed[i] = ((key >> ((i % 8u64) * 8u64)) ^ (now_ms >> ((i % 8u64) * 4u64)) ^ i).to_u8()
+                i += 1u64
+            }
+        },
+    }
+    seed
+}
+
+pub fn WsTlsServer.bind(addr_bits: u32, port: u16, config: WsTlsConfig, move tls_server: tls.TlsServer) -> Result<WsTlsServer, std.sys.IoError> needs { std.sys.Net, std.sys.Poll } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr_bits), port)
+    let listen_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(addr, std.sys.ListenOptions {})
+    let lfd: std.os.Fd = match listen_res {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            tls.TlsServer.close(move tls_server)
+            return Result.Err(err)
+        },
+    }
+    let bound_port: u16 = match try std.sys.Net.local_port(lfd) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move lfd)
+            tls.TlsServer.close(move tls_server)
+            return Result.Err(err)
+        },
+    }
+    match try std.sys.Net.set_nonblocking(lfd, true) {
+        .Ok(_) => {},
+        .Err(err) => {
+            std.sys.Net.close_quiet(move lfd)
+            tls.TlsServer.close(move tls_server)
+            return Result.Err(err)
+        },
+    }
+    let raw: i32 = std.os.into_raw(move lfd)
+    let poll_open: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poller: std.sys.Poller = match poll_open {
+        .Ok(p) => p,
+        .Err(err) => {
+            tls_server_close_raw(move raw)
+            tls.TlsServer.close(move tls_server)
+            return Result.Err(err)
+        },
+    }
+    match try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable)) {
+        .Ok(_) => {},
+        .Err(err) => {
+            match try std.sys.Poll.close(mut poller) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            tls_server_close_raw(move raw)
+            tls.TlsServer.close(move tls_server)
+            return Result.Err(err)
+        },
+    }
+    let srv: WsTlsServer = WsTlsServer {
+        listener_raw: raw,
+        port: bound_port,
+        poller: poller,
+        hub: Hub.new(),
+        peers: Vec.new_linear<TlsPeer>(),
+        meta: Vec.new(),
+        free: Vec.new(),
+        by_key: Map.new(),
+        next_key: 1u64,
+        config: config.clone(),
+        tls_server: move tls_server,
+    }
+    Result.Ok(move srv)
+}
+
+pub fn WsTlsServer.bind_loopback(port: u16, config: WsTlsConfig, move tls_server: tls.TlsServer) -> Result<WsTlsServer, std.sys.IoError> needs { std.sys.Net, std.sys.Poll } {
+    WsTlsServer.bind(SERVER_LOOPBACK, port, config, move tls_server)
+}
+
+pub fn WsTlsServer.port(s: WsTlsServer) -> u16 { s.port }
+
+pub fn WsTlsServer.hub_handle(s: WsTlsServer) -> Hub { Hub.share(s.hub) }
+
+fn tls_swap_peer(mut slot: TlsPeer, move next: TlsPeer) -> TlsPeer {
+    std.mem.replace<TlsPeer>(mut slot, move next)
+}
+
+fn tls_drop_peer(move peer: TlsPeer) needs { std.sys.Net } {
+    match move peer {
+        .Empty => (),
+        .Handshake { hs, deadline_ms: _ } => tls.io.Handshake.close(move hs),
+        .Open { stream } => {
+            let sh: tls.io.Shutdown = tls.io.Stream.shutdown_write(move stream)
+            let _ = tls.io.Shutdown.close(move sh)
+        },
+    }
+}
+
+fn tls_peer_wants_write(peer: TlsPeer) -> bool {
+    match peer {
+        .Empty => false,
+        .Handshake { hs, .. } => tls.io.Handshake.wants_write(hs),
+        .Open { stream } => tls.io.Stream.wants_write(stream),
+    }
+}
+
+fn tls_server_interest(want_write: bool) -> std.sys.Interest {
+    if want_write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+}
+
+fn tls_server_refresh(mut s: WsTlsServer, mut meta: TlsMeta, want: bool) needs { std.sys.Poll } {
+    if want == meta.wants_write { return }
+    match try std.sys.Poll.modify(mut s.poller, meta.fd_raw, std.sys.Token { raw: meta.key }, tls_server_interest(want)) {
+        .Ok(_) => { meta.wants_write = want },
+        .Err(_) => {},
+    }
+}
+
+fn tls_server_forget_at(mut s: WsTlsServer, idx: u64, meta: TlsMeta) needs { std.sys.Poll } {
+    match try std.sys.Poll.deregister(mut s.poller, meta.fd_raw) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    if meta.hub_id > 0u64 { let _ = Hub.remove(s.hub, meta.hub_id) }
+    let _ = s.by_key.remove(meta.key)
+    s.free.push(idx)
+}
+
+fn tls_server_retire_at(mut s: WsTlsServer, idx: u64, meta: TlsMeta, move peer: TlsPeer) needs { std.sys.Net, std.sys.Poll } {
+    tls_server_forget_at(mut s, idx, meta)
+    tls_drop_peer(move peer)
+}
+
+fn tls_insert_peer(mut s: WsTlsServer, key: u64, move peer: TlsPeer, move meta: TlsMeta) needs { std.sys.Net } {
+    let popped: Option<u64> = match try s.free.pop() {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+    match popped {
+        .Some(idx) => {
+            let old: TlsPeer = tls_swap_peer(mut s.peers[idx], move peer)
+            tls_drop_peer(move old)
+            s.meta[idx] = Option.Some(meta)
+            s.by_key.insert(key, idx)
+        },
+        .None => {
+            let idx: u64 = s.peers.len_linear()
+            s.peers.push(move peer)
+            s.meta.push(Option.Some(meta))
+            s.by_key.insert(key, idx)
+        },
+    }
+}
+
+fn tls_put_peer(mut s: WsTlsServer, idx: u64, move peer: TlsPeer, move meta: TlsMeta) needs { std.sys.Net } {
+    let old: TlsPeer = tls_swap_peer(mut s.peers[idx], move peer)
+    tls_drop_peer(move old)
+    s.meta[idx] = Option.Some(meta)
+}
+
+fn tls_server_sync_hub(mut s: WsTlsServer, mut meta: TlsMeta) {
+    if meta.handshaken && meta.hub_id > 0u64 {
+        let batch: Vec<u8> = Hub.next_outbound(s.hub, meta.hub_id, 0u64)
+        if batch.len() > 0u64 { meta.pending_tx.push_bytes(batch.view_of()) }
+    }
+}
+
+fn tls_server_push_events(mut meta: TlsMeta, move events: Vec<ConnEvent>, mut out: Vec<ServerEvent>) {
+    if meta.hub_id == 0u64 { return }
+    let id: u64 = meta.hub_id
+    for ev in move events {
+        if ev is .Closed { meta.close_after_flush = true }
+        out.push(ServerEvent.Conn { id, event: move ev })
+    }
+}
+
+fn tls_server_handshake_plain(mut s: WsTlsServer, mut meta: TlsMeta, data: [u8], now_ms: u64, mut events: Vec<ServerEvent>) -> bool {
+    meta.handshake_buf.push_bytes(data)
+    let parsed: UpgradeParse = parse_upgrade_head(meta.handshake_buf.view_of())
+    match parsed {
+        .Incomplete => {
+            if meta.handshake_buf.len() >= MAX_HANDSHAKE_HEAD {
+                let resp: str = handshake_error_response(.HeaderTooLarge)
+                meta.pending_tx.push_bytes(std.bytes.of_str(resp).view_of())
+                meta.close_after_flush = true
+                events.push(ServerEvent.HandshakeRejected { error: .HeaderTooLarge })
+            }
+            true
+        },
+        .Error { error } => {
+            let resp: str = handshake_error_response(error)
+            meta.pending_tx.push_bytes(std.bytes.of_str(resp).view_of())
+            meta.close_after_flush = true
+            events.push(ServerEvent.HandshakeRejected { error })
+            true
+        },
+        .Complete { request, consumed } => {
+            let validated: Result<HandshakeResult, HandshakeError> = validate_upgrade(request, s.config.handshake)
+            let result: HandshakeResult = match validated {
+                .Ok(r) => r,
+                .Err(error) => {
+                    let resp: str = handshake_error_response(error)
+                    meta.pending_tx.push_bytes(std.bytes.of_str(resp).view_of())
+                    meta.close_after_flush = true
+                    events.push(ServerEvent.HandshakeRejected { error })
+                    return true
+                },
+            }
+            let response: str = build_upgrade_response(result)
+            meta.pending_tx.push_bytes(std.bytes.of_str(response).view_of())
+            let cfg: ConnectionConfig = s.config.connection.clone()
+            cfg.deflate = result.deflate
+            let id: u64 = Hub.open(s.hub, cfg, now_ms)
+            meta.hub_id = id
+            meta.handshaken = true
+            let target: str = request.target.clone()
+            events.push(ServerEvent.Connected {
+                id,
+                target,
+                subprotocol: result.subprotocol,
+                deflate: result.deflate,
+            })
+            let total: u64 = meta.handshake_buf.len()
+            if consumed < total {
+                let rest: Vec<u8> = []
+                rest.push_bytes(meta.handshake_buf.view_range(consumed, total))
+                let hub_evs: Vec<ConnEvent> = Hub.feed(s.hub, id, rest.view_of(), now_ms)
+                tls_server_push_events(mut meta, move hub_evs, mut events)
+            }
+            meta.handshake_buf.clear()
+            true
+        },
+    }
+}
+
+fn tls_server_process_plain(mut s: WsTlsServer, mut meta: TlsMeta, data: [u8], now_ms: u64, mut events: Vec<ServerEvent>) -> bool {
+    if data.len == 0u64 { return true }
+    if !meta.handshaken {
+        return tls_server_handshake_plain(mut s, mut meta, data, now_ms, mut events)
+    }
+    let hub_evs: Vec<ConnEvent> = Hub.feed(s.hub, meta.hub_id, data, now_ms)
+    tls_server_push_events(mut meta, move hub_evs, mut events)
+    true
+}
+
+/// Reads decrypted application bytes from `peer` (which must be Open) into `plain`.
+fn tls_server_read_plain(move peer: TlsPeer, mut plain: std.bytes.Bytes) -> (TlsPeer, bool) needs { std.sys.Net } {
+    match move peer {
+        .Empty => (TlsPeer.Empty, false),
+        .Handshake { hs, deadline_ms: _ } => {
+            tls.io.Handshake.close(move hs)
+            (TlsPeer.Empty, false)
+        },
+        .Open { stream } => {
+            let outcome: (TlsPeer, bool) = loop (cur: tls.io.Stream = stream) {
+                let res_pair: (tls.io.Stream, tls.io.Flow) = tls.io.Stream.read(move cur, mut plain)
+                let (next_stream, flow) = res_pair
+                match flow {
+                    .Moved { .. } => continue(next_stream),
+                    .Blocked => break (TlsPeer.Open { stream: next_stream }, true),
+                    .Ended | .Failed { .. } => {
+                        tls.io.Stream.close(move next_stream)
+                        break (TlsPeer.Empty, false)
+                    },
+                }
+            }
+            outcome
+        },
+    }
+}
+
+/// Encrypts and flushes `pending_tx` through the Open `peer`.
+fn tls_server_write_plain(move peer: TlsPeer, mut pending_tx: std.bytes.Bytes) -> (TlsPeer, bool) needs { std.sys.Net } {
+    match move peer {
+        .Open { stream } => {
+            let outcome: (TlsPeer, bool) = loop (cur: tls.io.Stream = stream) {
+                if pending_tx.len() == 0u64 {
+                    let flushed: tls.io.Flush = tls.io.Stream.flush(mut cur)
+                    match flushed {
+                        .Done | .Pending => break (TlsPeer.Open { stream: cur }, true),
+                        .Failed { .. } => {
+                            tls.io.Stream.close(move cur)
+                            break (TlsPeer.Empty, false)
+                        },
+                    }
+                }
+                let res_pair: (tls.io.Stream, tls.io.Flow) = tls.io.Stream.write(move cur, pending_tx.view_of())
+                let (next_stream, flow) = res_pair
+                match flow {
+                    .Moved { n } => {
+                        if n > 0u64 {
+                            if n >= pending_tx.len() { pending_tx.clear() } else { pending_tx.consume(n) }
+                        }
+                        continue(next_stream)
+                    },
+                    .Blocked => break (TlsPeer.Open { stream: next_stream }, true),
+                    .Ended | .Failed { .. } => {
+                        tls.io.Stream.close(move next_stream)
+                        break (TlsPeer.Empty, false)
+                    },
+                }
+            }
+            outcome
+        },
+        .Empty => (TlsPeer.Empty, true),
+        .Handshake { hs, deadline_ms: _ } => {
+            tls.io.Handshake.close(move hs)
+            (TlsPeer.Empty, false)
+        },
+    }
+}
+
+priv fn tls_server_step(
+    mut s: WsTlsServer,
+    idx: u64,
+    move peer: TlsPeer,
+    move meta: TlsMeta,
+    readable: bool,
+    writable: bool,
+    failed: bool,
+    now_ms: u64,
+    mut events: Vec<ServerEvent>,
+) -> TlsStepResult needs { std.sys.Net, std.sys.Poll } {
+    if failed {
+        tls_server_retire_at(mut s, idx, meta, move peer)
+        return TlsStepResult.Retired
+    }
+    let meta_mut = meta
+    let current_peer: TlsPeer = match move peer {
+        .Empty => {
+            tls_server_forget_at(mut s, idx, meta_mut)
+            return TlsStepResult.Retired
+        },
+        .Open { stream } => TlsPeer.Open { stream },
+        .Handshake { hs, deadline_ms } => {
+            if deadline_ms > 0u64 && now_ms >= deadline_ms {
+                tls_server_retire_at(mut s, idx, meta_mut, TlsPeer.Handshake { hs, deadline_ms })
+                return TlsStepResult.Retired
+            }
+            if !readable && !writable {
+                return TlsStepResult.Alive { peer: TlsPeer.Handshake { hs, deadline_ms }, meta: meta_mut }
+            }
+            let adv_res: Result<tls.io.Drive, tls.Error> = try {
+                Result.Ok(tls.io.Handshake.advance(move hs)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match adv_res {
+                .Ok(drive) => match drive {
+                    .Waiting { hs: hs2 } => {
+                        let next_peer = TlsPeer.Handshake { hs: hs2, deadline_ms }
+                        let want: bool = tls_peer_wants_write(next_peer) || meta_mut.pending_tx.len() > 0u64
+                        tls_server_refresh(mut s, mut meta_mut, want)
+                        return TlsStepResult.Alive { peer: next_peer, meta: meta_mut }
+                    },
+                    .Open { stream } => TlsPeer.Open { stream },
+                },
+                .Err(_) => {
+                    // advance() consumed the handshake and closed the socket on failure.
+                    tls_server_forget_at(mut s, idx, meta_mut)
+                    return TlsStepResult.Retired
+                },
+            }
+        },
+    }
+    let peer_open = current_peer
+    let mut_peer = peer_open
+    if readable {
+        let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+        let read_res: (TlsPeer, bool) = tls_server_read_plain(move mut_peer, mut plain)
+        let (peer_after_read, alive) = read_res
+        if plain.len() > 0u64 {
+            let _ = tls_server_process_plain(mut s, mut meta_mut, plain.view_of(), now_ms, mut events)
+            tls_server_sync_hub(mut s, mut meta_mut)
+        }
+        if !alive {
+            tls_drop_peer(move peer_after_read)
+            tls_server_forget_at(mut s, idx, meta_mut)
+            return TlsStepResult.Retired
+        }
+        mut_peer = peer_after_read
+    }
+    tls_server_sync_hub(mut s, mut meta_mut)
+    let write_res: (TlsPeer, bool) = tls_server_write_plain(move mut_peer, mut meta_mut.pending_tx)
+    let (peer_after_write, wrote) = write_res
+    if !wrote {
+        tls_drop_peer(move peer_after_write)
+        tls_server_forget_at(mut s, idx, meta_mut)
+        return TlsStepResult.Retired
+    }
+    let peer_written = peer_after_write
+    if meta_mut.close_after_flush && meta_mut.pending_tx.len() == 0u64 {
+        let stream_opt: Option<tls.io.Stream> = match move peer_written {
+            .Open { stream } => Option.Some(stream),
+            .Empty => Option.None,
+            .Handshake { hs, deadline_ms: _ } => {
+                tls.io.Handshake.close(move hs)
+                Option.None
+            },
+        }
+        let .Some(stream) = stream_opt else {
+            tls_server_forget_at(mut s, idx, meta_mut)
+            return TlsStepResult.Retired
+        }
+        if tls.io.Stream.wants_write(stream) {
+            let flushed: tls.io.Flush = tls.io.Stream.flush(mut stream)
+            match flushed {
+                .Pending => {
+                    let next_peer = TlsPeer.Open { stream }
+                    tls_server_refresh(mut s, mut meta_mut, true)
+                    return TlsStepResult.Alive { peer: next_peer, meta: meta_mut }
+                },
+                .Done => {
+                    let sh: tls.io.Shutdown = tls.io.Stream.shutdown_write(move stream)
+                    let _ = tls.io.Shutdown.close(move sh)
+                    tls_server_forget_at(mut s, idx, meta_mut)
+                    return TlsStepResult.Retired
+                },
+                .Failed { .. } => {
+                    tls.io.Stream.close(move stream)
+                    tls_server_forget_at(mut s, idx, meta_mut)
+                    return TlsStepResult.Retired
+                },
+            }
+        }
+        let sh: tls.io.Shutdown = tls.io.Stream.shutdown_write(move stream)
+        let _ = tls.io.Shutdown.close(move sh)
+        tls_server_forget_at(mut s, idx, meta_mut)
+        return TlsStepResult.Retired
+    }
+    let want: bool = tls_peer_wants_write(peer_written) || meta_mut.pending_tx.len() > 0u64
+    tls_server_refresh(mut s, mut meta_mut, want)
+    TlsStepResult.Alive { peer: peer_written, meta: meta_mut }
+}
+
+fn tls_server_accept(mut s: WsTlsServer, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    loop {
+        let lfd: std.os.Fd = std.os.from_raw(s.listener_raw)
+        let accept_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(lfd)
+        let _ = std.os.into_raw(move lfd)
+        match accept_res {
+            .Ok(client_fd) => {
+                if s.by_key.len() >= s.config.max_connections {
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                let key: u64 = s.next_key
+                s.next_key += 1u64
+                let seed: [u8; 32] = tls_server_seed(key, now_ms)
+                let fd_raw: i32 = client_fd.borrow().raw_fd()
+                let hs: tls.io.Handshake = tls.io.Handshake.server_manual(s.tls_server, move client_fd, seed)
+                let peer: TlsPeer = TlsPeer.Handshake {
+                    hs: hs,
+                    deadline_ms: if s.config.handshake_timeout_ms > 0u64 { now_ms + s.config.handshake_timeout_ms } else { 0u64 },
+                }
+                let meta: TlsMeta = TlsMeta {
+                    key: key,
+                    fd_raw: fd_raw,
+                    hub_id: 0u64,
+                    handshaken: false,
+                    handshake_buf: [],
+                    pending_tx: std.bytes.Bytes.new(),
+                    wants_write: false,
+                    close_after_flush: false,
+                }
+                match try std.sys.Poll.register(mut s.poller, fd_raw, std.sys.Token { raw: key }, std.sys.Interest.of(.Readable)) {
+                    .Ok(_) => { tls_insert_peer(mut s, key, move peer, move meta) },
+                    .Err(_) => { tls_drop_peer(move peer) },
+                }
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock { break }
+                break
+            },
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` for TLS/socket readiness, completes TLS handshakes, accepts/frames
+/// WebSocket upgrades, runs heartbeat ticks and flushes outbound frames. Returns server events.
+pub fn WsTlsServer.poll(mut s: WsTlsServer, timeout_ms: u64) -> Vec<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let events: Vec<ServerEvent> = []
+    let now_ms: u64 = tls_server_now_ms()
+    let poll_events: Vec<std.sys.PollEvent> = []
+    match try std.sys.Poll.wait(mut s.poller, mut poll_events, Option.Some(timeout_ms * 1_000_000u64)) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    for i in 0..poll_events.len() {
+        let ev: std.sys.PollEvent = poll_events[i]
+        let key: u64 = ev.token.raw
+        if key == 0u64 {
+            tls_server_accept(mut s, now_ms)
+        } else {
+            let idx_opt: Option<u64> = s.by_key.get_cloned(key)
+            let .Some(idx) = idx_opt else { continue }
+            let peer: TlsPeer = tls_swap_peer(mut s.peers[idx], TlsPeer.Empty)
+            let meta_opt: Option<TlsMeta> = std.mem.take(mut s.meta[idx])
+            let .Some(meta) = meta_opt else {
+                tls_drop_peer(move peer)
+                continue
+            }
+            let outcome: TlsStepResult = tls_server_step(mut s, idx, move peer, move meta, ev.readable, ev.writable, ev.error, now_ms, mut events)
+            match outcome {
+                .Alive { peer: next_peer, meta: next_meta } => tls_put_peer(mut s, idx, move next_peer, move next_meta),
+                .Retired => {},
+            }
+        }
+    }
+    // Heartbeats/timeouts for hub connections.
+    let ticked: Vec<(u64, ConnEvent)> = Hub.tick_all(s.hub, now_ms)
+    for pair in move ticked {
+        let (hid, cev) = pair
+        let keys: Vec<u64> = s.by_key.keys()
+        for key in keys {
+            let idx_opt: Option<u64> = s.by_key.get_cloned(key)
+            let .Some(idx) = idx_opt else { continue }
+            let meta_opt: Option<TlsMeta> = std.mem.take(mut s.meta[idx])
+            let .Some(meta) = meta_opt else { continue }
+            let meta_mut = meta
+            if meta_mut.hub_id == hid {
+                if cev is .Closed { meta_mut.close_after_flush = true }
+                events.push(ServerEvent.Conn { id: hid, event: cev.clone() })
+            }
+            s.meta[idx] = Option.Some(meta_mut)
+        }
+    }
+    // Push queued Hub outbound frames (handler replies, broadcasts, close frames) through every
+    // open TLS stream even when no socket readiness event occurred this turn.
+    let all_keys: Vec<u64> = s.by_key.keys()
+    for key in all_keys {
+        let idx_opt: Option<u64> = s.by_key.get_cloned(key)
+        let .Some(idx) = idx_opt else { continue }
+        let peer: TlsPeer = tls_swap_peer(mut s.peers[idx], TlsPeer.Empty)
+        let meta_opt: Option<TlsMeta> = std.mem.take(mut s.meta[idx])
+        let .Some(meta) = meta_opt else {
+            tls_drop_peer(move peer)
+            continue
+        }
+        let flush_events: Vec<ServerEvent> = []
+        let outcome: TlsStepResult = tls_server_step(mut s, idx, move peer, move meta, false, false, false, now_ms, mut flush_events)
+        match outcome {
+            .Alive { peer: next_peer, meta: next_meta } => tls_put_peer(mut s, idx, move next_peer, move next_meta),
+            .Retired => {},
+        }
+        for fev in move flush_events { events.push(move fev) }
+    }
+    events
+}
+
+pub fn WsTlsServer.send_text(mut s: WsTlsServer, id: u64, text: str) -> EnqueueOutcome needs { std.sys.Clock } {
+    Hub.send_text(s.hub, id, text, tls_server_now_ms())
+}
+
+pub fn WsTlsServer.send_binary(mut s: WsTlsServer, id: u64, data: [u8]) -> EnqueueOutcome needs { std.sys.Clock } {
+    Hub.send_binary(s.hub, id, data, tls_server_now_ms())
+}
+
+pub fn WsTlsServer.send_prepared(mut s: WsTlsServer, id: u64, prepared: PreparedMessage) -> EnqueueOutcome needs { std.sys.Clock } {
+    Hub.send_prepared(s.hub, id, prepared, tls_server_now_ms())
+}
+
+pub fn WsTlsServer.broadcast_text(mut s: WsTlsServer, text: str) -> BroadcastReport needs { std.sys.Clock } {
+    Hub.broadcast_text(s.hub, text, tls_server_now_ms())
+}
+
+pub fn WsTlsServer.broadcast_text_room(mut s: WsTlsServer, room: str, text: str) -> BroadcastReport needs { std.sys.Clock } {
+    Hub.broadcast_text_room(s.hub, room, text, tls_server_now_ms())
+}
+
+pub fn WsTlsServer.close_connection(mut s: WsTlsServer, id: u64, code: u16, reason: str) -> bool needs { std.sys.Clock } {
+    Hub.close_connection(s.hub, id, code, reason, tls_server_now_ms())
+}
+
+pub fn WsTlsServer.join_room(mut s: WsTlsServer, id: u64, room: str) -> bool {
+    Hub.join_room(s.hub, id, room)
+}
+
+pub fn WsTlsServer.leave_room(mut s: WsTlsServer, id: u64, room: str) -> bool {
+    Hub.leave_room(s.hub, id, room)
+}
+
+/// Closes every TLS connection, the listener and poller, the TLS server identity and the hub.
+pub fn WsTlsServer.close(move s: WsTlsServer) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..s.meta.len() {
+        match s.meta[i] {
+            .Some(meta) => {
+                match try std.sys.Poll.deregister(mut s.poller, meta.fd_raw) {
+                    .Ok(_) => {},
+                    .Err(_) => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    for peer in move s.peers {
+        tls_drop_peer(move peer)
+    }
+    match try std.sys.Poll.deregister(mut s.poller, s.listener_raw) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    match try std.sys.Poll.close(mut s.poller) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    tls_server_close_raw(s.listener_raw)
+    Hub.release(s.hub)
+    tls.TlsServer.close(move s.tls_server)
+}
