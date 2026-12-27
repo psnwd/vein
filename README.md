@@ -164,6 +164,7 @@ Full guides live in [`docs/`](docs/README.md):
 | [Templates and renderers](docs/guides/templates-and-renderers.md) | Layouts, partials, loops, structure formats, file templates |
 | [Middleware](docs/guides/middleware.md) | Every built-in middleware and how to write your own |
 | [Serving and transports](docs/guides/serving.md) | `run*`, `run_exchange*`, worker routes (`run_exchange_workers*`), `ServerConfig`, shutdown, TLS, Unix sockets, HTTP/2 |
+| [API reference page](docs/guides/api-reference.md) | Opt-in built-in `/docs` page and OpenAPI JSON, config, caching and security |
 | [Streaming, SSE and WebSockets](docs/guides/streaming.md) | Chunked streams, SSE rooms and replay, WebSocket routes, proxying, Exchange testing |
 | [Testing](docs/guides/testing.md) | In-memory clients, Exchange helpers, live server/SSE/WebSocket testkit |
 | [Cookbook](docs/guides/cookbook.md) | Copy-paste recipes for common API tasks |

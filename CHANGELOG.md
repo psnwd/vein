@@ -11,6 +11,16 @@ version heading before tagging a release.
 
 ## [Unreleased]
 
+### Added
+
+- **Built-in API reference**: opt-in `Engine.api_docs(path = "/docs")` and
+  `Engine.api_docs_with(ApiDocsConfig { ... })` (disabled by default) serve a self-contained
+  HTML reference at `/docs`, its OpenAPI 3 JSON at `/openapi.json`, and built-in CSS/JS/icon
+  assets. The page renders any API's route metadata: grouped endpoints, search and method
+  filter, parameter and schema tables, request/response samples, deep links and responsive
+  navigation; no CDN or external requests. `ApiDocsConfig` customizes paths, title, API title,
+  version, description and cache lifetime.
+
 ### Changed
 
 - Updated Blood dependencies and toolchain to 0.0.25.

@@ -232,6 +232,9 @@ priv fn oa_operation_json(info: RouteInfo) -> str {
         op.push("]")
     }
     if info.worker { op.push(",\"x-vein-execution\":\"worker\"") }
+    if info.kind != "reply" && info.kind.len() > 0u64 {
+        op.push(",\"x-vein-kind\":${oa_quote(info.kind)}")
+    }
     op.push(",\"parameters\":")
     op.push(oa_params_json(info))
     if info.request_schema.len() > 0u64 {

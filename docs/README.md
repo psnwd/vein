@@ -60,23 +60,25 @@ find things in the source. The short versions are:
     fields, graceful drain, `Shutdown` handles, `Context.request_shutdown`, worker routes
     (`run_exchange_workers*`, `WorkerPoolConfig`, application `http.WorkerHandler`), and TLS,
     Unix socket and HTTP/2 transport variants.
-12. [Streaming, SSE, WebSockets and proxying](guides/streaming.md): `VeinExchange`, chunked and lazily
+12. [Built-in API reference](guides/api-reference.md): opt-in `/docs` page and `/openapi.json`
+    document generated from route metadata, `ApiDocsConfig`, custom paths, caching and security.
+13. [Streaming, SSE, WebSockets and proxying](guides/streaming.md): `VeinExchange`, chunked and lazily
     produced responses, SSE publish/subscribe with replay and heartbeats, WebSocket routes and
     framing, reverse proxy piping, and Exchange route tests.
-13. [Testing](guides/testing.md): in-memory helpers (`vein.get`, `request`, `post_json`, ...),
+14. [Testing](guides/testing.md): in-memory helpers (`vein.get`, `request`, `post_json`, ...),
     Exchange helpers (`xget`, `xrequest`), and the live server testkit (`live_serve`,
     `live_serve_exchange`, `live_serve_h2`, raw HTTP, SSE and WebSocket clients).
-14. [Cookbook](guides/cookbook.md): short recipes for JSON APIs with validation and state, auth, cookie
+15. [Cookbook](guides/cookbook.md): short recipes for JSON APIs with validation and state, auth, cookie
     sessions, uploads and downloads, streaming, static files and templates, shutdown and tuning,
     HTTPS, and testing handlers.
 
 ### Reference
 
-15. [Examples](reference/examples.md): the runnable programs in [`examples/`](../examples/README.md) and
+16. [Examples](reference/examples.md): the runnable programs in [`examples/`](../examples/README.md) and
     the micro-benchmarks in `bench/`.
-16. [Brand and logo](reference/brand.md): master SVGs and PNGs, palette, clear space, favicons and app
+17. [Brand and logo](reference/brand.md): master SVGs and PNGs, palette, clear space, favicons and app
     icons.
-17. [LLM guide](reference/llm-guide.md): practical guide for AI assistants, with recipes, gotchas and a
+18. [LLM guide](reference/llm-guide.md): practical guide for AI assistants, with recipes, gotchas and a
     source file map.
 
 ## Runnable examples

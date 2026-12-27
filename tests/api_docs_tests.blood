@@ -1,0 +1,203 @@
+namespace vein.tests
+
+// Built-in API reference (`Engine.api_docs` / `Engine.api_docs_with`): opt-in default, assets,
+// OpenAPI snapshot, custom config, escaping and serving through both VeinApp and VeinExchange.
+
+pub fn api_docs_ping(mut c: vein.Context) {
+    c.string(200u16, "pong")
+}
+
+pub fn api_docs_socket(mut ws: vein.WsConn) {
+    let _ = ws
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct ApiDocsItem {
+    @vein.Validate(required, min_len: 2, max_len: 40) pub name: str,
+    @vein.Validate(min: 1, max: 10) pub count: u64 = 1u64,
+}
+
+test "api docs: disabled by default and opt-in only" {
+    let e = vein.new()
+    e.get("/ping", api_docs_ping)
+    assert !e.api_docs_enabled()
+    e.api_docs_with(vein.ApiDocsConfig {})
+    assert !e.api_docs_enabled()
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/docs").status == 404u16
+        assert vein.get("/openapi.json").status == 404u16
+        assert vein.get("/docs/assets/docs.css").status == 404u16
+        assert vein.get("/docs/assets/docs.js").status == 404u16
+    }
+}
+
+test "api docs: default page, OpenAPI snapshot and self-contained assets" {
+    let e = vein.new()
+    e.get("/ping", api_docs_ping)
+    e.api_docs()
+    assert e.api_docs_enabled()
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let page = vein.get("/docs")
+        assert page.status == 200u16
+        assert page.header("Content-Type") == .Some("text/html; charset=utf-8")
+        assert page.header("Cache-Control") == .Some("no-store")
+        assert page.header("X-Content-Type-Options") == .Some("nosniff")
+        assert page.header("Referrer-Policy") == .Some("no-referrer")
+        let body: str = page.text()
+        assert body.contains("<!doctype html>")
+        assert body.contains("<title>API reference</title>")
+        assert body.contains("id=\"vein-api-docs\"")
+        assert body.contains("data-openapi=\"/openapi.json\"")
+        assert body.contains("href=\"/docs/assets/docs.css\"")
+        assert body.contains("src=\"/docs/assets/docs.js\"")
+        assert body.contains("href=\"/docs/assets/icon.svg\"")
+        assert body.contains("OpenAPI JSON")
+        assert body.contains("Loading API reference...")
+        assert !body.contains("<script>")
+
+        let spec = vein.get("/openapi.json")
+        assert spec.status == 200u16
+        assert spec.header("Content-Type") == .Some("application/json; charset=utf-8")
+        assert spec.header("Cache-Control") == .Some("no-store")
+        let doc: str = spec.text()
+        assert doc.contains("\"openapi\":\"3.0.3\"")
+        assert doc.contains("\"title\":\"Vein API\"")
+        assert doc.contains("\"version\":\"1.0.0\"")
+        assert doc.contains("\"/ping\"")
+        assert !doc.contains("\"/docs\"")
+        assert !doc.contains("\"/openapi.json\"")
+
+        let css = vein.get("/docs/assets/docs.css")
+        assert css.status == 200u16
+        assert css.header("Content-Type") == .Some("text/css; charset=utf-8")
+        assert css.header("Cache-Control") == .Some("public, max-age=3600")
+        assert css.header("X-Content-Type-Options") == .Some("nosniff")
+        let css_body: str = css.text()
+        assert css_body.contains(".vd-layout")
+        assert css_body.contains("prefers-reduced-motion")
+        assert !css_body.contains("<script")
+
+        let js = vein.get("/docs/assets/docs.js")
+        assert js.status == 200u16
+        assert js.header("Content-Type") == .Some("text/javascript; charset=utf-8")
+        assert js.header("Cache-Control") == .Some("public, max-age=3600")
+        let js_body: str = js.text()
+        assert js_body.contains("'use strict'")
+        assert js_body.contains("vd-search")
+        assert js_body.contains("fetch(openapiUrl")
+        assert js_body.contains("buildCurl")
+
+        let icon = vein.get("/docs/assets/icon.svg")
+        assert icon.status == 200u16
+        assert icon.header("Content-Type") == .Some("image/svg+xml; charset=utf-8")
+        assert icon.text().contains("<svg")
+    }
+}
+
+test "api docs: custom config, escaping, metadata and cache headers" {
+    let e = vein.new()
+    e.schema<ApiDocsItem>("ApiDocsItem")
+    e.get_named("api_docs_item", "/items/:id<u64>", api_docs_ping)
+    e.describe_route("api_docs_item", "Fetch <item> & details")
+    e.route_tags("api_docs_item", ["items"])
+    e.route_query_param("api_docs_item", vein.OpenApiParam { name: "verbose", ty: "boolean", description: "Include details" })
+    e.route_header_param("api_docs_item", vein.OpenApiParam { name: "X-Token", ty: "string", required: true })
+    e.route_security("api_docs_item", ["bearerAuth"])
+    e.post_named("api_docs_create", "/items", api_docs_ping)
+    e.describe_route("api_docs_create", "Create an item")
+    e.route_tags("api_docs_create", ["items"])
+    e.route_request_schema("api_docs_create", "ApiDocsItem")
+    e.route_response_schema("api_docs_create", "ApiDocsItem")
+    e.websocket("/ws", api_docs_socket)
+    e.openapi_security("bearerAuth", vein.OpenApiSecurityScheme { ty: "http", scheme: "bearer", bearer_format: "JWT" })
+    e.openapi_tag("items", "Item operations")
+    e.api_docs_with(vein.ApiDocsConfig {
+        enabled: true,
+        path: "/reference/",
+        openapi_path: "/spec.json",
+        title: "Acme <API> & \"docs\"",
+        api_title: "Acme API",
+        version: "2.3.0",
+        description: "Docs for <Acme> & friends",
+        cache_seconds: 60u64,
+    })
+    assert e.api_docs_enabled()
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let page = vein.get("/reference")
+        assert page.status == 200u16
+        assert page.header("Cache-Control") == .Some("public, max-age=60")
+        let html: str = page.text()
+        assert html.contains("<title>Acme &lt;API&gt; &amp; &quot;docs&quot;</title>")
+        assert html.contains("<h1>Acme &lt;API&gt; &amp; &quot;docs&quot;</h1>")
+        assert html.contains("Docs for &lt;Acme&gt; &amp; friends")
+        assert !html.contains("Acme <API>")
+        assert !html.contains("Docs for <Acme>")
+        assert html.contains("data-openapi=\"/spec.json\"")
+        assert html.contains("/reference/assets/docs.css")
+        assert html.contains("/reference/assets/docs.js")
+        assert !html.contains("/docs/assets/")
+
+        let spec = vein.get("/spec.json")
+        assert spec.status == 200u16
+        assert spec.header("Content-Type") == .Some("application/json; charset=utf-8")
+        assert spec.header("Cache-Control") == .Some("public, max-age=60")
+        let doc: str = spec.text()
+        assert doc.contains("\"title\":\"Acme API\"")
+        assert doc.contains("\"version\":\"2.3.0\"")
+        assert doc.contains("\"/items/{id}\"")
+        assert doc.contains("\"/items\"")
+        assert doc.contains("\"summary\":\"Fetch <item> & details\"")
+        assert doc.contains("\"tags\":[\"items\"]")
+        assert doc.contains("\"description\":\"Item operations\"")
+        assert doc.contains("\"name\":\"verbose\",\"in\":\"query\"")
+        assert doc.contains("\"name\":\"X-Token\",\"in\":\"header\",\"required\":true")
+        assert doc.contains("\"security\":[{\"bearerAuth\":[]}]")
+        assert doc.contains("\"bearerAuth\":{\"type\":\"http\",\"scheme\":\"bearer\",\"bearerFormat\":\"JWT\"}")
+        assert doc.contains("\"ApiDocsItem\"")
+        assert doc.contains("\"requestBody\"")
+        assert doc.contains("\"minLength\":2")
+        assert doc.contains("\"/ws\"")
+        assert doc.contains("\"x-vein-kind\":\"websocket\"")
+        assert !doc.contains("\"/reference\"")
+        assert !doc.contains("\"/spec.json\"")
+
+        assert vein.get("/docs").status == 404u16
+        assert vein.get("/openapi.json").status == 404u16
+        assert vein.get("/reference/assets/docs.css").status == 200u16
+        assert vein.get("/reference/assets/docs.js").status == 200u16
+    }
+}
+
+test "api docs: custom path collision falls back to docs.json" {
+    let e = vein.new()
+    e.get("/ping", api_docs_ping)
+    e.api_docs_with(vein.ApiDocsConfig { enabled: true, path: "/reference", openapi_path: "/reference" })
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/reference").status == 200u16
+        let spec = vein.get("/reference.json")
+        assert spec.status == 200u16
+        assert spec.text().contains("\"/ping\"")
+    }
+}
+
+test "api docs: routes also work through the Exchange layer" {
+    let e = vein.new()
+    e.get("/ping", api_docs_ping)
+    e.api_docs("/docs")
+    provide {
+        std.sys.Stdio.Null,
+        std.sys.MemFs(),
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        http.SseHub.None,
+        vein.VeinExchange(move e),
+    } {
+        let page = vein.xget("/docs")
+        assert page.status == 200u16
+        assert page.text().contains("data-openapi=\"/openapi.json\"")
+        let spec = vein.xget("/openapi.json")
+        assert spec.status == 200u16
+        assert spec.text().contains("\"/ping\"")
+        assert vein.xget("/docs/assets/docs.js").status == 200u16
+    }
+}
