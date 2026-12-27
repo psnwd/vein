@@ -189,6 +189,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
             move handlers,
         )
         c.template_filters = engine.template_filters.clone()
+        Context.set_log_terminal(mut c, std.sys.Stdio.is_tty(2))
         if unmatched_status == 405u16 {
             c.header_set("Allow", unmatched_allow)
             c.string(405u16, "405 method not allowed")

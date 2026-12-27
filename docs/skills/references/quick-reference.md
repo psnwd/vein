@@ -139,8 +139,11 @@ Rejections: `c.reject(vein.Rejection.bad_request("..."))` and friends; statuses 
 
 ## Middleware
 
-`logger`, `structured_logger`, `structured_logger_with` (`AccessLogConfig` sampling and
-`redact_user` / `redact_client_ip` / `redact_user_agent` / `redact_path` / `redact_request_id`),
+`logger`, `logger_with` (`LoggerConfig`: `colors` = `std.sys.ColorMode`, `skip_query`,
+`skip_paths`, `show_client_ip`, `show_request_id`, `show_route`), `format_cli_log(CliLogEntry,
+config, terminal)`, `log_timestamp_utc(ns)`, `structured_logger`, `structured_logger_with`
+(`AccessLogConfig` sampling and `redact_user` / `redact_client_ip` / `redact_user_agent` /
+`redact_path` / `redact_request_id`),
 `basic_auth`, `basic_accounts`, `api_keys`, `api_keys_header`, `jwt_hs256`, `jwt_auth`, `cors`,
 `cors_with`, `gzip`, `gzip_with`, `compress`, `compress_with`, `request_decompression`,
 `request_decompression_with`, `body_limit`, `timeout_ms`, `rate_limit`, `rate_limit_global`,

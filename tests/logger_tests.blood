@@ -1,0 +1,213 @@
+namespace vein.tests
+
+// CLI access logger (colored "flowline" format): timestamp, colored status/method,
+// matched route, adaptive latency, response bytes, client IP, request id and errors.
+
+pub fn lg_health(mut c: vein.Context) {
+    c.string(200u16, "ok")
+}
+
+pub fn lg_user(mut c: vein.Context) {
+    c.set("request_id", "req-42")
+    c.string(200u16, "user")
+}
+
+pub fn lg_boom(mut c: vein.Context) {
+    c.error("boom")
+    c.error("second")
+    c.string(500u16, "bad")
+}
+
+test "logger: timestamp formatting is UTC with milliseconds" {
+    assert vein.log_timestamp_utc(0u64) == "1970-01-01 00:00:00.000"
+    assert vein.log_timestamp_utc(1_700_000_000_123_000_000u64) == "2023-11-14 22:13:20.123"
+    assert vein.log_timestamp_utc(1_709_164_800_456_000_000u64) == "2024-02-29 00:00:00.456"
+}
+
+test "logger: formatter aligns a full color-free line and applies options" {
+    let entry: vein.CliLogEntry = vein.CliLogEntry {
+        time_unix_ns: 1_700_000_000_123_000_000u64,
+        method: "GET",
+        path: "/users/42",
+        query: "tab=posts",
+        route: "/users/:id",
+        status: 200u16,
+        duration_ns: 1_240_000u64,
+        bytes: 1_234u64,
+        client_ip: "203.0.113.7",
+        request_id: "req-7",
+        error: "",
+        error_count: 0u64,
+    }
+    let cfg: vein.LoggerConfig = vein.LoggerConfig { colors: std.sys.ColorMode.Never }
+    let line: str = vein.format_cli_log(entry, cfg, true)
+    assert line == "[vein] 2023-11-14 22:13:20.123 | 200 | GET     /users/42?tab=posts (/users/:id) |    1.24ms |   1.2KB |     203.0.113.7 | req-7"
+    assert !line.contains("\x1b[")
+
+    let skip_cfg: vein.LoggerConfig = vein.LoggerConfig { colors: .Never, skip_query: true }
+    let no_query: str = vein.format_cli_log(entry, skip_cfg, false)
+    assert no_query.contains("GET     /users/42 (/users/:id)")
+    assert !no_query.contains("tab=posts")
+
+    let no_extras: vein.LoggerConfig = vein.LoggerConfig {
+        colors: .Never,
+        show_client_ip: false,
+        show_request_id: false,
+        show_route: false,
+    }
+    let compact: str = vein.format_cli_log(entry, no_extras, false)
+    assert compact.contains("GET     /users/42?tab=posts |")
+    assert !compact.contains("(/users/:id)")
+    assert !compact.contains("req-7")
+    assert !compact.contains("203.0.113.7")
+
+    let failed: vein.CliLogEntry = vein.CliLogEntry {
+        time_unix_ns: 1_700_000_000_000_000_000u64,
+        method: "POST",
+        path: "/jobs",
+        status: 500u16,
+        duration_ns: 1_500_000_000u64,
+        bytes: 2_097_152u64,
+        error: "boom",
+        error_count: 3u64,
+    }
+    let fail_line: str = vein.format_cli_log(failed, cfg, false)
+    assert fail_line.contains("| 500 | POST   ")
+    assert fail_line.contains("1.50s")
+    assert fail_line.contains("2.0MB")
+    assert fail_line.contains("| ! boom (+2 more)")
+}
+
+test "logger: adaptive latency and byte units cover every branch" {
+    let base: vein.CliLogEntry = vein.CliLogEntry {
+        time_unix_ns: 0u64,
+        method: "GET",
+        path: "/x",
+        status: 200u16,
+    }
+    let ns_entry: vein.CliLogEntry = base
+    ns_entry.duration_ns = 850u64
+    ns_entry.bytes = 999u64
+    let ns_line: str = vein.format_cli_log(ns_entry, vein.LoggerConfig { colors: .Never }, false)
+    assert ns_line.contains("    850ns")
+    assert ns_line.contains("   999B")
+
+    let us_entry: vein.CliLogEntry = base
+    us_entry.duration_ns = 850_000u64
+    us_entry.bytes = 1_536u64
+    let us_line: str = vein.format_cli_log(us_entry, vein.LoggerConfig { colors: .Never }, false)
+    assert us_line.contains("    850us")
+    assert us_line.contains("  1.5KB")
+
+    let slow_entry: vein.CliLogEntry = base
+    slow_entry.duration_ns = 65_000_000_000u64
+    slow_entry.bytes = 1_073_741_824u64
+    let slow_line: str = vein.format_cli_log(slow_entry, vein.LoggerConfig { colors: .Never }, false)
+    assert slow_line.contains("   1m05s")
+    assert slow_line.contains("  1.0GB")
+}
+
+test "logger: colors follow mode, terminal flag, status, method and latency" {
+    let entry: vein.CliLogEntry = vein.CliLogEntry {
+        time_unix_ns: 1_700_000_000_000_000_000u64,
+        method: "GET",
+        path: "/colors",
+        status: 200u16,
+        duration_ns: 1_240_000u64,
+        bytes: 12u64,
+    }
+    let never: str = vein.format_cli_log(entry, vein.LoggerConfig { colors: .Never }, true)
+    assert !never.contains("\x1b[")
+    let auto_off: str = vein.format_cli_log(entry, vein.LoggerConfig { colors: .Auto }, false)
+    assert !auto_off.contains("\x1b[")
+    let auto_on: str = vein.format_cli_log(entry, vein.LoggerConfig { colors: .Auto }, true)
+    assert auto_on.contains("\x1b[1;35m[vein]\x1b[0m")
+    assert auto_on.contains("\x1b[1;97;42m200\x1b[0m")
+    assert auto_on.contains("\x1b[1;94mGET\x1b[0m")
+    assert auto_on.contains("\x1b[32m   1.24ms\x1b[0m")
+    assert auto_on.contains("\x1b[90m2023-11-14 22:13:20.000\x1b[0m")
+
+    let s301: vein.CliLogEntry = entry
+    s301.status = 301u16
+    assert vein.format_cli_log(s301, vein.LoggerConfig { colors: .Always }, false).contains("\x1b[1;30;46m301\x1b[0m")
+    let s404: vein.CliLogEntry = entry
+    s404.status = 404u16
+    assert vein.format_cli_log(s404, vein.LoggerConfig { colors: .Always }, false).contains("\x1b[1;30;43m404\x1b[0m")
+    let s500: vein.CliLogEntry = entry
+    s500.status = 503u16
+    s500.method = "POST"
+    s500.duration_ns = 1_200_000_000u64
+    let colored: str = vein.format_cli_log(s500, vein.LoggerConfig { colors: .Always }, false)
+    assert colored.contains("\x1b[1;97;41m503\x1b[0m")
+    assert colored.contains("\x1b[1;92mPOST\x1b[0m")
+    assert colored.contains("\x1b[1;31m    1.20s\x1b[0m")
+}
+
+test "logger: middleware writes CLI access lines to stderr, skips paths, hides query and honors TTY auto color" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Live } {
+        let e = vein.new()
+        e.logger_with(vein.LoggerConfig {
+            colors: std.sys.ColorMode.Auto,
+            skip_query: true,
+            skip_paths: ["/health"],
+            show_client_ip: true,
+            show_request_id: true,
+            show_route: true,
+        })
+        e.set_trusted_proxies("10.0.0.1")
+        e.get("/health", lg_health)
+        e.get_named("lg_user", "/users/:id", lg_user)
+        e.get("/boom", lg_boom)
+
+        std.sys.Stdio.Capture.set_tty(false)
+        provide { vein.VeinApp(move e) } {
+            let health = vein.get("/health?token=secret")
+            assert health.is(200u16)
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+            let user = vein.request("GET", "/users/42?token=secret", headers: "X-Forwarded-For: 203.0.113.7, 10.0.0.1")
+            assert user.is(200u16)
+            let out: str = std.sys.Stdio.Capture.stderr_text()?
+            assert out.contains("[vein] ")
+            assert out.contains("| 200 | GET     /users/42 (/users/:id) |")
+            assert out.contains("203.0.113.7")
+            assert out.contains("req-42")
+            assert !out.contains("token=secret")
+            assert !out.contains("\x1b[")
+
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Stdio.Capture.set_tty(true)
+            let colored_user = vein.request("GET", "/users/7?token=secret", headers: "X-Forwarded-For: 203.0.113.9, 10.0.0.1")
+            assert colored_user.is(200u16)
+            let colored: str = std.sys.Stdio.Capture.stderr_text()?
+            assert colored.contains("\x1b[1;35m[vein]\x1b[0m")
+            assert colored.contains("\x1b[1;97;42m200\x1b[0m")
+            assert colored.contains("\x1b[1;94mGET\x1b[0m")
+            assert !colored.contains("token=secret")
+
+            std.sys.Stdio.Capture.clear_stderr()
+            let boom = vein.get("/boom")
+            assert boom.is(500u16)
+            let err_out: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err_out.contains("\x1b[1;97;41m500\x1b[0m")
+            assert err_out.contains("! boom (+1 more)")
+        }
+    }
+}
+
+test "logger: default engine logger emits a plain line when stderr is not a terminal" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Live } {
+        std.sys.Stdio.Capture.set_tty(false)
+        let e = vein.default()
+        e.get("/ping", lg_health)
+        provide { vein.VeinApp(move e) } {
+            let r = vein.get("/ping")
+            assert r.is(200u16)
+            let out: str = std.sys.Stdio.Capture.stderr_text()?
+            assert out.contains("[vein] ")
+            assert out.contains("| 200 | GET     /ping |")
+            assert out.contains("2B |")
+            assert !out.contains("\x1b[")
+        }
+    }
+}

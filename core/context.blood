@@ -74,6 +74,8 @@ pub struct Context {
     priv temp_paths: Vec<str> = [],
     /// Custom template filters registered with `Engine.template_filter`.
     priv template_filters: Vec<(str, fn(str, str) -> str)> = [],
+    /// Whether the serving layer sampled stderr as a terminal (CLI logger `Auto` colors).
+    priv log_terminal: bool = false,
 }
 
 /// Builds a context in `priv` code (the `VeinApp` layer).
@@ -118,6 +120,7 @@ pub fn Context.from_parts(
         sse_topic_name: "",
         sse_heartbeat_ms: 0u64,
         sse_max_queue: 0u64,
+        log_terminal: false,
     }
 }
 
@@ -845,6 +848,25 @@ pub fn Context.bind_header<Q: http.Query>(mut c: Context) -> Option<Q> {
 // Logs and errors
 // ---------------------------------------------------------------------------
 
+/// Sets whether the serving layer sampled stderr as a terminal (used by logger Auto colors).
+pub fn Context.set_log_terminal(mut c: Context, on: bool) {
+    c.log_terminal = on
+}
+
+/// Whether the serving layer sampled stderr as a terminal.
+pub fn Context.log_terminal(c: Context) -> bool {
+    c.log_terminal
+}
+
+/// Response body bytes currently queued on the context: the buffered body plus queued stream
+/// chunks. File responses (Context.file) report   because their size is resolved later.
+pub fn Context.response_bytes(c: Context) -> u64 {
+    let total: u64 = c.body.len()
+    for chunk in c.stream_chunks {
+        total += chunk.len()
+    }
+    total
+}
 /// Records a line for the server to write to stderr after the handler chain finishes.
 pub fn Context.log(mut c: Context, line: str) {
     c.logs.push(line.clone())

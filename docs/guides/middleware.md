@@ -1,8 +1,31 @@
 # Built-in middleware
 
-- `vein.logger`: access logger; `vein.default()` installs it for you. It measures the chain with
-  `std.perf.now_ns` and logs `[vein] METHOD PATH -> STATUS (Nus)` through the layer's stderr
-  flush.
+- `vein.logger`: CLI access logger; `vein.default()` installs it for you, and `e.logger()` /
+  `e.logger_with(LoggerConfig { ... })` register it explicitly. It measures the chain with
+  `std.perf.now_ns` and writes one colored "flowline" to stderr through the layer's log
+  flush:
+
+  ```text
+  [vein] 2023-11-14 22:13:20.123 | 200 | GET     /users/42?tab=posts (/users/:id) |    1.24ms |   1.2KB |     203.0.113.7 | req-7
+  ```
+
+  Columns are: `[vein]` tag, UTC timestamp with milliseconds (`log_timestamp_utc`), three-digit
+  status chip, HTTP method padded to 7 characters, path plus query (unless `skip_query`) plus
+  the matched route pattern when it differs, right-aligned adaptive latency (`ns`/`us`/`ms`/
+  `s`/`m`), right-aligned response bytes (`B`/`KB`/`MB`/`GB`), client IP resolved through
+  `c.real_client_ip()` (so forwarding headers are only trusted after `set_trusted_proxies`; `-`
+  when unknown), request id from the `"request_id"` context key or `X-Request-ID`, and a red
+  `! error` trailer (with `(+N more)`) when `c.error(...)` was called.
+  `LoggerConfig` fields: `colors` (`std.sys.ColorMode`: `Auto` colors only when stderr is a
+  terminal, `Always`, `Never`), `skip_query`, `skip_paths` (exact paths such as `/health`),
+  `show_client_ip`, `show_request_id`, `show_route`. The same values can be set directly with
+  the `vein.logger.color`, `vein.logger.skip_query`, `vein.logger.skip_paths` (comma-separated),
+  `vein.logger.show_client_ip`, `vein.logger.show_request_id` and `vein.logger.show_route`
+  config keys; register the logger before routes so config is snapshotted per route.
+  `vein.format_cli_log(CliLogEntry { ... }, config, terminal)` renders a line manually and
+  `logger_config_from_context(c)` reads the route's config. Response size counts queued body
+  bytes (`Context.response_bytes`: buffered body plus stream chunks; `c.file` responses report
+  `0`).
 - `e.basic_auth(user, password)`: adds HTTP Basic auth to the current (group-scoped) middleware
   stack. Accepted requests get the username in `c.must_get("user")`;
   failures answer `401` with `WWW-Authenticate: Basic realm="Authorization Required"`.

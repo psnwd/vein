@@ -1,22 +1,437 @@
-/// Access-logger middleware.
+/// CLI access-logger middleware for Vein.
+///
+/// The default `logger` line is a colored console access log tuned for Vein: a
+/// `[vein]` tag, UTC timestamp with milliseconds, colored status chip, colored HTTP method,
+/// path plus matched route pattern, right-aligned adaptive latency, human-readable response size,
+/// client IP, optional request id, and a trailing error marker. ANSI colors follow
+/// `std.sys.ColorMode` and are only emitted for a terminal in `Auto` mode.
 namespace vein
 
-/// Access-logger middleware: measures the handler chain and records
-/// `[vein] METHOD PATH -> STATUS (Nus)` through `Context.log`. The `VeinApp` layer writes the
-/// recorded lines to stderr after the chain finishes.
+/// Config key storing logger color mode (`auto`, `always`, `never`).
+pub const LOGGER_COLOR_CONFIG: str = "vein.logger.color"
+/// Config key storing `1` to hide query strings from CLI access logs.
+pub const LOGGER_SKIP_QUERY_CONFIG: str = "vein.logger.skip_query"
+/// Config key storing comma-separated exact request paths that are not logged.
+pub const LOGGER_SKIP_PATHS_CONFIG: str = "vein.logger.skip_paths"
+/// Config key storing `1` to show the client IP column (`0` hides it).
+pub const LOGGER_SHOW_IP_CONFIG: str = "vein.logger.show_client_ip"
+/// Config key storing `1` to show the request id column when present.
+pub const LOGGER_SHOW_REQID_CONFIG: str = "vein.logger.show_request_id"
+/// Config key storing `1` to show the matched route pattern beside the path.
+pub const LOGGER_SHOW_ROUTE_CONFIG: str = "vein.logger.show_route"
+
+/// CLI access-logger options for `Engine.logger_with`. Register it before routes so the config
+/// is captured into their middleware chain.
+@derive(std.Eq, std.Show)
+pub struct LoggerConfig {
+    /// ANSI color policy: `Auto` colors only when stderr is a terminal, `Always` forces color,
+    /// `Never` disables it.
+    pub colors: std.sys.ColorMode = std.sys.ColorMode.Auto,
+    /// Hide the query string (for example when tokens are passed as query parameters).
+    pub skip_query: bool = false,
+    /// Exact request paths not to log (for example `/health` or `/metrics`).
+    pub skip_paths: Vec<str> = [],
+    /// Show the resolved client IP column (`Context.real_client_ip()`; `-` when unknown).
+    pub show_client_ip: bool = true,
+    /// Show the request id column when `request_id` context key or `X-Request-ID` is present.
+    pub show_request_id: bool = true,
+    /// Show the matched route pattern beside the raw path when it differs (for example
+    /// `/users/42 (/users/:id)`).
+    pub show_route: bool = true,
+}
+
+/// One request's fields for a CLI access-log line. `format_cli_log` renders it; `logger`
+/// populates it from `Context` after the middleware chain finishes.
+@derive(std.Eq, std.Show)
+pub struct CliLogEntry {
+    /// Request-start wall-clock time in Unix nanoseconds.
+    pub time_unix_ns: u64 = 0u64,
+    /// HTTP method (`GET`, `POST`, ...).
+    pub method: str = "",
+    /// Raw request path without the query string.
+    pub path: str = "",
+    /// Raw query string without the leading `?` (`""` when absent).
+    pub query: str = "",
+    /// Matched route pattern (`""` when no route matched).
+    pub route: str = "",
+    /// Response status code.
+    pub status: u16 = 200u16,
+    /// Handler-chain duration in nanoseconds.
+    pub duration_ns: u64 = 0u64,
+    /// Response body bytes queued on the context (`Context.response_bytes`).
+    pub bytes: u64 = 0u64,
+    /// Resolved client IP (`""` when unknown).
+    pub client_ip: str = "",
+    /// Request id from the request context (`""` when absent).
+    pub request_id: str = "",
+    /// First error recorded with `Context.error` (`""` when none).
+    pub error: str = "",
+    /// Total number of errors recorded with `Context.error`.
+    pub error_count: u64 = 0u64,
+}
+
+/// Adds the CLI access logger to the current middleware stack with default options.
+pub fn Engine.logger(mut e: Engine) {
+    e.use(logger)
+}
+
+/// Adds the CLI access logger configured by `config`. Register it before the routes whose
+/// requests it should log; config is snapshotted per route at registration time.
+///
+///     e.logger_with(vein.LoggerConfig {
+///         colors: std.sys.ColorMode.Always,
+///         skip_query: true,
+///         skip_paths: ["/health"],
+///     })
+pub fn Engine.logger_with(mut e: Engine, config: LoggerConfig) {
+    let color: str = match config.colors {
+        .Always => "always",
+        .Never => "never",
+        .Auto => "auto",
+    }
+    e.set_config(LOGGER_COLOR_CONFIG, color)
+    e.set_config(LOGGER_SKIP_QUERY_CONFIG, if config.skip_query { "1" } else { "0" })
+    e.set_config(LOGGER_SHOW_IP_CONFIG, if config.show_client_ip { "1" } else { "0" })
+    e.set_config(LOGGER_SHOW_REQID_CONFIG, if config.show_request_id { "1" } else { "0" })
+    e.set_config(LOGGER_SHOW_ROUTE_CONFIG, if config.show_route { "1" } else { "0" })
+    let paths: str = ""
+    let first: bool = true
+    for path in config.skip_paths {
+        if !first { paths.push(",") }
+        first = false
+        paths.push(path)
+    }
+    e.set_config(LOGGER_SKIP_PATHS_CONFIG, paths)
+    e.use(logger)
+}
+
+/// Reads the logger configuration captured in the request's route config.
+pub fn logger_config_from_context(c: Context) -> LoggerConfig {
+    let raw_color: str = match c.config(LOGGER_COLOR_CONFIG) {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    let colors: std.sys.ColorMode = if raw_color == "always" {
+        std.sys.ColorMode.Always
+    } else if raw_color == "never" {
+        std.sys.ColorMode.Never
+    } else {
+        std.sys.ColorMode.Auto
+    }
+    let skip_query: bool = match c.config_bool(LOGGER_SKIP_QUERY_CONFIG) {
+        .Some(v) => v,
+        .None => false,
+    }
+    let show_ip: bool = match c.config_bool(LOGGER_SHOW_IP_CONFIG) {
+        .Some(v) => v,
+        .None => true,
+    }
+    let show_reqid: bool = match c.config_bool(LOGGER_SHOW_REQID_CONFIG) {
+        .Some(v) => v,
+        .None => true,
+    }
+    let show_route: bool = match c.config_bool(LOGGER_SHOW_ROUTE_CONFIG) {
+        .Some(v) => v,
+        .None => true,
+    }
+    let skip_paths: Vec<str> = []
+    let raw_paths: str = c.config(LOGGER_SKIP_PATHS_CONFIG) ?? ""
+    if raw_paths.trim().len() > 0u64 {
+        for part in raw_paths.split(",") {
+            let p: str = part.trim().clone()
+            if p.len() > 0u64 {
+                skip_paths.push(move p)
+            }
+        }
+    }
+    LoggerConfig {
+        colors,
+        skip_query,
+        skip_paths,
+        show_client_ip: show_ip,
+        show_request_id: show_reqid,
+        show_route,
+    }
+}
+
+/// CLI access-logger middleware. Measures the handler chain with `std.perf.now_ns` and records
+/// one colored, column-aligned line through `Context.log`, flushed to stderr by the serving
+/// layer. Skipped paths and `skip_query` are read from `LoggerConfig` config keys.
 pub fn logger(mut c: Context) {
     let start: u64 = std.perf.now_ns()
     c.next()
     let end: u64 = std.perf.now_ns()
-    let elapsed_us: u64 = if end >= start { (end - start) / 1000u64 } else { 0u64 }
-    let line: str = "[vein] "
-    line.push(c.method_name())
-    line.push(" ")
-    line.push(c.req_path)
-    line.push(" -> ")
-    line.push_u64(c.status.to_u64())
-    line.push(" (")
-    line.push_u64(elapsed_us)
-    line.push("us)")
+    let elapsed_ns: u64 = if end >= start { end - start } else { 0u64 }
+
+    let path: str = c.full_path()
+    let config: LoggerConfig = logger_config_from_context(c)
+    for skipped in config.skip_paths {
+        if skipped == path { return }
+    }
+
+    let raw_query: str = (std.bytes.to_str(c.req.query()) ?? "").trim().clone()
+    let request_id: str = match c.get("request_id") {
+        .Some(v) => v,
+        .None => c.get_header("X-Request-ID").trim().clone(),
+    }
+    let errors: Vec<str> = c.errors()
+    let first_error: str = if errors.len() > 0u64 { errors[0u64].clone() } else { "" }
+    let entry: CliLogEntry = CliLogEntry {
+        time_unix_ns: c.now_unix_ns(),
+        method: c.method_name(),
+        path,
+        query: raw_query,
+        route: c.route_pattern(),
+        status: c.status,
+        duration_ns: elapsed_ns,
+        bytes: Context.response_bytes(c),
+        client_ip: c.real_client_ip().trim().clone(),
+        request_id,
+        error: first_error,
+        error_count: errors.len(),
+    }
+    let line: str = format_cli_log(entry, config, c.log_terminal())
     c.log(line)
+}
+
+/// Formats one CLI access-log line. `terminal` is used only for `LoggerConfig.colors` in
+/// `Auto` mode.
+pub fn format_cli_log(entry: CliLogEntry, config: LoggerConfig = LoggerConfig {}, terminal: bool = false) -> str {
+    let colors: bool = match config.colors {
+        .Always => true,
+        .Never => false,
+        .Auto => terminal,
+    }
+    let line: str = ""
+    line.push(logger_paint("[vein]", "\x1b[1;35m", colors))
+    line.push(" ")
+    line.push(logger_paint(log_timestamp_utc(entry.time_unix_ns), "\x1b[90m", colors))
+    line.push(" | ")
+    let status_text: str = logger_pad_left(logger_u64_text(entry.status.to_u64()), 3u64)
+    line.push(logger_paint(status_text, logger_status_color(entry.status), colors))
+    line.push(" | ")
+    line.push(logger_paint(entry.method, logger_method_color(entry.method), colors))
+    if entry.method.len() < 7u64 {
+        for _ in 0..(7u64 - entry.method.len()) {
+            line.push(" ")
+        }
+    }
+    line.push(" ")
+    line.push(entry.path)
+    if !config.skip_query && entry.query.len() > 0u64 {
+        line.push("?")
+        line.push(entry.query)
+    }
+    if config.show_route && entry.route.len() > 0u64 && entry.route != entry.path {
+        line.push(" ")
+        line.push(logger_paint("(${entry.route})", "\x1b[90m", colors))
+    }
+    line.push(" | ")
+    let latency_text: str = logger_pad_left(logger_latency_text(entry.duration_ns), 9u64)
+    line.push(logger_paint(latency_text, logger_latency_color(entry.duration_ns), colors))
+    line.push(" | ")
+    line.push(logger_pad_left(logger_bytes_text(entry.bytes), 7u64))
+    if config.show_client_ip {
+        line.push(" | ")
+        let ip: str = if entry.client_ip.len() > 0u64 { entry.client_ip.clone() } else { "-" }
+        line.push(logger_pad_left(ip, 15u64))
+    }
+    if config.show_request_id && entry.request_id.len() > 0u64 {
+        line.push(" | ")
+        line.push(entry.request_id)
+    }
+    if entry.error.len() > 0u64 {
+        let error_text: str = "! "
+        error_text.push(entry.error)
+        if entry.error_count > 1u64 {
+            error_text.push(" (+")
+            error_text.push_u64(entry.error_count - 1u64)
+            error_text.push(" more)")
+        }
+        line.push(" | ")
+        line.push(logger_paint(error_text, "\x1b[1;31m", colors))
+    }
+    line
+}
+
+/// Formats `unix_ns` as `YYYY-MM-DD HH:MM:SS.mmm` in UTC (the logger timestamp format).
+pub fn log_timestamp_utc(unix_ns: u64) -> str {
+    let secs: u64 = unix_ns / 1_000_000_000u64
+    let millis: u64 = (unix_ns / 1_000_000u64) % 1_000u64
+    let days: i64 = (secs / 86_400u64).to_i64()
+    let sod: u64 = secs % 86_400u64
+    let (year, month, day): (i64, i64, i64) = logger_civil_from_days(days)
+    let out: str = ""
+    logger_push_zero_padded(mut out, year.to_u64(), 4u64)
+    out.push("-")
+    logger_push_zero_padded(mut out, month.to_u64(), 2u64)
+    out.push("-")
+    logger_push_zero_padded(mut out, day.to_u64(), 2u64)
+    out.push(" ")
+    logger_push_zero_padded(mut out, sod / 3_600u64, 2u64)
+    out.push(":")
+    logger_push_zero_padded(mut out, (sod % 3_600u64) / 60u64, 2u64)
+    out.push(":")
+    logger_push_zero_padded(mut out, sod % 60u64, 2u64)
+    out.push(".")
+    logger_push_zero_padded(mut out, millis, 3u64)
+    out
+}
+
+/// Howard Hinnant's civil-from-days conversion for non-negative Unix day numbers.
+priv fn logger_civil_from_days(z: i64) -> (i64, i64, i64) {
+    let shifted: i64 = z + 719_468i64
+    let era: i64 = shifted / 146_097i64
+    let doe: i64 = shifted - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let year: i64 = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    (year, m, d)
+}
+
+priv fn logger_u64_text(value: u64) -> str {
+    let digits: str = ""
+    digits.push_u64(value)
+    digits
+}
+
+priv fn logger_push_zero_padded(mut out: str, value: u64, width: u64) {
+    let digits: str = logger_u64_text(value)
+    if digits.len() < width {
+        for _ in 0..(width - digits.len()) {
+            out.push("0")
+        }
+    }
+    out.push(digits)
+}
+
+priv fn logger_pad_left(text: str, width: u64) -> str {
+    let out: str = ""
+    if text.len() < width {
+        for _ in 0..(width - text.len()) {
+            out.push(" ")
+        }
+    }
+    out.push(text)
+    out
+}
+
+priv fn logger_paint(text: str, code: str, colors: bool) -> str {
+    if !colors { return text.clone() }
+    let out: str = ""
+    out.push(code)
+    out.push(text)
+    out.push("\x1b[0m")
+    out
+}
+
+priv fn logger_status_color(status: u16) -> str {
+    if status >= 500u16 {
+        "\x1b[1;97;41m"
+    } else if status >= 400u16 {
+        "\x1b[1;30;43m"
+    } else if status >= 300u16 {
+        "\x1b[1;30;46m"
+    } else if status >= 200u16 {
+        "\x1b[1;97;42m"
+    } else {
+        "\x1b[1;30;47m"
+    }
+}
+
+priv fn logger_method_color(method: str) -> str {
+    if method == "GET" {
+        "\x1b[1;94m"
+    } else if method == "POST" {
+        "\x1b[1;92m"
+    } else if method == "PUT" {
+        "\x1b[1;93m"
+    } else if method == "PATCH" {
+        "\x1b[1;95m"
+    } else if method == "DELETE" {
+        "\x1b[1;91m"
+    } else if method == "HEAD" {
+        "\x1b[1;96m"
+    } else if method == "OPTIONS" {
+        "\x1b[1;90m"
+    } else {
+        "\x1b[1;37m"
+    }
+}
+
+priv fn logger_latency_color(duration_ns: u64) -> str {
+    if duration_ns < 100_000_000u64 {
+        "\x1b[32m"
+    } else if duration_ns < 250_000_000u64 {
+        "\x1b[36m"
+    } else if duration_ns < 500_000_000u64 {
+        "\x1b[33m"
+    } else if duration_ns < 1_000_000_000u64 {
+        "\x1b[35m"
+    } else {
+        "\x1b[1;31m"
+    }
+}
+
+priv fn logger_latency_text(duration_ns: u64) -> str {
+    let out: str = ""
+    if duration_ns < 1_000u64 {
+        out.push_u64(duration_ns)
+        out.push("ns")
+    } else if duration_ns < 1_000_000u64 {
+        out.push_u64(duration_ns / 1_000u64)
+        out.push("us")
+    } else if duration_ns < 999_995_000u64 {
+        let centis: u64 = (duration_ns + 5_000u64) / 10_000u64
+        out.push_u64(centis / 100u64)
+        out.push(".")
+        logger_push_zero_padded(mut out, centis % 100u64, 2u64)
+        out.push("ms")
+    } else {
+        let centis: u64 = (duration_ns + 5_000_000u64) / 10_000_000u64
+        let secs: u64 = centis / 100u64
+        if secs >= 60u64 {
+            out.push_u64(secs / 60u64)
+            out.push("m")
+            logger_push_zero_padded(mut out, secs % 60u64, 2u64)
+            out.push("s")
+        } else {
+            out.push_u64(secs)
+            out.push(".")
+            logger_push_zero_padded(mut out, centis % 100u64, 2u64)
+            out.push("s")
+        }
+    }
+    out
+}
+
+priv fn logger_bytes_text(bytes: u64) -> str {
+    let out: str = ""
+    if bytes < 1_024u64 {
+        out.push_u64(bytes)
+        out.push("B")
+    } else if bytes < 1_048_576u64 {
+        let tenths: u64 = (bytes * 10u64 + 512u64) / 1_024u64
+        out.push_u64(tenths / 10u64)
+        out.push(".")
+        out.push_u64(tenths % 10u64)
+        out.push("KB")
+    } else if bytes < 1_073_741_824u64 {
+        let tenths: u64 = (bytes * 10u64 + 524_288u64) / 1_048_576u64
+        out.push_u64(tenths / 10u64)
+        out.push(".")
+        out.push_u64(tenths % 10u64)
+        out.push("MB")
+    } else {
+        let tenths: u64 = (bytes + 53_687_091u64) / 107_374_182u64
+        out.push_u64(tenths / 10u64)
+        out.push(".")
+        out.push_u64(tenths % 10u64)
+        out.push("GB")
+    }
+    out
 }
