@@ -1,0 +1,60 @@
+/// In-memory static assets served by a route. Built-in pages such as the API reference use this
+/// to ship self-contained CSS, JavaScript and icons without filesystem access or external CDNs.
+namespace vein
+
+/// A UTF-8 text asset registered with `Engine.embedded_asset`.
+@derive(std.Eq, std.Show)
+pub struct EmbeddedAsset {
+    /// Response `Content-Type`, for example `"text/css; charset=utf-8"`.
+    pub content_type: str = "application/octet-stream",
+    /// UTF-8 response body.
+    pub body: str,
+    /// Response `Cache-Control`; defaults to one hour in public caches.
+    pub cache_control: str = "public, max-age=3600",
+}
+
+/// Serves `asset.body` at `path` as a static `GET` route.
+///
+/// The route is snapshotted at registration like any other route; register it before serving.
+/// Responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
+/// `Cross-Origin-Resource-Policy: same-origin`. A leading `/` is added when `path` omits it and
+/// a trailing `/` is trimmed. Registering the same path twice replaces the earlier config for
+/// later routes (the router itself keeps its usual duplicate-route rules).
+///
+///     e.embedded_asset("/assets/app.css", vein.EmbeddedAsset {
+///         content_type: "text/css; charset=utf-8",
+///         body: ".app { color: red }",
+///     })
+pub fn Engine.embedded_asset(mut e: Engine, path: str, asset: EmbeddedAsset) {
+    let url_path: str = embedded_asset_clean_path(path)
+    let key: str = "vein.embedded_asset.${url_path}"
+    e.set_config("${key}.content_type", asset.content_type)
+    e.set_config("${key}.body", asset.body)
+    e.set_config("${key}.cache_control", asset.cache_control)
+    e.get(url_path, embedded_asset_handler)
+}
+
+priv fn embedded_asset_clean_path(raw: str) -> str {
+    let trimmed: str = raw.trim().clone()
+    if trimmed.len() == 0u64 { return "/" }
+    let out: str = ""
+    if trimmed.byte(0u64) != '/' { out.push("/") }
+    out.push(trimmed)
+    while out.len() > 1u64 && out.byte(out.len() - 1u64) == '/' {
+        out = out[0u64..out.len() - 1u64].clone()
+    }
+    out
+}
+
+priv fn embedded_asset_handler(mut c: Context) {
+    let key: str = "vein.embedded_asset.${c.route_pattern()}"
+    let content_type: str = c.config("${key}.content_type") ?? "application/octet-stream"
+    let body: str = c.config("${key}.body") ?? ""
+    let cache_control: str = c.config("${key}.cache_control") ?? "public, max-age=3600"
+    c.header_set("Cache-Control", cache_control)
+    c.header_set("X-Content-Type-Options", "nosniff")
+    c.header_set("Referrer-Policy", "no-referrer")
+    c.header_set("Cross-Origin-Resource-Policy", "same-origin")
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    c.data(200u16, content_type, bytes.view_of())
+}

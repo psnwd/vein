@@ -108,6 +108,29 @@ Every standard OpenAPI helper is reflected:
 The OpenAPI document itself is available from `Engine.openapi` / `Engine.openapi_with` if you
 need to export it without the HTML page.
 
+## Architecture and assets
+
+The feature is split by responsibility instead of embedding browser assets in the request code:
+
+| File | Responsibility |
+|---|---|
+| `server/api_docs.blood` | `ApiDocsConfig`, `Engine.api_docs*`, page and OpenAPI handlers |
+| `server/api_docs_page.blood` | HTML shell, path normalization and cache-header helpers |
+| `server/embedded_assets.blood` | Generic `Engine.embedded_asset` / `EmbeddedAsset` in-memory static asset route |
+| `assets/api-docs/docs.css`, `docs.js`, `icon.svg` | Editable source assets |
+| `server/api_docs_assets.blood` | Generated Blood module with the embedded asset bodies |
+
+Assets are authored as ordinary CSS, JavaScript and SVG files under `assets/api-docs/` so they
+can be linted, diffed and updated normally. `python tools/embed_assets.py` generates
+`server/api_docs_assets.blood` (CI runs `python tools/embed_assets.py --check` to prevent
+drift). At runtime `Engine.embedded_asset` serves the snapshotted content in memory with
+`Content-Type`, `Cache-Control` and security headers, so published packages never read the
+filesystem or fetch external resources.
+
+`Engine.embedded_asset(path, EmbeddedAsset { ... })` is public and reusable for other
+built-in pages or custom in-memory assets; `EmbeddedAsset` supports `content_type`, `body` and
+`cache_control`.
+
 ## Caching, headers and access
 
 - HTML and OpenAPI responses send `Cache-Control: no-store` by default; set `cache_seconds` to
@@ -118,6 +141,10 @@ need to export it without the HTML page.
   `Referrer-Policy: no-referrer` and `Cross-Origin-Resource-Policy: same-origin`.
 - The page never calls your API endpoints; samples are copied by the user. Placeholders such as
   `<token>` and `<apiKey>` are not real credentials.
+- Built-in assets live in `assets/api-docs/` and are embedded into
+  `server/api_docs_assets.blood` with `python tools/embed_assets.py`; the package never reads
+  asset files from disk at runtime. `Engine.embedded_asset` serves any `EmbeddedAsset` with its
+  configured `content_type`, `body` and `cache_control`.
 - Docs routes are ordinary Vein routes. If your API reference should be private, register auth
   middleware before enabling the docs (middleware applies to later routes) or only call
   `api_docs*` in environments where the reference should be reachable.

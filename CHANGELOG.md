@@ -19,7 +19,10 @@ version heading before tagging a release.
   assets. The page renders any API's route metadata: grouped endpoints, search and method
   filter, parameter and schema tables, request/response samples, deep links and responsive
   navigation; no CDN or external requests. `ApiDocsConfig` customizes paths, title, API title,
-  version, description and cache lifetime.
+  version, description and cache lifetime. Browser assets live under `assets/api-docs/` and are
+  embedded into `server/api_docs_assets.blood` by `tools/embed_assets.py`; the reusable
+  `Engine.embedded_asset` (`EmbeddedAsset`) serves in-memory static assets with content type,
+  cache policy and security headers.
 
 ### Changed
 

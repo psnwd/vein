@@ -29,6 +29,8 @@ jobs:
           version: "0.0.25"
       - name: Fetch locked packages
         run: blood pkg fetch
+      - name: Check embedded browser assets are current
+        run: python3 tools/embed_assets.py --check
       - run: blood check
       - name: Run tests
         id: tests

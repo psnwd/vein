@@ -1,0 +1,61 @@
+namespace vein.tests
+
+// Public `Engine.embedded_asset` helper: self-contained in-memory assets with content type,
+// cache policy and standard security headers.
+
+pub fn embedded_ping(mut c: vein.Context) {
+    c.string(200u16, "pong")
+}
+
+test "embedded assets: public API serves configured memory assets" {
+    let e = vein.new()
+    e.get("/ping", embedded_ping)
+    e.embedded_asset("/static/app.css", vein.EmbeddedAsset {
+        content_type: "text/css; charset=utf-8",
+        body: ".app { color: #f6152b; }",
+        cache_control: "public, max-age=42",
+    })
+    // Leading slash is added and trailing slash trimmed.
+    e.embedded_asset("static/icon.svg/", vein.EmbeddedAsset {
+        content_type: "image/svg+xml; charset=utf-8",
+        body: "<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+    })
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let css = vein.get("/static/app.css")
+        assert css.status == 200u16
+        assert css.header("Content-Type") == .Some("text/css; charset=utf-8")
+        assert css.header("Cache-Control") == .Some("public, max-age=42")
+        assert css.header("X-Content-Type-Options") == .Some("nosniff")
+        assert css.header("Referrer-Policy") == .Some("no-referrer")
+        assert css.header("Cross-Origin-Resource-Policy") == .Some("same-origin")
+        assert css.text() == ".app { color: #f6152b; }"
+
+        let icon = vein.get("/static/icon.svg")
+        assert icon.status == 200u16
+        assert icon.header("Content-Type") == .Some("image/svg+xml; charset=utf-8")
+        assert icon.header("Cache-Control") == .Some("public, max-age=3600")
+        assert icon.text().contains("<svg")
+
+        assert vein.get("/static/missing.css").status == 404u16
+        assert vein.get("/ping").status == 200u16
+    }
+}
+
+test "embedded assets: defaults and Exchange layer" {
+    let e = vein.new()
+    e.embedded_asset("/assets/plain.txt", vein.EmbeddedAsset { body: "hello" })
+    provide {
+        std.sys.Stdio.Null,
+        std.sys.MemFs(),
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        http.SseHub.None,
+        vein.VeinExchange(move e),
+    } {
+        let r = vein.xget("/assets/plain.txt")
+        assert r.status == 200u16
+        assert r.header("Content-Type") == .Some("application/octet-stream")
+        assert r.header("Cache-Control") == .Some("public, max-age=3600")
+        assert r.text() == "hello"
+    }
+}
