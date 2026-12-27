@@ -4,3 +4,5 @@
 blood-lsp/
 target/
 .blood/
+/build/
+/dist/
