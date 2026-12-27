@@ -764,6 +764,7 @@ priv fn exchange_take_detached(mut r: http.Reactor) needs { http.Exchange, std.s
 /// Registers newly upgraded WebSocket sessions and delivers their `Open` event (or, when
 /// `draining` is true, skips the handler and queues a `1001 going away` close frame instead).
 priv fn ws_start_jobs(
+    mut r: http.Reactor,
     mut ws_poll: std.sys.Poller,
     mut ws_live: Map<u64, WsLive>,
     hub: vein.ws.Hub,
@@ -779,9 +780,10 @@ priv fn ws_start_jobs(
         }
         let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut ws_poll, live.fd_raw, std.sys.Token { raw: key }, std.sys.Interest.of(.Readable))
         if !(reg is .Ok(_)) {
-            ws_live_retire_hub(move live, mut ws_poll, hub)
+            ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
             continue
         }
+        ws_reactor_watch(mut r, live.fd_raw)
         let open_inv: WsInvoke = if draining {
             WsInvoke { bytes: ws_close_frame_bytes(1001u16, "going away"), close_requested: true }
         } else {
@@ -791,11 +793,11 @@ priv fn ws_start_jobs(
         let flushed: bool = ws_live_flush_hub(mut live, hub)
         ws_live_refresh_interest(mut live, mut ws_poll)
         if !flushed {
-            ws_live_retire_hub(move live, mut ws_poll, hub)
+            ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
             continue
         }
         if live.ending && ws_live_flushed(live) {
-            ws_live_retire_hub(move live, mut ws_poll, hub)
+            ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
             continue
         }
         ws_live.insert(key, move live)
@@ -805,6 +807,7 @@ priv fn ws_start_jobs(
 /// Sends `1001 going away` to every live WebSocket session that is not closing yet and flushes
 /// what it can; sessions whose close frame is out are retired. Called on every draining turn.
 priv fn ws_live_shutdown(
+    mut r: http.Reactor,
     mut ws_poll: std.sys.Poller,
     mut ws_live: Map<u64, WsLive>,
     hub: vein.ws.Hub,
@@ -818,7 +821,7 @@ priv fn ws_live_shutdown(
         let flushed: bool = ws_live_flush_hub(mut live, hub)
         ws_live_refresh_interest(mut live, mut ws_poll)
         if !flushed || ws_live_flushed(live) {
-            ws_live_retire_hub(move live, mut ws_poll, hub)
+            ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
         } else {
             ws_live.insert(key, move live)
         }
@@ -827,6 +830,7 @@ priv fn ws_live_shutdown(
 
 /// Force-retires every remaining live WebSocket session once the drain deadline passed.
 priv fn ws_live_retire_all(
+    mut r: http.Reactor,
     mut ws_poll: std.sys.Poller,
     mut ws_live: Map<u64, WsLive>,
     hub: vein.ws.Hub,
@@ -836,12 +840,13 @@ priv fn ws_live_retire_all(
         let key: u64 = keys[i]
         let live_opt: Option<WsLive> = ws_live.remove(key)
         let .Some(live) = live_opt else { continue }
-        ws_live_retire_hub(move live, mut ws_poll, hub)
+        ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
     }
 }
 
 /// Drives ready WebSocket sockets once (non-blocking poll + reads/writes).
 priv fn ws_drive_sockets(
+    mut r: http.Reactor,
     mut ws_poll: std.sys.Poller,
     mut ws_live: Map<u64, WsLive>,
     mut ws_events: Vec<std.sys.PollEvent>,
@@ -852,6 +857,7 @@ priv fn ws_drive_sockets(
         .Ok(_) => {},
         .Err(_) => {},
     }
+    let handled: bool = ws_events.len() > 0u64
     for i in 0..ws_events.len() {
         let ev: std.sys.PollEvent = ws_events[i]
         let key: u64 = ev.token.raw
@@ -861,8 +867,13 @@ priv fn ws_drive_sockets(
         if alive {
             ws_live.insert(key, move live)
         } else {
-            ws_live_retire_hub(move live, mut ws_poll, hub)
+            ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
         }
+    }
+    if handled {
+        // A handled frame may have queued Hub broadcasts for other sessions; flush them now
+        // instead of waiting for the next timer turn.
+        ws_flush_live_sessions(mut r, mut ws_poll, mut ws_live, hub)
     }
 }
 
@@ -907,16 +918,16 @@ priv fn exchange_turn(
     http.Reactor.dispatch_exchange_sockets(mut r, transport, router, session, cur)?
     exchange_flush_sse(mut r, transport, cur.ms)
     exchange_take_detached(mut r)
-    ws_start_jobs(mut ws_poll, mut ws_live, hub, draining)
+    ws_start_jobs(mut r, mut ws_poll, mut ws_live, hub, draining)
     if draining {
-        ws_live_shutdown(mut ws_poll, mut ws_live, hub)
+        ws_live_shutdown(mut r, mut ws_poll, mut ws_live, hub)
         if cur.ms >= ws_until_ms {
-            ws_live_retire_all(mut ws_poll, mut ws_live, hub)
+            ws_live_retire_all(mut r, mut ws_poll, mut ws_live, hub)
         }
     }
-    ws_deliver_broadcasts(mut ws_poll, mut ws_live, hub, cur.ms)
-    ws_tick_sessions(mut ws_poll, mut ws_live, hub, cur.ms)
-    ws_drive_sockets(mut ws_poll, mut ws_live, mut ws_events, hub)
+    ws_deliver_broadcasts(mut r, mut ws_poll, mut ws_live, hub, cur.ms)
+    ws_tick_sessions(mut r, mut ws_poll, mut ws_live, hub, cur.ms)
+    ws_drive_sockets(mut r, mut ws_poll, mut ws_live, mut ws_events, hub)
 }
 
 /// The wait bound for the exchange loop: while draining only live WebSocket sessions need a

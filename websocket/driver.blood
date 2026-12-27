@@ -304,7 +304,7 @@ priv fn ws_live_read(mut live: WsLive) -> bool needs { std.sys.Net, WsControl } 
 
 /// Sends one queued broadcast as a text frame to every live session subscribed to its topic
 /// (`Context.ws_broadcast` / `WsConn.broadcast`), queueing it through the engine connection.
-priv fn ws_deliver_broadcasts(mut ws_poll: std.sys.Poller, mut ws_live: Map<u64, WsLive>, hub: vein.ws.Hub, now_ms: u64) needs { WsControl, std.sys.Net, std.sys.Poll } {
+priv fn ws_deliver_broadcasts(mut r: http.Reactor, mut ws_poll: std.sys.Poller, mut ws_live: Map<u64, WsLive>, hub: vein.ws.Hub, now_ms: u64) needs { WsControl, std.sys.Net, std.sys.Poll } {
     let outbox: Vec<WsBroadcast> = WsControl.take_broadcasts()
     if outbox.len() == 0u64 { return }
     for b in outbox {
@@ -319,13 +319,13 @@ priv fn ws_deliver_broadcasts(mut ws_poll: std.sys.Poller, mut ws_live: Map<u64,
             if !live.ending {
                 let outcome: vein.ws.EnqueueOutcome = vein.ws.Connection.send_text(mut live.conn, b.text, now_ms)
                 if outcome is .Disconnect {
-                    ws_live_retire_hub(move live, mut ws_poll, hub)
+                    ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
                     continue
                 }
                 let flushed: bool = ws_live_flush_hub(mut live, hub)
                 ws_live_refresh_interest(mut live, mut ws_poll)
                 if !flushed {
-                    ws_live_retire_hub(move live, mut ws_poll, hub)
+                    ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
                     continue
                 }
             }
@@ -336,6 +336,7 @@ priv fn ws_deliver_broadcasts(mut ws_poll: std.sys.Poller, mut ws_live: Map<u64,
 
 /// Runs heartbeat/timeout ticks for every live session and flushes any queued ping/close/Hub frames.
 priv fn ws_tick_sessions(
+    mut r: http.Reactor,
     mut ws_poll: std.sys.Poller,
     mut ws_live: Map<u64, WsLive>,
     hub: vein.ws.Hub,
@@ -353,11 +354,52 @@ priv fn ws_tick_sessions(
         let flushed: bool = ws_live_flush_hub(mut live, hub)
         ws_live_refresh_interest(mut live, mut ws_poll)
         if !flushed || (live.ending && live.tx_off >= live.tx.len()) {
-            ws_live_retire_hub(move live, mut ws_poll, hub)
+            ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
         } else {
             ws_live.insert(key, move live)
         }
     }
+}
+
+/// Flushes queue frames for every live session after handler events (for example a room
+/// broadcast queued by one socket must reach the other sockets in the same loop turn).
+priv fn ws_flush_live_sessions(
+    mut r: http.Reactor,
+    mut ws_poll: std.sys.Poller,
+    mut ws_live: Map<u64, WsLive>,
+    hub: vein.ws.Hub,
+) needs { WsControl, std.sys.Net, std.sys.Poll } {
+    if ws_live.len() == 0u64 { return }
+    let keys: Vec<u64> = ws_live.keys()
+    for key in keys {
+        let live_opt: Option<WsLive> = ws_live.remove(key)
+        let .Some(live) = live_opt else { continue }
+        let flushed: bool = ws_live_flush_hub(mut live, hub)
+        ws_live_refresh_interest(mut live, mut ws_poll)
+        if !flushed || (live.ending && live.tx_off >= live.tx.len()) {
+            ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
+        } else {
+            ws_live.insert(key, move live)
+        }
+    }
+}
+
+/// Registers a route WebSocket fd in the exchange reactor poller under its wake token so an
+/// incoming frame wakes the reactor immediately (instead of waiting for the timer turn).
+priv fn ws_reactor_watch(mut r: http.Reactor, raw_fd: i32) needs { std.sys.Poll } {
+    let tmp: std.os.Fd = std.os.from_raw(raw_fd)
+    match try r.watch_signal_fd(tmp.borrow()) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    let _ = std.os.into_raw(move tmp)
+}
+
+/// Removes a route WebSocket fd from the exchange reactor poller before the socket is closed.
+priv fn ws_reactor_unwatch(mut r: http.Reactor, raw_fd: i32) needs { std.sys.Poll } {
+    let tmp: std.os.Fd = std.os.from_raw(raw_fd)
+    r.unwatch_signal_fd(tmp.borrow())
+    let _ = std.os.into_raw(move tmp)
 }
 
 /// Hub-aware poll-event handler for route sessions.
@@ -384,8 +426,9 @@ priv fn ws_live_handle_event_hub(
 }
 
 /// Hub-aware retire: also removes the mirror Hub connection (rooms/topics/presence/recovery).
-priv fn ws_live_retire_hub(move live: WsLive, mut ws_poll: std.sys.Poller, hub: vein.ws.Hub) needs { std.sys.Poll, std.sys.Net, WsControl } {
+priv fn ws_live_retire_hub(mut r: http.Reactor, move live: WsLive, mut ws_poll: std.sys.Poller, hub: vein.ws.Hub) needs { std.sys.Poll, std.sys.Net, WsControl } {
     if live.hub_id > 0u64 { let _ = vein.ws.Hub.remove(hub, live.hub_id) }
+    ws_reactor_unwatch(mut r, live.fd_raw)
     ws_live_retire(move live, mut ws_poll)
 }
 

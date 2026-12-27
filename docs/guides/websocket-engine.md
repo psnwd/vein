@@ -332,6 +332,10 @@ echo, ping/pong, close, rejected upgrades and route heartbeat pong-timeout close
 - Blocking sessions (`run_ws_session`) and the non-blocking poll driver
   (`websocket/driver.blood`) own a `vein.ws.Connection` per socket for framing, fragmentation,
   strict UTF-8/close validation, deflate, pong/close queueing and outbound queue limits.
+- Live route sockets are also registered in the exchange reactor poller under its wake token, so
+  an incoming frame wakes the loop immediately instead of waiting for the WebSocket service
+  timer; broadcasts queued while handling one session are flushed to the other live sessions in
+  the same turn.
 - Handler outgoing frames are encoded by the engine codec and queued through
   `Connection`, so slow-client backpressure and close state apply to route sessions too.
 - Route session settings come from the engine (also available as config-file keys with the same
