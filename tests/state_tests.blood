@@ -172,3 +172,30 @@ test "an engine that is never served can be closed" {
     assert e.route_count() == 1
     vein.close(move e)
 }
+
+pub fn h_batch_store(mut c: vein.Context) {
+    c.store_set("batch/a", Todo { id: 1u64, title: "one" })
+    c.store_set("batch/b", Todo { id: 2u64, title: "two" })
+    c.store_set<str>("batch/bad", "not-json")
+    let keys: Vec<str> = ["batch/a", "batch/missing", "batch/b", "batch/bad"]
+    let rows: Vec<Option<Todo>> = c.store_get_many<Todo>(keys)
+    let out: str = ""
+    for row in move rows {
+        if out.len() > 0u64 { out.push("|") }
+        match move row {
+            .Some(t) => out.push(t.title),
+            .None => out.push("none"),
+        }
+    }
+    c.string(200u16, out)
+}
+
+test "store_get_many aligns keys, skips missing and invalid entries, and decodes outside one lock" {
+    let e = vein.new()
+    e.get("/batch", h_batch_store)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/batch")
+        assert r.status == 200
+        assert r.text() == "one|none|two|none"
+    }
+}

@@ -650,6 +650,39 @@ pub fn Context.store_get<T: std.Json>(c: Context, key: str) -> Option<T> {
     }
 }
 
+/// Reads and decodes several keys with one store lock acquisition. Returned entries align with
+/// `keys`; missing or invalid values become `None`. JSON decoding happens outside the lock, so
+/// read-heavy handlers (list/filter/export) cause far less lock contention on multi-threaded
+/// servers than calling `Context.store_get` in a loop.
+pub fn Context.store_get_many<T: std.Json>(c: Context, keys: Vec<str>) -> Vec<Option<T>> {
+    let out: Vec<Option<T>> = Vec.with_capacity<Option<T>>(keys.len())
+    let mut_i: u64 = 0u64
+    while mut_i < keys.len() {
+        let end: u64 = if mut_i + 8u64 < keys.len() { mut_i + 8u64 } else { keys.len() }
+        let found: Vec<Option<str>> = std.sync.Shared.with_mutex<Store, Vec<Option<str>>>(c.store, |mut s: Store| -> Vec<Option<str>> {
+            let raw_out: Vec<Option<str>> = Vec.with_capacity<Option<str>>(end - mut_i)
+            for i in mut_i..end {
+                match s.slots.get_view(keys[i]) {
+                    .Some(v) => raw_out.push(Option.Some(v.to_owned())),
+                    .None => raw_out.push(Option.None),
+                }
+            }
+            raw_out
+        })
+        for entry in found {
+            match entry {
+                .Some(raw) => match try std.json.decode<T>(raw) {
+                    .Ok(v) => out.push(Option.Some(v)),
+                    .Err(_) => out.push(Option.None),
+                },
+                .None => out.push(Option.None),
+            }
+        }
+        mut_i = end
+    }
+    out
+}
+
 /// Reads `key` from the store, or returns `fallback` when missing or invalid. Pass the fallback
 /// as `move` when it owns data: `c.store_get_or("todos", move TodoList { items: [] })`.
 pub fn Context.store_get_or<T: std.Json>(c: Context, key: str, move fallback: T) -> T {

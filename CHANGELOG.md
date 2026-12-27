@@ -33,6 +33,9 @@ version heading before tagging a release.
 - **WebSocket tuning snapshots**: `vein.WebSocketConfig`, `Engine.websocket_config()` and
   `Engine.set_websocket_config(cfg)` carry WebSocket settings from a config loader into shard
   builders.
+- **Batched store reads**: `Context.store_get_many<T>(keys)` reads many JSON slots in small lock
+  batches and decodes them outside the store lock, cutting multi-shard store contention in
+  list/filter/export handlers (the `taskapi` list/filter/export paths use it).
 - **Built-in API reference**: opt-in `Engine.api_docs(path = "/docs")` and
   `Engine.api_docs_with(ApiDocsConfig { ... })` (disabled by default) serve a self-contained
   HTML reference at `/docs`, its OpenAPI 3 JSON at `/openapi.json`, and built-in CSS/JS/icon

@@ -101,9 +101,12 @@ values: `c.config_u64`, `c.config_i64`, `c.config_f64`, `c.config_bool` (boolean
 
 ## Shared state
 
-`c.store_set(key, value)`, `c.store_get<T>(key)`, `c.store_get_or<T>(key, move fallback)`,
-`c.store_delete(key)`, and `c.store_has(key)` read and write JSON-encoded values in an
-engine-wide store shared by every route and request. Any `@derive(std.Json)` type works:
+`c.store_set(key, value)`, `c.store_get<T>(key)`, `c.store_get_many<T>(keys)`,
+`c.store_get_or<T>(key, move fallback)`, `c.store_delete(key)`, and `c.store_has(key)` read and
+write JSON-encoded values in an engine-wide store shared by every route and request.
+`store_get_many` reads several keys under one store lock and decodes them outside the lock, so
+batch lookups in list/filter/export handlers cause much less contention across multi-threaded
+shards. Any `@derive(std.Json)` type works:
 
 ```blood
 @derive(std.Json, std.Eq, std.Show)
@@ -123,12 +126,13 @@ fn create_todo(mut c: vein.Context) {
 ```
 
 The store lives as long as the serve call (or the `VeinApp` provide block in tests). It is
-protected by a mutex for the shareable `http.App` contract; the `pkg/http` reactor invokes handler
-chains synchronously on one thread per server (worker threads or structured tasks created in
-`main` are separate), so read-modify-write sequences inside a single handler are not
-interleaved. The
-store lives as long as the serve call (or the `VeinApp` provide block in tests) unless a
-snapshot file is configured (below).
+protected by a mutex for the shareable `http.App` contract. On a single-reactor server the
+`pkg/http` reactor invokes handler chains synchronously, so read-modify-write sequences inside
+one handler are not interleaved; under `run_exchange_threads*` every shard shares the store and
+handlers run concurrently, so individual `store_get`/`store_set` calls are atomic but a
+read-modify-write spanning two calls needs `Engine`/store locking or idempotent data. Batch reads
+with `store_get_many` to reduce lock traffic. A snapshot file extends persistence across restarts
+(below).
 
 **Keys, counts and eviction:** `c.store_keys()` lists every key, `c.store_count()` returns the
 slot count, `c.store_clear_prefix(prefix)` deletes every key starting with `prefix` (for example

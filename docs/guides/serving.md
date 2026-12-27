@@ -231,7 +231,11 @@ How the builder and shared state work:
   WebSocket tuning (`WebSocketConfig`) into each shard; `Engine.server_config()` /
   `Engine.worker_pool_config()` expose the other tuning structs.
 - Responses and HTTP state are shard-local except for the shared store: a value written by any
-  handler with `c.store_set` / `Store` helpers is visible to every shard.
+  handler with `c.store_set` / `Store` helpers is visible to every shard. Because the store is
+  mutex-guarded, read-heavy handlers that load many keys should use `Context.store_get_many`
+  (one lock per small batch, JSON decoding outside the lock) instead of calling `store_get` in
+  a loop; `store_get`/`store_set` are atomic individually, but multi-call read-modify-write
+  sequences need application-level coordination.
 - A `Shutdown` request (from a signal, `Context.request_shutdown()`, the external `Shutdown`
   handle, or a tick hook returning `http.TickAction.Stop`) drains every shard; the run call
   returns `Ok(())` after all shards and the ticker have stopped. The tick hook
