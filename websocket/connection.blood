@@ -143,7 +143,7 @@ pub fn Connection.config(c: Connection) -> ConnectionConfig { c.config.clone() }
 
 fn close_code_for_error(error: ProtocolError) -> u16 {
     match error {
-        .InvalidUtf8 | .InvalidCloseCode | .InvalidClosePayload => 1007u16,
+        .InvalidUtf8 | .InvalidCloseCode | .InvalidClosePayload | .InvalidCompressedData => 1007u16,
         .PayloadTooLarge | .MaxMessageSize => 1009u16,
         _ => 1002u16,
     }
@@ -151,7 +151,7 @@ fn close_code_for_error(error: ProtocolError) -> u16 {
 
 fn reason_for_error(error: ProtocolError) -> CloseReason {
     match error {
-        .InvalidUtf8 | .InvalidCloseCode | .InvalidClosePayload => .InvalidPayload,
+        .InvalidUtf8 | .InvalidCloseCode | .InvalidClosePayload | .InvalidCompressedData => .InvalidPayload,
         .PayloadTooLarge | .MaxMessageSize => .MessageTooBig,
         _ => .ProtocolError,
     }

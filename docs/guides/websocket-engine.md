@@ -175,10 +175,27 @@ connection lifecycle/timeouts/close handshake, hub rooms/broadcasts/shared handl
 loopback server tests (handshake, echo, ping/pong, close, deflate negotiation and rejected
 upgrades).
 
+## Engine in Vein routes
+
+`Engine.websocket*` routes use the engine through the exchange layer:
+
+- Handshake validation and negotiation (`vein.ws.validate_upgrade`, subprotocols,
+  permessage-deflate) come from `websocket/handshake.blood`.
+- Blocking sessions (`run_ws_session`) and the non-blocking poll driver
+  (`websocket/driver.blood`) own a `vein.ws.Connection` per socket for framing, fragmentation,
+  strict UTF-8/close validation, deflate, pong/close queueing and outbound queue limits.
+- Handler outgoing frames are encoded by the engine codec and queued through
+  `Connection`, so slow-client backpressure and close state apply to route sessions too.
+- The `WsConn` handler API (`Engine.websocket`, `WsConn.send_text`, `subscribe`, `broadcast`, ...)
+  is unchanged.
+
+Hub rooms and broadcasts remain available directly through `vein.ws.Hub` for applications that
+want shared room management outside the route handler API.
+
 ## Not included yet
 
 - Pub/Sub, presence, session recovery and distributed hubs.
 - Extensions beyond `permessage-deflate`.
 - TLS termination (run behind a TLS proxy or the Vein transport layer).
-- Wiring `Engine.websocket` routes onto this engine; route WebSocket support still uses the
-  existing `websocket/driver.blood` loop.
+- Heartbeat ping configuration for `Engine.websocket` route sessions (the connection engine
+  supports `ping_interval_ms`/`pong_timeout_ms`, while the route adapter keeps them disabled).

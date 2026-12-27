@@ -265,25 +265,32 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
         if matched && route_kind is .Upgrade && !was_aborted && c.status == 200u16
             && c.send_file_path.len() == 0u64 && !c.stream_mode
         {
-            let client_key: str = c.req.header("Sec-WebSocket-Key") ?? ""
-            let offered: str = c.req.header("Sec-WebSocket-Protocol") ?? ""
             let configured: str = engine.route_table[rid.to_u64()].ws_protocol.clone()
-            let selected: str = select_subprotocol(offered, configured)
-            let ext_offered: str = c.req.header("Sec-WebSocket-Extensions") ?? ""
-            let (use_deflate, ext_resp): (bool, str) = ws_negotiate_deflate(
-                engine.websocket_deflate_enabled(), ext_offered,
-            )
-            let head_opt: Option<http.ResponseHead> = if c.req.head.upgrade {
-                ws_accept_head(client_key, selected, ext_resp)
-            } else {
-                .None
+            let protocols: Vec<str> = []
+            if configured.len() > 0u64 { protocols.push(configured.clone()) }
+            let hs_cfg: vein.ws.HandshakeConfig = vein.ws.HandshakeConfig {
+                enabled_deflate: engine.websocket_deflate_enabled(),
+                subprotocols: move protocols,
+                allowed_origins: [],
+            }
+            let ws_req: vein.ws.UpgradeRequest = vein.ws.UpgradeRequest {
+                method: "GET",
+                target: c.req_path.clone(),
+                version: "HTTP/1.1",
+                headers: snapshot_request_headers(c.req),
+            }
+            let hs_res: Result<vein.ws.HandshakeResult, vein.ws.HandshakeError> = vein.ws.validate_upgrade(ws_req, hs_cfg)
+            let head_opt: Option<http.ResponseHead> = match hs_res {
+                .Ok(result) => ws_handshake_head(result),
+                .Err(_) => Option.None,
             }
             match head_opt {
                 .Some(head) => {
+                    let head_deflate: bool = head.headers.get("Sec-WebSocket-Extensions") is .Some(_)
                     let info: WsOpenInfo = snapshot_ws_info(c)
                     info.route_id = rid
                     info.max_message = engine.ws_max_message
-                    info.deflate = use_deflate
+                    info.deflate = head_deflate
                     let conn_key: u64 = http.ConnId.raw(meta.conn_id)
                     std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
                         st.ws_pending.insert(conn_key, info.clone())
@@ -535,7 +542,8 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
         }
         h(mut ws)
         let subs: Vec<str> = ws.subscriptions.clone()
-        let bytes: std.bytes.Bytes = ws_encode_outgoing(ws)
+        let frames: Vec<WsOutFrame> = ws_outgoing_frames(ws)
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
         let close_req: bool = ws.close_requested
         if !close_req {
             std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
@@ -547,7 +555,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
                 let _ = st.ws_subs.remove(key)
             })
         }
-        WsInvoke { bytes: move bytes, close_requested: close_req, subscriptions: move subs }
+        WsInvoke { bytes: move bytes, close_requested: close_req, subscriptions: move subs, frames: move frames }
     }
 
     fn finish(key: u64) {
@@ -729,10 +737,7 @@ priv fn ws_start_jobs(
         } else {
             WsControl.invoke(key, 0u8, [])
         }
-        ws_live_append(mut live, open_inv.bytes)
-        if open_inv.close_requested {
-            live.ending = true
-        }
+        ws_live_enqueue_invoke(mut live, move open_inv)
         let flushed: bool = ws_live_flush(mut live)
         ws_live_refresh_interest(mut live, mut ws_poll)
         if !flushed {

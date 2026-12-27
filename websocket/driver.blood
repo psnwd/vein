@@ -1,19 +1,15 @@
 /// Non-blocking WebSocket driver used by `serve_exchange_poll`: one `std.sys.Poller` watches
-/// every upgraded socket, frames are decoded here, and handler events go through
-/// `WsControl.invoke` on the reactor thread. Reads and writes never block the loop, so many
-/// WebSocket sessions and ordinary HTTP/SSE traffic run concurrently on one server.
+/// every upgraded socket. Each session owns a `vein.ws.Connection` for framing, fragmentation,
+/// UTF-8/close validation, deflate, pong/close queueing and outbound backpressure; handler events
+/// go through `WsControl.invoke` on the reactor thread. Reads and writes never block the loop, so
+/// many WebSocket sessions and ordinary HTTP/SSE traffic run concurrently on one server.
 namespace vein
 
 priv struct WsLive {
     priv key: u64,
     priv fd_raw: i32,
-    priv max_message: u64,
-    priv deflate: bool = false,
-    priv frag_compressed: bool = false,
-    priv inbox: std.bytes.Bytes,
-    priv pos: u64,
-    priv frag: std.bytes.Bytes,
-    priv frag_opcode: u8,
+    priv conn: vein.ws.Connection,
+    priv pending_rx: std.bytes.Bytes,
     priv tx: std.bytes.Bytes,
     priv tx_off: u64,
     priv wants_write: bool,
@@ -34,16 +30,21 @@ priv fn ws_live_start(move job: WsJob) -> Option<WsLive> needs { std.sys.Net } {
         .Ok(_) => {},
         .Err(_) => return .None,
     }
+    let cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig {
+        expect_masked: true,
+        max_message: job.max_message,
+        deflate: job.deflate,
+        deflate_min_size: 1u64,
+        ping_interval_ms: 0u64,
+        pong_timeout_ms: 0u64,
+        close_timeout_ms: 0u64,
+    }
+    let conn: vein.ws.Connection = vein.ws.Connection.new(job.key, cfg, 0u64)
     .Some(WsLive {
         key: job.key,
         fd_raw: job.fd_raw,
-        max_message: job.max_message,
-        deflate: job.deflate,
-        frag_compressed: false,
-        inbox: move job.buffered,
-        pos: 0u64,
-        frag: std.bytes.Bytes.new(),
-        frag_opcode: 0u8,
+        conn: conn,
+        pending_rx: move job.buffered,
         tx: std.bytes.Bytes.new(),
         tx_off: 0u64,
         wants_write: false,
@@ -51,22 +52,34 @@ priv fn ws_live_start(move job: WsJob) -> Option<WsLive> needs { std.sys.Net } {
     })
 }
 
-/// Appends encoded frames to the pending output buffer.
-priv fn ws_live_append(mut live: WsLive, bytes: std.bytes.Bytes) {
-    if bytes.len() == 0u64 { return }
+/// Appends raw encoded frames to the pending output buffer.
+priv fn ws_live_append_raw(mut live: WsLive, bytes: [u8]) {
+    if bytes.len == 0u64 { return }
     if live.tx_off >= live.tx.len() {
         if live.tx.len() > 0u64 { live.tx.clear() }
         live.tx_off = 0u64
     }
-    live.tx.push_bytes(bytes.view_of())
+    live.tx.push_bytes(bytes)
 }
 
-/// Starts a server-initiated close handshake: appends the close frame (`code` + `reason`) and
+/// Appends encoded frames to the pending output buffer.
+priv fn ws_live_append(mut live: WsLive, bytes: std.bytes.Bytes) {
+    ws_live_append_raw(mut live, bytes.view_of())
+}
+
+/// Drains queued engine frames (pongs, close echo/errors, broadcasts) into the output buffer.
+priv fn ws_live_drain_conn(mut live: WsLive) {
+    let batch: Vec<u8> = vein.ws.Connection.next_outbound(mut live.conn, 0u64)
+    if batch.len() > 0u64 { ws_live_append_raw(mut live, batch.view_of()) }
+}
+
+/// Starts a server-initiated close handshake: queues the close frame through the engine and
 /// marks the session ending, so the driver stops reading and only flushes pending output before
 /// retiring it. Does nothing when the session is already ending.
 priv fn ws_live_begin_close(mut live: WsLive, code: u16, reason: str) {
     if live.ending { return }
-    ws_live_append(mut live, ws_close_frame_bytes(code, reason))
+    let _ = vein.ws.Connection.close(mut live.conn, code, reason, 0u64)
+    ws_live_drain_conn(mut live)
     live.ending = true
 }
 
@@ -78,6 +91,7 @@ priv fn ws_live_flushed(live: WsLive) -> bool {
 /// Sends as much of the pending output buffer as the socket takes without blocking. Returns
 /// `false` on a fatal socket error.
 priv fn ws_live_flush(mut live: WsLive) -> bool needs { std.sys.Net } {
+    ws_live_drain_conn(mut live)
     loop {
         if live.tx_off >= live.tx.len() {
             if live.tx.len() > 0u64 { live.tx.clear() }
@@ -119,164 +133,109 @@ priv fn ws_live_refresh_interest(mut live: WsLive, mut ws_poll: std.sys.Poller) 
     }
 }
 
-/// Drops the consumed prefix of the inbox so it does not grow across partial frames.
-priv fn ws_live_compact(mut live: WsLive) {
-    if live.pos == 0u64 { return }
-    if live.pos >= live.inbox.len() {
-        live.inbox.clear()
-        live.pos = 0u64
-        return
+/// Enqueues one handler invocation's outgoing frames into the connection (queue limits and close
+/// state apply). Legacy mocks that only provide pre-encoded `bytes` are appended directly.
+priv fn ws_live_enqueue_invoke(mut live: WsLive, move inv: WsInvoke) {
+    let WsInvoke { bytes, close_requested, frames, .. } = move inv
+    if frames.len() > 0u64 {
+        for frame in move frames {
+            match frame {
+                .Text { text } => {
+                    let _ = vein.ws.Connection.send_text(mut live.conn, text, 0u64)
+                },
+                .Binary { bytes } => {
+                    let _ = vein.ws.Connection.send_binary(mut live.conn, bytes.view_of(), 0u64)
+                },
+                .Ping { text } => {
+                    let data: [u8] = text
+                    let _ = vein.ws.Connection.send_ping(mut live.conn, data, 0u64)
+                },
+                .Close { code, reason } => {
+                    let _ = vein.ws.Connection.close(mut live.conn, code, reason, 0u64)
+                },
+            }
+        }
+    } else if bytes.len() > 0u64 {
+        ws_live_append(mut live, bytes)
     }
-    let rest: Vec<u8> = []
-    rest.push_bytes(live.inbox.view_range(live.pos, live.inbox.len()))
-    live.inbox.clear()
-    live.inbox.push_bytes(rest.view_of())
-    live.pos = 0u64
+    if close_requested { live.ending = true }
 }
 
-/// Decodes and handles every complete frame in the inbox. Returns `true` while the session is
-/// alive (even when it is now ending after a close frame).
-priv fn ws_live_frames(mut live: WsLive) -> bool needs { WsControl } {
-    loop {
+/// Drops queued engine frames (the automatic close echo) when the handler supplied its own close.
+priv fn ws_live_drop_conn_outbound(mut live: WsLive) {
+    let _ = vein.ws.Connection.next_outbound(mut live.conn, 0u64)
+}
+
+/// Turns engine connection events into handler invocations and queued output frames. Returns
+/// `true` while the session stays alive (even when it is now ending after a close frame).
+priv fn ws_live_handle_events(mut live: WsLive, move events: Vec<vein.ws.ConnEvent>) -> bool needs { WsControl } {
+    for ev in move events {
         if live.ending { break }
-        let (decoded, compressed): (http.WsDecoded, bool) = ws_decode_frame_deflate(
-            live.inbox.view_range(live.pos, live.inbox.len()), live.max_message, live.deflate,
-        )
-        match decoded {
-            .Incomplete => break,
-            .TooLarge { .. } => {
-                ws_live_append(mut live, ws_close_frame_bytes(1009u16, "message too big"))
-                live.ending = true
-                break
+        match ev {
+            .Message { message } => {
+                let evk: u8 = if message.opcode is .Text { 1u8 } else { 2u8 }
+                let payload: Vec<u8> = message.payload.clone()
+                let inv: WsInvoke = WsControl.invoke(live.key, evk, move payload)
+                ws_live_enqueue_invoke(mut live, move inv)
+                if live.ending { break }
             },
-            .Malformed => {
-                ws_live_append(mut live, ws_close_frame_bytes(1002u16, "protocol error"))
-                live.ending = true
-                break
-            },
-            .Frame { frame, consumed } => {
-                live.pos += consumed
-                if !frame.masked {
-                    ws_live_append(mut live, ws_close_frame_bytes(1002u16, "client frame must be masked"))
-                    live.ending = true
-                    break
-                }
-                let op: u8 = frame.opcode
-                if op == 0x8u8 {
-                    if compressed {
-                        ws_live_append(mut live, ws_close_frame_bytes(1002u16, "protocol error"))
-                        live.ending = true
-                        break
-                    }
-                    let payload: Vec<u8> = frame.payload.clone()
+            .Ping { .. } | .Pong { .. } => {},
+            .Close { code, reason, peer } => {
+                if peer {
+                    let payload: Vec<u8> = vein.ws.close_payload(Option.Some(code), reason)
                     let inv: WsInvoke = WsControl.invoke(live.key, 3u8, move payload)
-                    ws_live_append(mut live, inv.bytes)
-                    if !inv.close_requested {
-                        let (code, _reason): (u16, str) = parse_close_payload(frame.payload.view_of())
-                        let echo: u16 = if code >= 1000u16 && code <= 4999u16 { code } else { 1000u16 }
-                        ws_live_append(mut live, ws_close_frame_bytes(echo, ""))
-                    }
-                    live.ending = true
-                    break
-                } else if op == 0x9u8 {
-                    ws_live_append(mut live, ws_pong_frame_bytes(frame.payload.view_of()))
-                } else if op == 0xAu8 {
-                    // pong: ignore
-                } else if op == 0x1u8 || op == 0x2u8 {
-                    if !frame.fin {
-                        live.frag.clear()
-                        live.frag.push_bytes(frame.payload.view_of())
-                        live.frag_opcode = op
-                        live.frag_compressed = compressed
-                    } else if compressed {
-                        let inflated_opt: Option<Vec<u8>> = ws_deflate_decompress(frame.payload.view_of(), live.max_message)
-                        if inflated_opt is .None {
-                            ws_live_append(mut live, ws_close_frame_bytes(1007u16, "invalid payload"))
-                            live.ending = true
-                            break
+                    let close_req: bool = inv.close_requested
+                    let cfg: vein.ws.ConnectionConfig = vein.ws.Connection.config(live.conn)
+                    let out_deflate: bool = cfg.deflate
+                    // The connection is already closing; send any final handler frames directly
+                    // before the engine's close echo (or drop the echo when the handler closes).
+                    if inv.frames.len() > 0u64 {
+                        for frame in move inv.frames {
+                            let wire: Vec<u8> = match frame {
+                                .Text { text } => vein.ws.encode_data_message(.Text, std.bytes.of_str(text), out_deflate, 1u64),
+                                .Binary { bytes } => vein.ws.encode_data_message(.Binary, bytes.view_of(), out_deflate, 1u64),
+                                .Ping { text } => vein.ws.encode_control_frame(.Ping, std.bytes.of_str(text)),
+                                .Close { code: c, reason: r } => vein.ws.encode_close_frame(Option.Some(c), r),
+                            }
+                            ws_live_append_raw(mut live, wire.view_of())
                         }
-                        let payload: Vec<u8> = inflated_opt ?? []
-                        let ev: u8 = if op == 0x1u8 { 1u8 } else { 2u8 }
-                        if ev == 1u8 && !std.bytes.is_valid_utf8(payload.view_of()) {
-                            ws_live_append(mut live, ws_close_frame_bytes(1007u16, "invalid payload"))
-                            live.ending = true
-                            break
-                        }
-                        let inv: WsInvoke = WsControl.invoke(live.key, ev, move payload)
+                    } else if inv.bytes.len() > 0u64 {
                         ws_live_append(mut live, inv.bytes)
-                        if inv.close_requested {
-                            live.ending = true
-                            break
-                        }
-                    } else {
-                        let ev: u8 = if op == 0x1u8 { 1u8 } else { 2u8 }
-                        let payload: Vec<u8> = frame.payload.clone()
-                        let inv: WsInvoke = WsControl.invoke(live.key, ev, move payload)
-                        ws_live_append(mut live, inv.bytes)
-                        if inv.close_requested {
-                            live.ending = true
-                            break
-                        }
                     }
-                } else if op == 0x0u8 {
-                    if live.frag_opcode == 0u8 {
-                        ws_live_append(mut live, ws_close_frame_bytes(1002u16, "unexpected continuation"))
-                        live.ending = true
-                        break
-                    }
-                    live.frag.push_bytes(frame.payload.view_of())
-                    if frame.fin {
-                        let opc: u8 = live.frag_opcode
-                        live.frag_opcode = 0u8
-                        let ev: u8 = if opc == 0x1u8 { 1u8 } else { 2u8 }
-                        if live.frag_compressed {
-                            live.frag_compressed = false
-                            let inflated_opt: Option<Vec<u8>> = ws_deflate_decompress(live.frag.view_of(), live.max_message)
-                            live.frag.clear()
-                            if inflated_opt is .None {
-                                ws_live_append(mut live, ws_close_frame_bytes(1007u16, "invalid payload"))
-                                live.ending = true
-                                break
-                            }
-                            let payload: Vec<u8> = inflated_opt ?? []
-                            if ev == 1u8 && !std.bytes.is_valid_utf8(payload.view_of()) {
-                                ws_live_append(mut live, ws_close_frame_bytes(1007u16, "invalid payload"))
-                                live.ending = true
-                                break
-                            }
-                            let inv: WsInvoke = WsControl.invoke(live.key, ev, move payload)
-                            ws_live_append(mut live, inv.bytes)
-                            if inv.close_requested {
-                                live.ending = true
-                                break
-                            }
-                        } else {
-                            let payload: Vec<u8> = []
-                            payload.push_bytes(live.frag.view_of())
-                            live.frag.clear()
-                            let inv: WsInvoke = WsControl.invoke(live.key, ev, move payload)
-                            ws_live_append(mut live, inv.bytes)
-                            if inv.close_requested {
-                                live.ending = true
-                                break
-                            }
-                        }
+                    if close_req {
+                        ws_live_drop_conn_outbound(mut live)
                     }
                 }
+                live.ending = true
+                break
+            },
+            .Error { .. } | .Closed { .. } => {
+                live.ending = true
+                break
             },
         }
     }
     true
 }
 
-/// Non-blocking read pass: drains the socket until `WouldBlock`, then handles complete frames.
-/// Returns `false` when the connection should be dropped (EOF, socket error, protocol failure).
+/// Non-blocking read pass: drains the socket until `WouldBlock`, feeds the bytes into the engine
+/// connection and handles the resulting events. Returns `false` when the connection should be
+/// dropped (EOF or socket error).
 priv fn ws_live_read(mut live: WsLive) -> bool needs { std.sys.Net, WsControl } {
     if live.ending { return true }
+    if live.pending_rx.len() > 0u64 {
+        let init: Vec<u8> = []
+        init.push_bytes(live.pending_rx.view_of())
+        live.pending_rx.clear()
+        let init_events: Vec<vein.ws.ConnEvent> = vein.ws.Connection.feed_rx(mut live.conn, init.view_of(), 0u64)
+        let _ = ws_live_handle_events(mut live, move init_events)
+    }
+    if live.ending { return true }
     let eof: bool = false
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
         let fd: std.os.Fd = std.os.from_raw(live.fd_raw)
-        let res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut live.inbox, 65_536u64)
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut rx, 65_536u64)
         let _ = std.os.into_raw(move fd)
         match res {
             .Ok(0) => {
@@ -290,30 +249,32 @@ priv fn ws_live_read(mut live: WsLive) -> bool needs { std.sys.Net, WsControl } 
             },
         }
     }
-    let alive: bool = ws_live_frames(mut live)
-    ws_live_compact(mut live)
-    if !alive { return false }
+    if rx.len() > 0u64 {
+        let events: Vec<vein.ws.ConnEvent> = vein.ws.Connection.feed_rx(mut live.conn, rx.view_of(), 0u64)
+        let _ = ws_live_handle_events(mut live, move events)
+    }
     if eof { return false }
     true
 }
 
 /// Sends one queued broadcast as a text frame to every live session subscribed to its topic
-/// (`Context.ws_broadcast` / `WsConn.broadcast`), flushing immediately.
+/// (`Context.ws_broadcast` / `WsConn.broadcast`), queueing it through the engine connection.
 priv fn ws_deliver_broadcasts(mut ws_poll: std.sys.Poller, mut ws_live: Map<u64, WsLive>) needs { WsControl, std.sys.Net, std.sys.Poll } {
     let outbox: Vec<WsBroadcast> = WsControl.take_broadcasts()
     if outbox.len() == 0u64 { return }
     for b in outbox {
         let subs: Vec<u64> = WsControl.subscribers(b.topic)
         if subs.len() == 0u64 { continue }
-        let tb: [u8] = b.text
         for i in 0..subs.len() {
             let key: u64 = subs[i]
             let live_opt: Option<WsLive> = ws_live.remove(key)
             let .Some(live) = live_opt else { continue }
             if !live.ending {
-                let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + b.text.len())
-                ws_encode_data_frame_into(mut frame, 0x1u8, tb, live.deflate)
-                ws_live_append(mut live, frame)
+                let outcome: vein.ws.EnqueueOutcome = vein.ws.Connection.send_text(mut live.conn, b.text, 0u64)
+                if outcome is .Disconnect {
+                    ws_live_retire(move live, mut ws_poll)
+                    continue
+                }
                 let flushed: bool = ws_live_flush(mut live)
                 ws_live_refresh_interest(mut live, mut ws_poll)
                 if !flushed {
@@ -341,10 +302,8 @@ priv fn ws_live_handle_event(
         if readable || hangup {
             if !ws_live_read(mut live) { return false }
         }
-        if !ws_live_flush(mut live) { return false }
-    } else {
-        if !ws_live_flush(mut live) { return false }
     }
+    if !ws_live_flush(mut live) { return false }
     ws_live_refresh_interest(mut live, mut ws_poll)
     if live.ending && live.tx_off >= live.tx.len() { return false }
     true
