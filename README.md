@@ -15,15 +15,15 @@
   <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.25" src="https://img.shields.io/badge/Blood-0.0.25-e6194b?style=flat-square"></a>
   <a href="#tests"><img alt="234 tests passing" src="https://img.shields.io/badge/tests-234%20passing-2ea043?style=flat-square"></a>
   <a href="docs/README.md"><img alt="Docs" src="https://img.shields.io/badge/docs-read%20the%20guides-1f6feb?style=flat-square"></a>
-  <a href="docs/llm-guide.md"><img alt="LLM guide" src="https://img.shields.io/badge/LLM-guide-8250df?style=flat-square"></a>
+  <a href="docs/reference/llm-guide.md"><img alt="LLM guide" src="https://img.shields.io/badge/LLM-guide-8250df?style=flat-square"></a>
 </p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> |
   <a href="docs/README.md">Docs</a> |
-  <a href="docs/cookbook.md">Cookbook</a> |
+  <a href="docs/guides/cookbook.md">Cookbook</a> |
   <a href="examples/README.md">Examples</a> |
-  <a href="docs/llm-guide.md">LLM guide</a>
+  <a href="docs/reference/llm-guide.md">LLM guide</a>
 </p>
 
 Vein keeps a small, direct API: a router with `:params` and `*wildcards`, groups, middleware
@@ -154,21 +154,21 @@ Full guides live in [`docs/`](docs/README.md):
 | Guide | What it covers |
 |---|---|
 | [Getting started](docs/getting-started.md) | Project layout, dependency setup, first server |
-| [Routing](docs/routing.md) | Methods, params, constraints, groups, hosts, named routes, mounting |
-| [Context, state and binding basics](docs/context.md) | Request accessors, response helpers, middleware flow, shared and typed state |
-| [Request binding](docs/binding.md) | Content-type binding, `@derive(vein.Form)`, validation |
-| [Extractors and rejections](docs/extractors.md) | `FromRequestParts` / `FromRequest`, built-in extractors, rejections, content negotiation |
-| [Errors, lifecycle and config](docs/errors-lifecycle-config.md) | Catchers, startup and shutdown hooks, TOML profiles, `VEIN_*` env |
-| [Uploads and files](docs/uploads-and-files.md) | Multipart parts, streaming uploads to disk, `c.file` and attachments |
-| [Cookies and sessions](docs/cookies-and-sessions.md) | Cookie attributes, signed, encrypted and ring cookies, sessions |
-| [Templates and renderers](docs/templates-and-renderers.md) | Layouts, partials, loops, structure formats, file templates |
-| [Middleware](docs/middleware.md) | Every built-in middleware and how to write your own |
-| [Serving and transports](docs/serving.md) | `run*`, `run_exchange*`, worker routes (`run_exchange_workers*`), `ServerConfig`, shutdown, TLS, Unix sockets, HTTP/2 |
-| [Streaming, SSE and WebSockets](docs/streaming.md) | Chunked streams, SSE rooms and replay, WebSocket routes, proxying, Exchange testing |
-| [Testing](docs/testing.md) | In-memory clients, Exchange helpers, live server/SSE/WebSocket testkit |
-| [Cookbook](docs/cookbook.md) | Copy-paste recipes for common API tasks |
-| [Examples](docs/examples.md) | All example programs and benchmarks |
-| [Brand and logo](docs/brand.md) | Master SVGs and PNGs, palette, clear space, favicons and app icons |
+| [Routing](docs/guides/routing.md) | Methods, params, constraints, groups, hosts, named routes, mounting |
+| [Context, state and binding basics](docs/guides/context.md) | Request accessors, response helpers, middleware flow, shared and typed state |
+| [Request binding](docs/guides/binding.md) | Content-type binding, `@derive(vein.Form)`, validation |
+| [Extractors and rejections](docs/guides/extractors.md) | `FromRequestParts` / `FromRequest`, built-in extractors, rejections, content negotiation |
+| [Errors, lifecycle and config](docs/guides/errors-lifecycle-config.md) | Catchers, startup and shutdown hooks, TOML profiles, `VEIN_*` env |
+| [Uploads and files](docs/guides/uploads-and-files.md) | Multipart parts, streaming uploads to disk, `c.file` and attachments |
+| [Cookies and sessions](docs/guides/cookies-and-sessions.md) | Cookie attributes, signed, encrypted and ring cookies, sessions |
+| [Templates and renderers](docs/guides/templates-and-renderers.md) | Layouts, partials, loops, structure formats, file templates |
+| [Middleware](docs/guides/middleware.md) | Every built-in middleware and how to write your own |
+| [Serving and transports](docs/guides/serving.md) | `run*`, `run_exchange*`, worker routes (`run_exchange_workers*`), `ServerConfig`, shutdown, TLS, Unix sockets, HTTP/2 |
+| [Streaming, SSE and WebSockets](docs/guides/streaming.md) | Chunked streams, SSE rooms and replay, WebSocket routes, proxying, Exchange testing |
+| [Testing](docs/guides/testing.md) | In-memory clients, Exchange helpers, live server/SSE/WebSocket testkit |
+| [Cookbook](docs/guides/cookbook.md) | Copy-paste recipes for common API tasks |
+| [Examples](docs/reference/examples.md) | All example programs and benchmarks |
+| [Brand and logo](docs/reference/brand.md) | Master SVGs and PNGs, palette, clear space, favicons and app icons |
 
 ## Built for AI agents
 
@@ -176,7 +176,7 @@ Vein ships a guide and a skill so coding assistants can start without reading ev
 
 | File | Purpose |
 |---|---|
-| [LLM guide](docs/llm-guide.md) | Core ideas, common tasks, gotchas and a map of the source files |
+| [LLM guide](docs/reference/llm-guide.md) | Core ideas, common tasks, gotchas and a map of the source files |
 | [Agent skill](docs/skills/SKILL.md) | Installable skill with rules, a quick API map and links to references |
 | [Quick reference](docs/skills/references/quick-reference.md) | Public API grouped by area |
 | [Troubleshooting](docs/skills/references/troubleshooting.md) | Common Blood compiler errors and Vein runtime fixes |

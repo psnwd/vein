@@ -2,9 +2,9 @@
 
 This page is a practical guide for AI assistants working on a codebase that uses Vein. It is
 short on purpose: read this first, then open the specific guide you need from
-[`docs/README.md`](README.md). For an installable agent skill, see
-[`skills/SKILL.md`](skills/SKILL.md). For a compact link index, see
-[`llms.txt`](../llms.txt).
+[`docs/README.md`](../README.md). For an installable agent skill, see
+[`skills/SKILL.md`](../skills/SKILL.md). For a compact link index, see
+[`llms.txt`](../../llms.txt).
 
 ## The 60 second version
 
@@ -95,16 +95,16 @@ types directly.
 |---|---|---|
 | `Engine` | Routes, groups, middleware, catchers, config, state, lifecycle | `e.get`, `e.post`, `e.group`, `e.use`, `e.mount` |
 | `Context` | Request data and response writing | `c.param`, `c.query`, `c.bind*`, `c.json` |
-| Binding | JSON, form, multipart, XML, YAML, TOML, MessagePack, BSON, protobuf, plain, NDJSON | [binding.md](binding.md) |
-| Extractors | Typed guards with rejections (`Json<T>`, `Query<T>`, `Validated<T>`, custom), `Option`/`Either`/tuples/`WithRejection`, metadata guards, `CookieJar` | [extractors.md](extractors.md) |
-| Middleware | Logger, CORS, auth, JWT, API keys, CSRF, limits, rate limit, compression and request decompression, secure header policy, flash messages, metrics, tracing | [middleware.md](middleware.md) |
-| State | Shared JSON store, managed state, extensions, jobs, persistence | [context.md](context.md) |
-| Errors and lifecycle | Catchers, startup/shutdown hooks, named fairings, startup sentinels, TOML config, `VEIN_*` env | [errors-lifecycle-config.md](errors-lifecycle-config.md) |
-| Serving | `run*`, TLS, Unix sockets, HTTP/2, `Engine.share`, `ServerConfig`, shutdown | [serving.md](serving.md) |
-| Streaming | Chunked responses, SSE with replay, WebSockets, reverse proxy | [streaming.md](streaming.md) |
-| Renderers | JSON variants, HTML, XML, YAML, TOML, CSV, MessagePack, templates | [templates-and-renderers.md](templates-and-renderers.md) |
-| Sessions and cookies | Signed, encrypted and key-ring cookies, server-side sessions | [cookies-and-sessions.md](cookies-and-sessions.md) |
-| Testing | In-memory requests and live loopback test helpers | [testing.md](testing.md) |
+| Binding | JSON, form, multipart, XML, YAML, TOML, MessagePack, BSON, protobuf, plain, NDJSON | [binding.md](../guides/binding.md) |
+| Extractors | Typed guards with rejections (`Json<T>`, `Query<T>`, `Validated<T>`, custom), `Option`/`Either`/tuples/`WithRejection`, metadata guards, `CookieJar` | [extractors.md](../guides/extractors.md) |
+| Middleware | Logger, CORS, auth, JWT, API keys, CSRF, limits, rate limit, compression and request decompression, secure header policy, flash messages, metrics, tracing | [middleware.md](../guides/middleware.md) |
+| State | Shared JSON store, managed state, extensions, jobs, persistence | [context.md](../guides/context.md) |
+| Errors and lifecycle | Catchers, startup/shutdown hooks, named fairings, startup sentinels, TOML config, `VEIN_*` env | [errors-lifecycle-config.md](../guides/errors-lifecycle-config.md) |
+| Serving | `run*`, TLS, Unix sockets, HTTP/2, `Engine.share`, `ServerConfig`, shutdown | [serving.md](../guides/serving.md) |
+| Streaming | Chunked responses, SSE with replay, WebSockets, reverse proxy | [streaming.md](../guides/streaming.md) |
+| Renderers | JSON variants, HTML, XML, YAML, TOML, CSV, MessagePack, templates | [templates-and-renderers.md](../guides/templates-and-renderers.md) |
+| Sessions and cookies | Signed, encrypted and key-ring cookies, server-side sessions | [cookies-and-sessions.md](../guides/cookies-and-sessions.md) |
+| Testing | In-memory requests and live loopback test helpers | [testing.md](../guides/testing.md) |
 
 ## Common tasks
 
@@ -185,7 +185,7 @@ fn upload(mut c: vein.Context) {
 ```
 
 For larger or multi-file uploads, `c.save_uploads(config)` streams parts to a directory in
-chunks. See [uploads-and-files.md](uploads-and-files.md).
+chunks. See [uploads-and-files.md](../guides/uploads-and-files.md).
 
 ### Server-sent events and WebSockets
 
@@ -206,7 +206,7 @@ provide {
 
 Publish to SSE from anywhere with `vein.publish(topic, event, data)`. Inside a WebSocket
 handler, check `ws.kind()` for `.Open`, `.Text`, `.Binary` or `.Close`. See
-[streaming.md](streaming.md).
+[streaming.md](../guides/streaming.md).
 
 ### Graceful shutdown and tick hooks
 
@@ -246,7 +246,7 @@ test "ping" {
 
 For SSE, WebSockets, chunked bodies or anything that needs real sockets, use the live testkit:
 `vein.live_serve`, `vein.live_serve_exchange`, `vein.live_get`, `vein.sse_open`, `vein.ws_dial`.
-See [testing.md](testing.md) and `server/testkit.blood`.
+See [testing.md](../guides/testing.md) and `server/testkit.blood`.
 
 ## Gotchas
 
@@ -269,7 +269,7 @@ See [testing.md](testing.md) and `server/testkit.blood`.
   `ipv4`/`ipv6`/`ip`, `cidrv4`/`cidrv6`/`cidr`, `mac`, `base64`/`base64url`, `hex`, `e164`,
   `iso_date`/`iso_time`/`iso_datetime`, `credit_card`, `iban`, `jwt`, `hash`, `uppercase`,
   `lowercase`), numeric `multiple_of` and sign rules, collection `unique`, and `custom` for a
-  newtype implementing `vein.FieldRule`. See [binding.md](binding.md).
+  newtype implementing `vein.FieldRule`. See [binding.md](../guides/binding.md).
 - **`@derive(vein.Form)` nested structs need `@vein.Form(nested)`** (or `flat`). Other
   struct-typed fields are treated as scalar `FormValue` types. `@vein.Form(name: "...")` renames
   a field and `@vein.Form(skip)` skips a defaulted field. On the struct header,

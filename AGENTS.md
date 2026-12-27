@@ -2,7 +2,7 @@
 
 This repository is the Vein web framework for Blood. Before editing, read:
 
-1. `docs/llm-guide.md` for the mental model and gotchas.
+1. `docs/reference/llm-guide.md` for the mental model and gotchas.
 2. `docs/skills/SKILL.md` for the short rules and API map.
 
 Many features that look missing are blocked by Blood or `pkg/http` rather than by Vein itself.

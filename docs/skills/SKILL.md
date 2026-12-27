@@ -156,4 +156,4 @@ For SSE, WebSockets, chunked responses or real sockets, use the live testkit (`v
 - `references/quick-reference.md`: fuller API list for routing, binding, extractors,
   middleware, cookies/sessions, templates, streaming and serving.
 - `references/troubleshooting.md`: common Blood and Vein compile/runtime errors and fixes.
-- Full guides live in [`docs/`](../README.md) (start at [`llm-guide.md`](../llm-guide.md)).
+- Full guides live in [`docs/`](../README.md) (start at [`llm-guide.md`](../reference/llm-guide.md)).

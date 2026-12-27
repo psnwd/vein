@@ -2,12 +2,12 @@
 
 If you are new to Vein, read [Getting started](getting-started.md) first. Then open whichever
 guide matches what you are building. The [main README](../README.md) has the short tour, and
-[Cookbook](cookbook.md) has small recipes you can copy.
+[Cookbook](guides/cookbook.md) has small recipes you can copy.
 
 ## Using Vein with an AI assistant
 
 If an AI assistant or coding agent is writing Vein code, point it at
-[LLM guide](llm-guide.md) first. It covers the mental model, common tasks, gotchas and where to
+[LLM guide](reference/llm-guide.md) first. It covers the mental model, common tasks, gotchas and where to
 find things in the source. The short versions are:
 
 - [`skills/SKILL.md`](skills/SKILL.md): an installable agent skill with the rules
@@ -21,50 +21,61 @@ find things in the source. The short versions are:
 
 ## Guides
 
+### Start here
+
 1. [Getting started](getting-started.md): project layout, dependency setup, capabilities and
    grants, first server.
-2. [Routing](routing.md): methods, `:params` and `*wildcards`, typed and regex constraints,
+2. [Routing](guides/routing.md): methods, `:params` and `*wildcards`, typed and regex constraints,
    groups, host-scoped routes, named routes and URL building, mounting sub-engines.
-3. [Context, state and binding basics](context.md): request accessors, response helpers,
+3. [Context, state and binding basics](guides/context.md): request accessors, response helpers,
    middleware flow, per-request keys, shared store, typed managed state and extensions.
-4. [Request binding](binding.md): content-type binding for JSON, form, multipart, XML, YAML,
+4. [Request binding](guides/binding.md): content-type binding for JSON, form, multipart, XML, YAML,
    TOML, MessagePack, BSON, protobuf, plain text and NDJSON, plus `@derive(vein.Form)` extras
    and `@derive(vein.Validate)` rules.
-5. [Extractors, rejections and content negotiation](extractors.md): `FromRequestParts` and
+5. [Extractors, rejections and content negotiation](guides/extractors.md): `FromRequestParts` and
    `FromRequest`, built-in wrappers (`Json`, `JsonLines`, `Query`, `FormBody`, `Uri`, `Headers`,
    `MappedForm`, `Validated`, `BearerToken`, `BasicCredentials`, typed header guards),
    `Option` / `Either` / tuple / `WithRejection` composition, metadata guards, `CookieJar`,
    `Rejection`, and `Accept` negotiation.
-6. [Error catchers, lifecycle hooks and config files](errors-lifecycle-config.md): status and
+6. [Error catchers, lifecycle hooks and config files](guides/errors-lifecycle-config.md): status and
    default catchers, `on_startup` / `on_shutdown`, named fairings, TOML config with profiles,
    `VEIN_*` env overlays, and the `Lifecycle` handle.
-7. [Uploads and file responses](uploads-and-files.md): `FormPart`, multipart fields and files,
+
+### Features
+
+7. [Uploads and file responses](guides/uploads-and-files.md): `FormPart`, multipart fields and files,
    `save_uploaded_file`, chunked `save_uploads`, `TempFile`, `c.file`, and attachments.
-8. [Cookies and sessions](cookies-and-sessions.md): cookie attributes, signed cookies, key
+8. [Cookies and sessions](guides/cookies-and-sessions.md): cookie attributes, signed cookies, key
    rings, encrypted cookies, flash messages, `Engine.sessions`, and session helpers.
-9. [Templates and structured renderers](templates-and-renderers.md): template syntax with
+9. [Templates and structured renderers](guides/templates-and-renderers.md): template syntax with
    layouts, partials, loops, conditionals and escaping, loading or reloading templates from
    disk, and XML/YAML/TOML/CSV/MessagePack/protobuf/BSON renderers.
-10. [Middleware](middleware.md): the built-in stack (logger, structured logger, Basic and
+10. [Middleware](guides/middleware.md): the built-in stack (logger, structured logger, Basic and
     multi-account auth, API keys, JWT, CORS, gzip, limits, rate limit, CSRF, trusted proxies,
     request IDs, secure headers, metrics, tracing) and how to write your own.
-11. [Serving, configuration and shutdown](serving.md): `run*`, `run_on_signals*`, `ServerConfig`
+
+### Serving and testing
+
+11. [Serving, configuration and shutdown](guides/serving.md): `run*`, `run_on_signals*`, `ServerConfig`
     fields, graceful drain, `Shutdown` handles, `Context.request_shutdown`, and TLS, Unix socket
     and HTTP/2 transport variants.
-12. [Streaming, SSE, WebSockets and proxying](streaming.md): `VeinExchange`, chunked and lazily
+12. [Streaming, SSE, WebSockets and proxying](guides/streaming.md): `VeinExchange`, chunked and lazily
     produced responses, SSE publish/subscribe with replay and heartbeats, WebSocket routes and
     framing, reverse proxy piping, and Exchange route tests.
-13. [Testing](testing.md): in-memory helpers (`vein.get`, `request`, `post_json`, ...),
+13. [Testing](guides/testing.md): in-memory helpers (`vein.get`, `request`, `post_json`, ...),
     Exchange helpers (`xget`, `xrequest`), and the live server testkit (`live_serve`,
     `live_serve_exchange`, `live_serve_h2`, raw HTTP, SSE and WebSocket clients).
-14. [Examples](examples.md): the runnable programs in [`examples/`](../examples/README.md) and
-    the micro-benchmarks in `bench/`.
-15. [Cookbook](cookbook.md): short recipes for JSON APIs with validation and state, auth, cookie
+14. [Cookbook](guides/cookbook.md): short recipes for JSON APIs with validation and state, auth, cookie
     sessions, uploads and downloads, streaming, static files and templates, shutdown and tuning,
     HTTPS, and testing handlers.
-16. [Brand and logo](brand.md): master SVGs and PNGs, palette, clear space, favicons and app
+
+### Reference
+
+15. [Examples](reference/examples.md): the runnable programs in [`examples/`](../examples/README.md) and
+    the micro-benchmarks in `bench/`.
+16. [Brand and logo](reference/brand.md): master SVGs and PNGs, palette, clear space, favicons and app
     icons.
-17. [LLM guide](llm-guide.md): practical guide for AI assistants, with recipes, gotchas and a
+17. [LLM guide](reference/llm-guide.md): practical guide for AI assistants, with recipes, gotchas and a
     source file map.
 
 ## Runnable examples

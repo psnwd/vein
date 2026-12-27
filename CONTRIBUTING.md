@@ -50,7 +50,7 @@ blood bench -k context
 - Preserve ownership and alias rules rather than working around them.
 - Add or update tests for behaviour changes, including in-memory tests where
   possible.
-- Update the matching guide in `docs/` and `llms.txt`/`docs/llm-guide.md` when
+- Update the matching guide in `docs/` and `llms.txt`/`docs/reference/llm-guide.md` when
   public APIs or behaviour change.
 - Keep examples in `examples/` runnable and tested.
 
