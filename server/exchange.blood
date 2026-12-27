@@ -499,6 +499,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
             max_message,
             deflate,
             hub_id: hub_id,
+            created_ms: now_ms,
             ping_interval_ms: engine.ws_ping_interval_ms,
             pong_timeout_ms: engine.ws_pong_timeout_ms,
             close_timeout_ms: engine.ws_close_timeout_ms,

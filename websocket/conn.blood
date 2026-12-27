@@ -81,6 +81,8 @@ pub struct WsJob {
     pub deflate: bool = false,
     /// Mirror Hub connection id for route Hub features (`0` in legacy driver unit tests).
     pub hub_id: u64 = 0u64,
+    /// Creation timestamp (ms) used to schedule the first heartbeat ping (`0` in unit tests).
+    pub created_ms: u64 = 0u64,
     /// Connection engine settings for this session (`Engine.set_websocket_*`).
     pub ping_interval_ms: u64 = 0u64,
     pub pong_timeout_ms: u64 = 0u64,

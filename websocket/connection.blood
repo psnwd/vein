@@ -317,6 +317,11 @@ pub fn Connection.close(mut c: Connection, code: u16, reason: str, now_ms: u64) 
     .Enqueued
 }
 
+/// True when at least `dur_ms` has elapsed between `since_ms` and `now_ms` (clock-skew safe).
+priv fn elapsed_at_least(now_ms: u64, since_ms: u64, dur_ms: u64) -> bool {
+    now_ms >= since_ms && now_ms - since_ms >= dur_ms
+}
+
 /// Drives heartbeat, idle/lifetime and close-handshake deadlines. Call from the connection loop
 /// even when application workers are busy.
 pub fn Connection.tick(mut c: Connection, now_ms: u64) -> Vec<ConnEvent> {
@@ -330,12 +335,12 @@ pub fn Connection.tick(mut c: Connection, now_ms: u64) -> Vec<ConnEvent> {
         }
         return events
     }
-    if c.config.idle_timeout_ms > 0u64 && now_ms - c.last_rx_ms >= c.config.idle_timeout_ms {
+    if c.config.idle_timeout_ms > 0u64 && elapsed_at_least(now_ms, c.last_rx_ms, c.config.idle_timeout_ms) {
         let ev: ConnEvent = start_close(mut c, 1001u16, .IdleTimeout, "idle timeout", now_ms, false)
         events.push(move ev)
         return events
     }
-    if c.config.max_lifetime_ms > 0u64 && now_ms - c.opened_ms >= c.config.max_lifetime_ms {
+    if c.config.max_lifetime_ms > 0u64 && elapsed_at_least(now_ms, c.opened_ms, c.config.max_lifetime_ms) {
         let ev: ConnEvent = start_close(mut c, 1001u16, .MaxLifetime, "max lifetime", now_ms, false)
         events.push(move ev)
         return events
@@ -347,7 +352,7 @@ pub fn Connection.tick(mut c: Connection, now_ms: u64) -> Vec<ConnEvent> {
     }
     // Do not stack another periodic ping while an earlier ping is still awaiting its pong.
     if c.config.ping_interval_ms > 0u64 && c.pong_deadline_ms == 0u64
-        && now_ms - c.last_ping_ms >= c.config.ping_interval_ms {
+        && elapsed_at_least(now_ms, c.last_ping_ms, c.config.ping_interval_ms) {
         let counter: str = "vein.ws:"
         counter.push_u64(c.pings_sent + 1u64)
         let frame: Vec<u8> = encode_control_frame(.Ping, std.bytes.of_str(counter))

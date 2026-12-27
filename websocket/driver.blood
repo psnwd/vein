@@ -46,7 +46,7 @@ priv fn ws_live_start(move job: WsJob) -> Option<WsLive> needs { std.sys.Net } {
         max_queue_bytes: job.max_queue_bytes,
         backpressure: job.backpressure,
     }
-    let conn: vein.ws.Connection = vein.ws.Connection.new(job.key, cfg, 0u64)
+    let conn: vein.ws.Connection = vein.ws.Connection.new(job.key, cfg, job.created_ms)
     .Some(WsLive {
         key: job.key,
         fd_raw: job.fd_raw,
