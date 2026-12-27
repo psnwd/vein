@@ -11,6 +11,10 @@ version heading before tagging a release.
 
 ## [Unreleased]
 
+### Changed
+
+- Updated Blood dependencies and toolchain to 0.0.25.
+
 ## [0.1.100] - 2026-12-27
 
 ### Added

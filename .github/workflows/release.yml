@@ -22,9 +22,9 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
       - name: Set up Blood
-        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.24
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
         with:
-          version: "0.0.24"
+          version: "0.0.25"
       - name: Fetch locked packages
         run: blood pkg fetch
       - name: Extract release notes from CHANGELOG.md

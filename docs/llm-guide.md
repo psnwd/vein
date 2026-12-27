@@ -48,7 +48,7 @@ Things worth knowing before you write code:
   converters and nested structs. `@derive(vein.Validate)` adds validation rules.
 - Engine state is JSON. Use `c.store_set` / `c.store_get` for the shared store,
   `e.manage` / `c.managed` for typed values, and `c.set` / `c.get` for per-request keys.
-- There is no `async`/`await` in Blood 0.0.24, and stored handlers cannot declare `needs`. Keep
+- There is no `async`/`await` in Blood 0.0.25, and stored handlers cannot declare `needs`. Keep
   handlers synchronous and in-memory. Work that needs host services belongs in `main`, a
   middleware layer configured at startup, a tick hook, or a `fork` task in `main`.
 - Serving ends gracefully on `c.request_shutdown()`, a `Shutdown` handle, a tick hook returning
