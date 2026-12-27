@@ -121,9 +121,10 @@ The feature is split by responsibility instead of embedding browser assets in th
 | `server/api_docs_assets.blood` | Generated Blood module with the embedded asset bodies |
 
 Assets are authored as ordinary CSS, JavaScript and SVG files under `assets/api-docs/` so they
-can be linted, diffed and updated normally. `python tools/embed_assets.py` generates
-`server/api_docs_assets.blood` (CI runs `python tools/embed_assets.py --check` to prevent
-drift). At runtime `Engine.embedded_asset` serves the snapshotted content in memory with
+can be linted, diffed and updated normally. From the `vein` package root,
+`blood run tools/embed_assets.blood` generates `server/api_docs_assets.blood` (CI runs
+`blood run tools/embed_assets.blood -- --check` to prevent drift). At runtime
+`Engine.embedded_asset` serves the snapshotted content in memory with
 `Content-Type`, `Cache-Control` and security headers, so published packages never read the
 filesystem or fetch external resources.
 
@@ -142,8 +143,8 @@ built-in pages or custom in-memory assets; `EmbeddedAsset` supports `content_typ
 - The page never calls your API endpoints; samples are copied by the user. Placeholders such as
   `<token>` and `<apiKey>` are not real credentials.
 - Built-in assets live in `assets/api-docs/` and are embedded into
-  `server/api_docs_assets.blood` with `python tools/embed_assets.py`; the package never reads
-  asset files from disk at runtime. `Engine.embedded_asset` serves any `EmbeddedAsset` with its
+  `server/api_docs_assets.blood` with `blood run tools/embed_assets.blood`; the package never
+  reads asset files from disk at runtime. `Engine.embedded_asset` serves any `EmbeddedAsset` with its
   configured `content_type`, `body` and `cache_control`.
 - Docs routes are ordinary Vein routes. If your API reference should be private, register auth
   middleware before enabling the docs (middleware applies to later routes) or only call
