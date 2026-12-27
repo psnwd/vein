@@ -252,11 +252,24 @@ pub fn WsConn.close_reason(ws: WsConn) -> str {
     ws.close_reason.clone()
 }
 
+/// Reserved Hub topic prefix mirroring legacy `WsConn.subscribe` subscriptions so broadcasts
+/// queued in the shared engine store reach sessions on every shard of a threaded server.
+priv const WS_LEGACY_TOPIC_PREFIX: str = "__vein_legacy_ws__/";
+
+/// Hub mirror topic for a legacy `WsConn.subscribe` topic.
+priv fn ws_legacy_hub_topic(topic: str) -> str {
+    "$WS_LEGACY_TOPIC_PREFIX$topic"
+}
+
 /// Subscribes this session to broadcast `topic`: messages queued with `Context.ws_broadcast` or
 /// `WsConn.broadcast` for that topic are sent to this connection as text frames.
 pub fn WsConn.subscribe(mut ws: WsConn, topic: str) {
     if topic.len() == 0u64 { return }
     if !ws.subscriptions.contains(topic) { ws.subscriptions.push(topic.clone()) }
+    match ws.hub_state {
+        .Some(state) => { let _ = vein.ws.hub_view_subscribe(state, ws.hub_id, ws_legacy_hub_topic(topic)) },
+        .None => {},
+    }
 }
 
 /// Removes a subscription added with `WsConn.subscribe`.
@@ -266,6 +279,10 @@ pub fn WsConn.unsubscribe(mut ws: WsConn, topic: str) {
         if t != topic { kept.push(t.clone()) }
     }
     ws.subscriptions = move kept
+    match ws.hub_state {
+        .Some(state) => { let _ = vein.ws.hub_view_unsubscribe(state, ws.hub_id, ws_legacy_hub_topic(topic)) },
+        .None => {},
+    }
 }
 
 /// Topics this session is currently subscribed to.

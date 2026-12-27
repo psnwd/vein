@@ -178,6 +178,10 @@ pub struct Engine {
     priv fairings: Vec<Fairing>,
     /// Startup sentinel checks registered with `Engine.sentinel`.
     priv sentinels: Vec<(str, fn() -> Option<str>)>,
+    /// Whether the serving layer runs startup/shutdown hooks and store load/flush. True for
+    /// ordinary engines and `Engine.share` handles; false for per-shard handles built by the
+    /// multi-threaded Exchange server, which runs lifecycle work once on its supervisor.
+    priv lifecycle: bool = true,
 }
 
 /// Creates an engine with no middleware.
@@ -301,6 +305,7 @@ pub fn Engine.share(e: Engine) -> Engine {
         cron_jobs: e.cron_jobs.clone(),
         fairings: e.fairings.clone(),
         sentinels: e.sentinels.clone(),
+        lifecycle: e.lifecycle,
     }
 }
 
@@ -401,6 +406,50 @@ pub fn Engine.websocket_protocol_named(mut e: Engine, name: str, path: str, prot
     if n > 0u64 {
         e.route_table[n - 1u64].name = name.clone()
     }
+}
+
+/// Snapshot of an Engine's WebSocket server tuning (`Engine.websocket_config` /
+/// `Engine.set_websocket_config`). Useful for carrying the producer's WebSocket settings into
+/// the builder closure of `vein.run_exchange_threads*`.
+@derive(Copy, std.Eq, std.Show)
+pub struct WebSocketConfig {
+    pub max_message: u64 = 1_048_576u64,
+    pub ping_interval_ms: u64 = 0u64,
+    pub pong_timeout_ms: u64 = 10_000u64,
+    pub close_timeout_ms: u64 = 5_000u64,
+    pub idle_timeout_ms: u64 = 0u64,
+    pub max_lifetime_ms: u64 = 0u64,
+    pub queue_messages: u64 = 256u64,
+    pub queue_bytes: u64 = 1_048_576u64,
+    pub backpressure: vein.ws.BackpressurePolicy = .DisconnectSlowClient,
+}
+
+/// Returns this Engine's WebSocket server tuning.
+pub fn Engine.websocket_config(e: Engine) -> WebSocketConfig {
+    WebSocketConfig {
+        max_message: e.ws_max_message,
+        ping_interval_ms: e.ws_ping_interval_ms,
+        pong_timeout_ms: e.ws_pong_timeout_ms,
+        close_timeout_ms: e.ws_close_timeout_ms,
+        idle_timeout_ms: e.ws_idle_timeout_ms,
+        max_lifetime_ms: e.ws_max_lifetime_ms,
+        queue_messages: e.ws_queue_messages,
+        queue_bytes: e.ws_queue_bytes,
+        backpressure: e.ws_backpressure,
+    }
+}
+
+/// Applies a WebSocket tuning snapshot to this Engine.
+pub fn Engine.set_websocket_config(mut e: Engine, cfg: WebSocketConfig) {
+    e.ws_max_message = cfg.max_message
+    e.ws_ping_interval_ms = cfg.ping_interval_ms
+    e.ws_pong_timeout_ms = cfg.pong_timeout_ms
+    e.ws_close_timeout_ms = cfg.close_timeout_ms
+    e.ws_idle_timeout_ms = cfg.idle_timeout_ms
+    e.ws_max_lifetime_ms = cfg.max_lifetime_ms
+    e.ws_queue_messages = cfg.queue_messages
+    e.ws_queue_bytes = cfg.queue_bytes
+    e.ws_backpressure = cfg.backpressure
 }
 
 /// Sets the largest WebSocket message (frame payload) accepted by `Engine.websocket` sessions;

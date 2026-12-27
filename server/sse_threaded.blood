@@ -1,0 +1,394 @@
+/// Multi-reactor Server-Sent Events hub (`vein.SseHubThreaded`).
+///
+/// `pkg/http`'s `http.SseHub.Memory` owns connections from one `Reactor` at a time
+/// (`claim_reactor` fails closed for a second reactor). This layer implements the same
+/// `http.SseHub` service for `Engine.run_exchange_threads*`: every shard claims the hub for its
+/// own reactor, each connection is tagged by the owning shard's OS thread id, publications
+/// fan out into per-owner pending queues, and `drain_pending()` returns only the calling shard's
+/// deliveries while waking the owner reactors that received frames.
+///
+/// Single-reactor servers and in-memory Exchange tests can use this layer too; a single owner
+/// behaves like `http.SseHub.Memory` (same queue caps, subscription limits and drain semantics).
+namespace vein
+
+/// Composite key for a connection owned by one shard thread (`owner` = `std.perf.thread_id()`).
+@derive(std.Eq, std.Hash, std.Copy, std.Show)
+priv struct SseSlotKey {
+    priv owner: u64,
+    priv raw: u64,
+}
+
+/// One subscriber entry in a topic list.
+@derive(std.Eq, std.Copy, std.Show)
+priv struct SseTarget {
+    priv owner: u64,
+    priv conn: http.ConnId,
+}
+
+/// One reactor's wake handle keyed by its shard thread id (linear because of `OffloadWake`).
+priv struct SseWake {
+    priv owner: u64,
+    priv wake: http.OffloadWake,
+}
+
+/// State guarded by one mutex inside `SseHubThreaded`.
+priv struct ThreadedSseState {
+    priv max_pending: u64,
+    priv max_topics: u64,
+    priv max_topics_per_conn: u64,
+    /// Reactor wake handles owned by shard threads.
+    priv wakes: Vec<SseWake>,
+    /// Topic -> subscribers across every shard.
+    priv topics: Map<str, Vec<SseTarget>>,
+    /// `(owner, conn)` -> subscribed topics.
+    priv conn_topics: Map<SseSlotKey, Vec<str>>,
+    /// `(owner, conn)` -> queued undrained frame count.
+    priv queued_counts: Map<SseSlotKey, u64>,
+    /// Owner thread id -> FIFO pending deliveries for that owner's reactor.
+    priv pending_by_owner: Map<u64, Vec<http.SseDelivery>>,
+}
+
+priv fn threaded_sse_state_new(config: http.SseHubConfig) -> ThreadedSseState {
+    let max_pending: u64 = if config.max_pending_per_conn == 0u64 { http.DEFAULT_SSE_HUB_MAX_PENDING } else { config.max_pending_per_conn }
+    let max_topics: u64 = if config.max_topics == 0u64 { http.DEFAULT_SSE_HUB_MAX_TOPICS } else { config.max_topics }
+    let max_topics_per_conn: u64 = if config.max_topics_per_conn == 0u64 { http.DEFAULT_SSE_HUB_MAX_TOPICS_PER_CONN } else { config.max_topics_per_conn }
+    ThreadedSseState {
+        max_pending,
+        max_topics,
+        max_topics_per_conn,
+        wakes: Vec.new_linear<SseWake>(),
+        topics: Map.new(),
+        conn_topics: Map.new(),
+        queued_counts: Map.new(),
+        pending_by_owner: Map.new(),
+    }
+}
+
+priv fn threaded_sse_mutex_new(config: http.SseHubConfig) -> std.sync.Mutex<ThreadedSseState> {
+    std.sync.Mutex.new(threaded_sse_state_new(config))
+}
+
+/// Swaps out the wake handle registered for `owner` (zero or one entry) for release outside the mutex.
+priv fn threaded_sse_take_wake(mut st: ThreadedSseState, owner: u64) -> Vec<http.OffloadWake> {
+    let old = std.mem.replace<Vec<SseWake>>(mut st.wakes, Vec.new_linear<SseWake>())
+    let removed: Vec<http.OffloadWake> = Vec.new_linear<http.OffloadWake>()
+    for entry in move old {
+        let SseWake { owner: entry_owner, wake } = move entry
+        if entry_owner == owner {
+            removed.push_linear(move wake)
+        } else {
+            st.wakes.push_linear(SseWake { owner: entry_owner, wake: move wake })
+        }
+    }
+    move removed
+}
+
+priv fn threaded_sse_release_wakes(move wakes: Vec<http.OffloadWake>) {
+    for w in move wakes {
+        w.release()
+    }
+}
+
+/// Shares the wake handle registered for `owner`, if any.
+priv fn threaded_sse_share_wake(st: ThreadedSseState, owner: u64) -> Option<http.OffloadWake> {
+    let entries: [SseWake] = st.wakes.view_linear()
+    for i in 0..entries.len() {
+        if entries[i].owner == owner {
+            return .Some(entries[i].wake.share())
+        }
+    }
+    .None
+}
+
+priv fn threaded_sse_close(move state: std.sync.Mutex<ThreadedSseState>) {
+    let ThreadedSseState { wakes, .. } = std.sync.Mutex.into_inner<ThreadedSseState>(move state)
+    for entry in move wakes {
+        let SseWake { owner: _, wake } = move entry
+        wake.release()
+    }
+}
+
+/// Removes `(owner, raw)` from `topic`'s subscriber list, dropping the topic when it becomes empty.
+priv fn threaded_sse_drop_target(mut st: ThreadedSseState, owner: u64, raw: u64, topic: str) {
+    let removed_opt: Option<Vec<SseTarget>> = st.topics.remove(topic)
+    let .Some(list) = removed_opt else { return }
+    let total: u64 = list.len()
+    let kept: Vec<SseTarget> = Vec.with_capacity(total)
+    for target in move list {
+        if !(target.owner == owner && target.conn.raw() == raw) {
+            kept.push(target)
+        }
+    }
+    if kept.len() > 0u64 {
+        let _ = st.topics.put(topic.clone(), move kept)
+    }
+}
+
+priv fn threaded_sse_subscribe(state: std.sync.Mutex<ThreadedSseState>, conn: http.ConnId, topic: str) -> bool {
+    let owner: u64 = std.perf.thread_id()
+    std.sync.Mutex.with<ThreadedSseState, bool>(state, |mut st: ThreadedSseState| -> bool {
+        let key: SseSlotKey = SseSlotKey { owner, raw: conn.raw() }
+        let existing: Vec<str> = match st.conn_topics.get_view(key) {
+            .Some(list) => list.to_owned(),
+            .None => [],
+        }
+        if existing.contains(topic) {
+            return true
+        }
+        if existing.len() >= st.max_topics_per_conn {
+            return false
+        }
+        if !st.topics.contains(topic) && st.topics.len() >= st.max_topics {
+            return false
+        }
+        let tlist: Vec<str> = match st.conn_topics.remove(key) {
+            .Some(list) => list,
+            .None => Vec.new(),
+        }
+        tlist.push(topic.clone())
+        let _ = st.conn_topics.put(key, move tlist)
+        let targets: Vec<SseTarget> = match st.topics.remove(topic) {
+            .Some(list) => list,
+            .None => Vec.new(),
+        }
+        targets.push(SseTarget { owner, conn })
+        let _ = st.topics.put(topic.clone(), move targets)
+        true
+    })
+}
+
+priv fn threaded_sse_unsubscribe(state: std.sync.Mutex<ThreadedSseState>, conn: http.ConnId, topic: str) {
+    let owner: u64 = std.perf.thread_id()
+    std.sync.Mutex.with<ThreadedSseState, ()>(state, |mut st: ThreadedSseState| -> () {
+        let key: SseSlotKey = SseSlotKey { owner, raw: conn.raw() }
+        let list_opt: Option<Vec<str>> = st.conn_topics.remove(key)
+        let .Some(list) = list_opt else { return }
+        let total: u64 = list.len()
+        let kept: Vec<str> = Vec.with_capacity(if total > 0u64 { total - 1u64 } else { 0u64 })
+        let found: bool = false
+        for t in move list {
+            if t == topic {
+                found = true
+            } else {
+                kept.push(move t)
+            }
+        }
+        if kept.len() > 0u64 {
+            let _ = st.conn_topics.put(key, move kept)
+        }
+        if found {
+            threaded_sse_drop_target(mut st, owner, conn.raw(), topic)
+        }
+    })
+}
+
+priv fn threaded_sse_unsubscribe_all(state: std.sync.Mutex<ThreadedSseState>, conn: http.ConnId) {
+    let owner: u64 = std.perf.thread_id()
+    std.sync.Mutex.with<ThreadedSseState, ()>(state, |mut st: ThreadedSseState| -> () {
+        let key: SseSlotKey = SseSlotKey { owner, raw: conn.raw() }
+        let list_opt: Option<Vec<str>> = st.conn_topics.remove(key)
+        match list_opt {
+            .Some(list) => {
+                for topic in move list {
+                    threaded_sse_drop_target(mut st, owner, conn.raw(), topic)
+                }
+            },
+            .None => {},
+        }
+        let _ = st.queued_counts.remove(key)
+        let pending_opt: Option<Vec<http.SseDelivery>> = st.pending_by_owner.remove(owner)
+        match pending_opt {
+            .Some(pending) => {
+                let total: u64 = pending.len()
+                let kept: Vec<http.SseDelivery> = Vec.with_capacity(total)
+                for d in move pending {
+                    if d.conn.raw() != conn.raw() {
+                        kept.push(move d)
+                    }
+                }
+                if kept.len() > 0u64 {
+                    let _ = st.pending_by_owner.put(owner, move kept)
+                }
+            },
+            .None => {},
+        }
+    })
+}
+
+priv fn threaded_sse_publish(state: std.sync.Mutex<ThreadedSseState>, topic: str, frame: http.SseFrame) -> u64 {
+    let pair: (u64, Vec<http.OffloadWake>) =
+        std.sync.Mutex.with<ThreadedSseState, (u64, Vec<http.OffloadWake>)>(state, |mut st: ThreadedSseState| -> (u64, Vec<http.OffloadWake>) {
+            let targets: Vec<SseTarget> = match st.topics.get_view(topic) {
+                .Some(list) => list.to_owned(),
+                .None => [],
+            }
+            let sent: u64 = 0u64
+            let notify_owners: Vec<u64> = []
+            for target in targets {
+                let key: SseSlotKey = SseSlotKey { owner: target.owner, raw: target.conn.raw() }
+                if !st.conn_topics.contains(key) { continue }
+                let cur: u64 = st.queued_counts.get_cloned(key) ?? 0u64
+                if cur >= st.max_pending { continue }
+                let _ = st.queued_counts.put(key, cur + 1u64)
+                let pending: Vec<http.SseDelivery> = match st.pending_by_owner.remove(target.owner) {
+                    .Some(list) => list,
+                    .None => Vec.new(),
+                }
+                pending.push(http.SseDelivery { conn: target.conn, frame: frame.clone() })
+                let _ = st.pending_by_owner.put(target.owner, move pending)
+                sent += 1u64
+                if !notify_owners.contains(target.owner) {
+                    notify_owners.push(target.owner)
+                }
+            }
+            let wakes: Vec<http.OffloadWake> = Vec.new_linear<http.OffloadWake>()
+            for owner in notify_owners {
+                match threaded_sse_share_wake(st, owner) {
+                    .Some(w) => wakes.push_linear(move w),
+                    .None => {},
+                }
+            }
+            (sent, move wakes)
+        })
+    let (sent, wakes) = pair
+    for w in move wakes {
+        w.signal()
+        w.release()
+    }
+    sent
+}
+
+priv fn threaded_sse_push_to(state: std.sync.Mutex<ThreadedSseState>, conn: http.ConnId, frame: http.SseFrame) -> bool {
+    let owner: u64 = std.perf.thread_id()
+    let pair: (bool, Option<http.OffloadWake>) =
+        std.sync.Mutex.with<ThreadedSseState, (bool, Option<http.OffloadWake>)>(state, |mut st: ThreadedSseState| -> (bool, Option<http.OffloadWake>) {
+            let key: SseSlotKey = SseSlotKey { owner, raw: conn.raw() }
+            let cur: u64 = st.queued_counts.get_cloned(key) ?? 0u64
+            if cur >= st.max_pending {
+                return (false, Option.None)
+            }
+            let _ = st.queued_counts.put(key, cur + 1u64)
+            let pending: Vec<http.SseDelivery> = match st.pending_by_owner.remove(owner) {
+                .Some(list) => list,
+                .None => Vec.new(),
+            }
+            pending.push(http.SseDelivery { conn, frame: frame.clone() })
+            let _ = st.pending_by_owner.put(owner, move pending)
+            let wake_opt: Option<http.OffloadWake> = threaded_sse_share_wake(st, owner)
+            (true, move wake_opt)
+        })
+    let (ok, wake_opt) = pair
+    match wake_opt {
+        .Some(w) => {
+            w.signal()
+            w.release()
+        },
+        .None => {},
+    }
+    ok
+}
+
+priv fn threaded_sse_drain_pending(state: std.sync.Mutex<ThreadedSseState>) -> Vec<http.SseDelivery> {
+    let owner: u64 = std.perf.thread_id()
+    std.sync.Mutex.with<ThreadedSseState, Vec<http.SseDelivery>>(state, |mut st: ThreadedSseState| -> Vec<http.SseDelivery> {
+        let out: Vec<http.SseDelivery> = match st.pending_by_owner.remove(owner) {
+            .Some(list) => list,
+            .None => [],
+        }
+        let keys: Vec<SseSlotKey> = st.queued_counts.keys()
+        for key in keys {
+            if key.owner == owner {
+                let _ = st.queued_counts.remove(key)
+            }
+        }
+        out
+    })
+}
+
+priv fn threaded_sse_subscriber_count(state: std.sync.Mutex<ThreadedSseState>, topic: str) -> u64 {
+    std.sync.Mutex.with<ThreadedSseState, u64>(state, |mut st: ThreadedSseState| -> u64 {
+        match st.topics.get_view(topic) {
+            .Some(list) => list.len(),
+            .None => 0u64,
+        }
+    })
+}
+
+priv fn threaded_sse_claim_reactor(state: std.sync.Mutex<ThreadedSseState>, reactor_id: u64, move wake: http.OffloadWake) -> bool {
+    let incoming: http.OffloadWake = move wake
+    if reactor_id == 0u64 {
+        incoming.release()
+        return false
+    }
+    let owner: u64 = std.perf.thread_id()
+    let prev: Vec<http.OffloadWake> =
+        std.sync.Mutex.with<ThreadedSseState, Vec<http.OffloadWake>>(state, |mut st: ThreadedSseState| -> Vec<http.OffloadWake> {
+            if incoming is .None {
+                // Reactor.dispatch_exchange claims with OffloadWake.none on every turn; keep
+                // the wake registered by the shard loop's initial claim.
+                Vec.new_linear<http.OffloadWake>()
+            } else {
+                let old = threaded_sse_take_wake(mut st, owner)
+                let next = std.mem.replace<http.OffloadWake>(mut incoming, http.OffloadWake.none())
+                st.wakes.push_linear(SseWake { owner, wake: move next })
+                old
+            }
+        })
+    threaded_sse_release_wakes(move prev)
+    incoming.release()
+    true
+}
+
+priv fn threaded_sse_release_reactor(state: std.sync.Mutex<ThreadedSseState>, reactor_id: u64) {
+    let _ = reactor_id
+    let owner: u64 = std.perf.thread_id()
+    let prev: Vec<http.OffloadWake> =
+        std.sync.Mutex.with<ThreadedSseState, Vec<http.OffloadWake>>(state, |mut st: ThreadedSseState| -> Vec<http.OffloadWake> {
+            let old = threaded_sse_take_wake(mut st, owner)
+            let conns: Vec<SseSlotKey> = st.conn_topics.keys()
+            for key in conns {
+                if key.owner != owner { continue }
+                let list_opt: Option<Vec<str>> = st.conn_topics.remove(key)
+                match list_opt {
+                    .Some(list) => {
+                        for topic in move list {
+                            threaded_sse_drop_target(mut st, owner, key.raw, topic)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            let qkeys: Vec<SseSlotKey> = st.queued_counts.keys()
+            for key in qkeys {
+                if key.owner == owner {
+                    let _ = st.queued_counts.remove(key)
+                }
+            }
+            let pending_opt: Option<Vec<http.SseDelivery>> = st.pending_by_owner.remove(owner)
+            match pending_opt {
+                .Some(_) => {},
+                .None => {},
+            }
+            old
+        })
+    threaded_sse_release_wakes(move prev)
+}
+
+/// Multi-reactor replacement for `http.SseHub.Memory`: provide it around
+/// `Engine.run_exchange_threads*` (or any `run_exchange*`) to publish SSE events across every
+/// shard with `vein.publish`, `Context.publish_event`, `CronTask.publish_event` and event replay.
+pub layer SseHubThreaded(config: http.SseHubConfig): http.SseHub {
+    let state: std.sync.Mutex<ThreadedSseState> = threaded_sse_mutex_new(config)
+    defer threaded_sse_close(move state)
+
+    fn is_active() -> bool { true }
+    fn subscribe(conn: http.ConnId, topic: str) -> bool { threaded_sse_subscribe(state, conn, topic) }
+    fn unsubscribe(conn: http.ConnId, topic: str) { threaded_sse_unsubscribe(state, conn, topic) }
+    fn unsubscribe_all(conn: http.ConnId) { threaded_sse_unsubscribe_all(state, conn) }
+    fn publish(topic: str, frame: http.SseFrame) -> u64 { threaded_sse_publish(state, topic, frame) }
+    fn push_to(conn: http.ConnId, frame: http.SseFrame) -> bool { threaded_sse_push_to(state, conn, frame) }
+    fn drain_pending() -> Vec<http.SseDelivery> { threaded_sse_drain_pending(state) }
+    fn subscriber_count(topic: str) -> u64 { threaded_sse_subscriber_count(state, topic) }
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool { threaded_sse_claim_reactor(state, reactor_id, move wake) }
+    fn release_reactor(reactor_id: u64) { threaded_sse_release_reactor(state, reactor_id) }
+}

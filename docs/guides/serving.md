@@ -143,6 +143,125 @@ state with the original. A shutdown request through either handle drains both se
 state written by a handler on one listener is visible to handlers on the other. Each handle is
 linear and must be consumed by its own `run*` call (or `e.close()`).
 
+## Multi-threaded serving (Exchange shards)
+
+`run_exchange_threads*` serves one reactor chain per CPU core in a single process. A single
+shared non-blocking listener is accepted by N independent `VeinExchange` shards scheduled on
+`std.tasks.PoolTasks`; each shard owns its reactor, exchange session, WebSocket poller and, for
+worker variants, its own `http.WorkerPool`. `threads == 0` selects `std.tasks.Tasks.width()`
+(CPU parallelism, capped at 64).
+
+Blood handlers are plain `fn(mut Context)` values and an `Engine` is neither `Portable` nor
+`Shareable`, so a built `Engine` cannot be moved or borrowed into a worker thread. The threaded
+API therefore takes a builder closure `(mut Engine) -> ()` instead of an `Engine` value:
+
+```blood
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        vein.SseHubThreaded(http.SseHubConfig {}),
+    } {
+        let cfg: SiteConfig = load_settings()
+        let ws_cfg: vein.WebSocketConfig = vein.WebSocketConfig { ping_interval_ms: 30_000u64 }
+        let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let res: Result<(), vein.Error> = try vein.run_exchange_threads_on_signals_with(
+            |mut e: vein.Engine| -> () {
+                configure_engine(mut e, cfg.clone())
+                e.get("/healthz", health)
+                e.sse("/events/:room", sse_events)          // needs a multi-reactor SSE hub
+                e.websocket("/ws/:room", ws_chat)
+                e.set_websocket_config(ws_cfg)
+                e.set_server_config(vein.ServerConfig { drain_ms: 5_000u64 })
+                e.set_worker_pool(vein.WorkerPoolConfig {   // worker variants only
+                    workers: 2u64,
+                    max_in_flight: 32u64,
+                })
+            },
+            "0.0.0.0:8080",
+            0u64,                                           // 0 = CPU count
+            |_ms: u64, _jobs: vein.JobQueue| -> http.TickAction {  // optional tick hook
+                let _n: u64 = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+                http.TickAction.Continue
+            },
+        )
+        let _ticks: u64 = std.sync.Atomic.into_inner<u64>(move ticks)
+        match res {
+            .Ok(_) => 0,
+            .Err(err) => { std.sys.Stdio.eprintln("$err"); 1 },
+        }
+    }
+}
+```
+
+Entry points (top-level in `vein`; `Engine` has no threaded method forms):
+
+| Function | Tick hook | Signals | Worker pools |
+|---|---|---|---|
+| `run_exchange_threads(build, addr, threads)` | no | no | no |
+| `run_exchange_threads_with(build, addr, threads, tick)` | yes | no | no |
+| `run_exchange_threads_on_signals(build, addr, threads)` | no | SIGINT/SIGTERM | no |
+| `run_exchange_threads_on_signals_with(build, addr, threads, tick)` | yes | SIGINT/SIGTERM | no |
+| `run_exchange_workers_threads` / `_with` / `_on_signals` / `_on_signals_with` | as above | as above | one `http.WorkerPool` per shard |
+
+They need the Exchange services from `std.sys.Host`, `std.tasks.PoolTasks` (or another
+concurrent `std.tasks.Tasks` layer), an `http.SseHub`, and `http.WorkerHandler` for the worker
+variants. Provide `vein.SseHubThreaded(http.SseHubConfig {})` (from `server/sse_threaded.blood`)
+whenever SSE routes exist. A single-reactor hub such as `http.SseHub.Memory` or
+`http.SseHub.MemoryWithKey` fails closed (`Error.ServeFailed`) for SSE routes on more than one
+shard; `http.SseHub.None` is fine when the app has no SSE routes.
+
+How the builder and shared state work:
+
+- The runner creates one shared state set (state store, shutdown flag, telemetry, cron state
+  and the `vein.ws.Hub`) and calls `build` once on a lifecycle `Engine` in the supervisor
+  (options, sentinels, store load, startup hooks) and once per shard on that shard's task.
+  Register routes, middleware, config, templates, cron jobs and server/WebSocket tuning inside
+  the builder; the same closure body must run identically on every call. Each shard gets its
+  own config map, templates and route table from the builder.
+- Startup hooks, store load/flush and shutdown hooks run once for the server, not once per
+  shard (`VeinExchange` skips them for shard engines). Builder code that mutates the shared
+  store (for example demo seeding) must therefore be idempotent, or run in a startup hook.
+- Captured values are used from the supervisor and shard tasks. Prefer plain `Copy` settings
+  (for example `WebSocketConfig`, `ServerConfig`, `WorkerPoolConfig`, cloned strings) and
+  atomics such as `std.sync.Atomic`; create per-shard resources inside the builder. Avoid
+  capturing linear handles (`Shutdown`, `EventPublisher`, `std.sync.Shared` handles) in the
+  builder or tick closure.
+- `Engine.websocket_config()` / `Engine.set_websocket_config(cfg)` carry a loader Engine's
+  WebSocket tuning (`WebSocketConfig`) into each shard; `Engine.server_config()` /
+  `Engine.worker_pool_config()` expose the other tuning structs.
+- Responses and HTTP state are shard-local except for the shared store: a value written by any
+  handler with `c.store_set` / `Store` helpers is visible to every shard.
+- A `Shutdown` request (from a signal, `Context.request_shutdown()`, the external `Shutdown`
+  handle, or a tick hook returning `http.TickAction.Stop`) drains every shard; the run call
+  returns `Ok(())` after all shards and the ticker have stopped. The tick hook
+  `|ms: u64, jobs: vein.JobQueue| -> http.TickAction` runs once per due interval on the
+  supervisor task, not once per shard, and receives a `JobQueue` handle over the server's shared
+  store (so it can drain `Context.enqueue_job` jobs with `vein.JobQueue.pop`, `retry`, `push`).
+  The `_with` structured signatures declare this `|u64, vein.JobQueue|` callback type.
+- Duplicate/ambiguous routes surface as `Error.RouteConflict` from shard compilation; sentinel
+  failures return `Error.SentinelFailed` without serving; invalid worker-pool settings return
+  `Error.ServeFailed` without leaving shard pools running.
+- Cron jobs are stored per shard from the builder and share one schedule table, so each due job
+  fires once across the server; register the same cron jobs in the same order on every build.
+- **SSE:** `vein.SseHubThreaded` tags subscriptions by the owning shard thread, fans
+  `vein.publish` / `Context.publish_event` / `EventPublisher.publish` out into per-shard pending
+  queues and wakes each owner reactor. Subscribers on every shard receive frames; the event id
+  and `Last-Event-ID` replay log live in the shared store.
+- **WebSocket:** the route `vein.ws.Hub` is shared, so `hub_*` rooms, pub/sub topics, presence,
+  recovery sessions and `ClusterNode` federation span shards. Legacy `WsConn.subscribe` /
+  `WsConn.unsubscribe` also mirror the subscription through the shared Hub under a reserved
+  internal topic prefix, so `WsConn.broadcast` / `Context.ws_broadcast` reach subscribed sessions
+  on every shard.
+- **Worker variants:** each shard creates its own bounded `http.WorkerPool` and claims the
+  worker lane; total worker carriers are `threads * WorkerPoolConfig.workers`, so size pools
+  with the shard count in mind. Admission, `503` + `Retry-After`, response/request caps and drain
+  semantics are the same as the single-reactor worker path.
+- **Transport limits:** `run_exchange_tls` (TLS termination), `run_tls`, `run_unix`, `run_h2`,
+  `run_h2_tls` and the buffered `run*` family remain single-reactor. Use
+  `run_exchange_threads*` for cleartext HTTP, SSE and WebSocket routes, or put a TLS proxy in
+  front of a threaded server.
+
 ## Worker routes (OS-thread offload)
 
 `Engine.run_exchange_workers*` adds an `http.WorkerPool` to an Exchange server so selected

@@ -13,6 +13,26 @@ version heading before tagging a release.
 
 ### Added
 
+- **Multi-threaded Exchange serving**: `vein.run_exchange_threads`, `_with`, `_on_signals`,
+  `_on_signals_with` and the matching `run_exchange_workers_threads*` entry points serve
+  cleartext HTTP, SSE and WebSocket routes on N in-process `VeinExchange` shards over one shared
+  non-blocking listener (`std.tasks.PoolTasks` carriers). The builder closure
+  `(mut Engine) -> ()` runs once for the lifecycle engine and once per shard; the shared state
+  store, shutdown flag, telemetry, cron schedule and `vein.ws.Hub` span shards, while startup
+  hooks, store load/flush, shutdown hooks and the tick hook run once for the server; the
+  threaded `_with` tick callback signature is `|u64, vein.JobQueue| -> http.TickAction`, so it
+  can drain jobs from the shared store. Each worker variant creates one `http.WorkerPool` per
+  shard.
+- **Multi-reactor SSE hub**: `vein.SseHubThreaded(http.SseHubConfig {})` implements
+  `http.SseHub` for threaded servers with per-shard owner queues and reactor wakes; standard
+  single-reactor `http.SseHub.Memory` fails closed when SSE routes are served on multiple shards.
+- **Cross-shard WebSocket delivery**: legacy `WsConn.subscribe` / `Context.ws_broadcast`
+  subscriptions are mirrored through the shared `vein.ws.Hub` (reserved topic prefix), so
+  broadcasts reach sessions on every shard; rooms, pub/sub, presence and recovery already share
+  the Hub.
+- **WebSocket tuning snapshots**: `vein.WebSocketConfig`, `Engine.websocket_config()` and
+  `Engine.set_websocket_config(cfg)` carry WebSocket settings from a config loader into shard
+  builders.
 - **Built-in API reference**: opt-in `Engine.api_docs(path = "/docs")` and
   `Engine.api_docs_with(ApiDocsConfig { ... })` (disabled by default) serve a self-contained
   HTML reference at `/docs`, its OpenAPI 3 JSON at `/openapi.json`, and built-in CSS/JS/icon

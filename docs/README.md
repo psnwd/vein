@@ -57,9 +57,10 @@ find things in the source. The short versions are:
 ### Serving and testing
 
 11. [Serving, configuration and shutdown](guides/serving.md): `run*`, `run_on_signals*`, `ServerConfig`
-    fields, graceful drain, `Shutdown` handles, `Context.request_shutdown`, worker routes
-    (`run_exchange_workers*`, `WorkerPoolConfig`, application `http.WorkerHandler`), and TLS,
-    Unix socket and HTTP/2 transport variants.
+    fields, graceful drain, `Shutdown` handles, `Context.request_shutdown`, multi-threaded
+    Exchange shards (`run_exchange_threads*`, builder closure, shared state, `SseHubThreaded`),
+    worker routes (`run_exchange_workers*`, `WorkerPoolConfig`, application `http.WorkerHandler`),
+    and TLS, Unix socket and HTTP/2 transport variants.
 12. [Built-in API reference](guides/api-reference.md): opt-in `/docs` page and `/openapi.json`
     document generated from route metadata, `ApiDocsConfig`, custom paths, caching and security.
 13. [Streaming, SSE, WebSockets and proxying](guides/streaming.md): `VeinExchange`, chunked and lazily

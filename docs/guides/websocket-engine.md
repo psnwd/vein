@@ -345,12 +345,21 @@ echo, ping/pong, close, rejected upgrades and route heartbeat pong-timeout close
   - `Engine.set_websocket_close_timeout(ms)` (default 5 s)
   - `Engine.set_websocket_idle_timeout(ms)` / `Engine.set_websocket_max_lifetime(ms)` (disabled by default)
   - `Engine.set_websocket_backpressure(max_messages, max_bytes, policy)` (defaults 256 / 1 MiB / `.DisconnectSlowClient`)
+  - `Engine.websocket_config()` returns the current tuning as a plain `WebSocketConfig` and
+    `Engine.set_websocket_config(cfg)` applies it; this carries WebSocket settings from a config
+    loader Engine into each shard builder of `run_exchange_threads*`.
   - Config/env keys: `ws_ping_interval_ms` / `VEIN_WS_PING_INTERVAL_MS`,
     `ws_pong_timeout_ms` / `VEIN_WS_PONG_TIMEOUT_MS`, `ws_close_timeout_ms` /
     `VEIN_WS_CLOSE_TIMEOUT_MS`, `ws_idle_timeout_ms` / `VEIN_WS_IDLE_TIMEOUT_MS`,
     `ws_max_lifetime_ms` / `VEIN_WS_MAX_LIFETIME_MS`, `ws_queue_messages` /
     `VEIN_WS_QUEUE_MESSAGES`, `ws_queue_bytes` / `VEIN_WS_QUEUE_BYTES`, and `ws_backpressure` /
     `VEIN_WS_BACKPRESSURE` (`disconnect`, `drop-newest`, `drop-oldest`, `block`).
+- Multi-threaded route servers (`vein.run_exchange_threads*` / `run_exchange_workers_threads*`)
+  build one Engine per shard over a shared listener and a shared `vein.ws.Hub`. Route sessions
+  on every shard therefore share rooms, pub/sub topics, presence, recovery sessions and legacy
+  `subscribe` / `ws_broadcast` delivery (mirrored through the shared Hub under a reserved topic
+  prefix); each shard runs its own non-blocking WebSocket poller. See
+  [Serving](serving.md#multi-threaded-serving-exchange-shards).
 - Route handlers can use the engine `Hub` through `WsConn` helpers:
   `hub_join_room` / `hub_leave_room`, `hub_subscribe_topic` / `hub_unsubscribe_topic`,
   `hub_publish_text` / `hub_publish_binary`, `hub_broadcast_room` / `hub_broadcast_all`,

@@ -1,0 +1,557 @@
+/// Multi-threaded Exchange serving: one shared listener accepted by N `VeinExchange` reactors on
+/// the `std.tasks.PoolTasks` work-stealing scheduler.
+///
+/// Blood handlers are plain `fn(mut Context)` values and an `Engine` is neither `Portable` nor
+/// `Shareable`, so a built `Engine` cannot be moved or borrowed into a worker thread. The
+/// threaded entry points therefore take a builder closure `(mut Engine) -> ()`: the runner
+/// creates the shared store/shutdown/telemetry/cron/WebSocket-Hub state once, then builds one
+/// Engine per shard on its own carrier with those handles shared. Register routes and tuning
+/// inside the builder (the same closure builds the main lifecycle engine and every shard).
+///
+/// Each shard owns its reactor, exchange session, SSE claiming, WebSocket poller and - for the
+/// worker variants - its own bounded `http.WorkerPool`. Cron state, store, shutdown, telemetry
+/// and the `vein.ws.Hub` are shared, so a shutdown request drains all shards, cron jobs fire once,
+/// and WebSocket rooms/presence/recovery span every shard. The tick hook runs once on the
+/// supervisor task (not once per shard). Use `vein.SseHubThreaded` when SSE routes are served:
+/// `http.SseHub.Memory` is single-reactor and fails closed at startup when SSE routes exist.
+namespace vein
+
+/// Shared state handed to every Engine built for a threaded server (and to the lifecycle engine).
+priv struct EngineShared {
+    priv store: std.sync.Shared<std.sync.Mutex<Store>>,
+    priv shutdown: std.sync.Shared<std.sync.Mutex<ShutdownFlag>>,
+    priv telemetry: std.sync.Shared<std.sync.Mutex<TelemetryState>>,
+    priv cron: std.sync.Shared<std.sync.Mutex<CronState>>,
+    priv ws_hub: vein.ws.Hub,
+}
+
+priv fn EngineShared.new() -> EngineShared {
+    EngineShared {
+        store: std.sync.Shared.new_mutex<Store>(Store { slots: Map.new() }),
+        shutdown: std.sync.Shared.new_mutex<ShutdownFlag>(ShutdownFlag { requested: false }),
+        telemetry: std.sync.Shared.new_mutex<TelemetryState>(new_telemetry_state()),
+        cron: std.sync.Shared.new_mutex<CronState>(CronState { next: [] }),
+        ws_hub: vein.ws.Hub.new(),
+    }
+}
+
+/// Creates a new handle set sharing the same state (one extra reference per linear field).
+priv fn EngineShared.share(s: EngineShared) -> EngineShared {
+    EngineShared {
+        store: std.sync.Shared.share<std.sync.Mutex<Store>>(s.store),
+        shutdown: std.sync.Shared.share<std.sync.Mutex<ShutdownFlag>>(s.shutdown),
+        telemetry: std.sync.Shared.share<std.sync.Mutex<TelemetryState>>(s.telemetry),
+        cron: std.sync.Shared.share<std.sync.Mutex<CronState>>(s.cron),
+        ws_hub: vein.ws.Hub.share(s.ws_hub),
+    }
+}
+
+/// Releases one handle set.
+priv fn EngineShared.release(move s: EngineShared) {
+    let EngineShared { store, shutdown, telemetry, cron, ws_hub } = move s
+    std.sync.Shared.release_mutex<Store>(move store)
+    std.sync.Shared.release_mutex<ShutdownFlag>(move shutdown)
+    drop_telemetry(move telemetry)
+    std.sync.Shared.release_mutex<CronState>(move cron)
+    vein.ws.Hub.release(move ws_hub)
+}
+
+/// Builds an empty, route-less Engine over `s` with `lifecycle = false` (hooks/store load/flush
+/// are run once by the multi-thread supervisor, not by each shard layer).
+priv fn Engine.from_shared(move s: EngineShared) -> Engine {
+    let EngineShared { store, shutdown, telemetry, cron, ws_hub } = move s
+    Engine {
+        route_table: [],
+        middleware: [],
+        prefix: "",
+        saved_prefix: [],
+        saved_mw: [],
+        saved_cfg: [],
+        no_route_handlers: [],
+        no_method_handlers: [],
+        store: move store,
+        shutdown: move shutdown,
+        telemetry: move telemetry,
+        server_cfg: ServerConfig {},
+        cfg: Map.new(),
+        method_not_allowed: false,
+        max_body_bytes: 0u64,
+        redirect_trailing_slash: false,
+        redirect_fixed_path: false,
+        ws_max_message: 1_048_576u64,
+        ws_ping_interval_ms: 0u64,
+        ws_pong_timeout_ms: 10_000u64,
+        ws_close_timeout_ms: 5_000u64,
+        ws_idle_timeout_ms: 0u64,
+        ws_max_lifetime_ms: 0u64,
+        ws_queue_messages: 256u64,
+        ws_queue_bytes: 1_048_576u64,
+        ws_backpressure: .DisconnectSlowClient,
+        ws_session_header: "",
+        ws_hub: move ws_hub,
+        auto_options: false,
+        template_filters: [],
+        openapi_servers: [],
+        pipe_config: Option.None,
+        worker_pool_cfg: WorkerPoolConfig {},
+        status_catchers: [],
+        default_catcher: Option.None,
+        startup_hooks: [],
+        shutdown_hooks: [],
+        store_file: "",
+        store_autosave: false,
+        cron_jobs: [],
+        cron: move cron,
+        fairings: [],
+        sentinels: [],
+        lifecycle: false,
+    }
+}
+
+priv const MT_SHARD_OK: u64 = 0u64;
+priv const MT_SHARD_IO: u64 = 1u64;
+priv const MT_SHARD_ROUTE: u64 = 2u64;
+priv const MT_SHARD_SSE: u64 = 3u64;
+priv const MT_SHARD_WORKER: u64 = 4u64;
+
+priv fn engine_has_sse_routes(e: Engine) -> bool {
+    for i in 0..e.route_table.len() {
+        if e.route_table[i].kind is .Sse {
+            return true
+        }
+    }
+    false
+}
+
+priv fn effective_threads(threads: u64) -> u64 needs { std.tasks.Tasks } {
+    let n: u64 = if threads == 0u64 { std.tasks.Tasks.width() } else { threads }
+    if n == 0u64 { return 1u64 }
+    if n > 64u64 { return 64u64 }
+    n
+}
+
+/// One shard's serving loop: claims the SSE hub and worker lane for this reactor, drives the
+/// shared listener non-blockingly, flushes cron/SSE/WebSocket work, and drains when the shared
+/// shutdown flag is requested. Does not invoke the user tick hook (the supervisor does that).
+priv fn exchange_shard_serve(
+    lraw: i32,
+    options: http.ServeOptions,
+    has_sse: bool,
+    stop: Shutdown,
+) -> u64 needs { http.Exchange, http.SseHub, http.WorkerLane, http.PipeLane, WsControl, CronControl, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let router_res: Result<http.Router, http.RouteConflict> = try http.compile_exchange()
+    let router: http.Router = match router_res {
+        .Ok(r) => r,
+        .Err(_) => return MT_SHARD_ROUTE,
+    }
+    let max_conns: u64 = if options.max_conns == 0u64 { 1024u64 } else { options.max_conns }
+    let outcome: Result<u64, std.sys.IoError> = try {
+        let session: http.ExchangeSession = http.ExchangeSession.new()
+        defer session.close()
+        let r: http.Reactor = http.Reactor.open(options.config, lraw, max_conns)?
+        let transport: http.SocketTransport = http.SocketTransport { listener: lraw }
+        let rid: u64 = r.id()
+        defer r.close_sockets(transport)
+        defer r.release_pipe_lane()
+        let waker: std.sys.Waker = r.waker()?
+        let claimed: bool = http.SseHub.claim_reactor(rid, http.OffloadWake.from_waker(move waker))
+        defer http.SseHub.release_reactor(rid)
+        let worker_claimed: bool = false
+        if http.WorkerLane.is_active() {
+            let worker_waker: std.sys.Waker = r.waker()?
+            worker_claimed = http.WorkerLane.claim_reactor(rid, http.OffloadWake.from_waker(move worker_waker))
+        }
+        defer { if worker_claimed { http.WorkerLane.release_reactor(rid) } }
+        if has_sse && !claimed {
+            Result.Ok(MT_SHARD_SSE)
+        } else {
+            let date_cache: http.DateCache = http.DateCache.new()
+            let ws_poll: std.sys.Poller = std.sys.Poll.open()?
+            defer close_poller_quiet(mut ws_poll)
+            let ws_live: Map<u64, WsLive> = Map.new()
+            let ws_events: Vec<std.sys.PollEvent> = []
+            let ws_hub: vein.ws.Hub = WsControl.hub_handle()
+            defer vein.ws.Hub.release(move ws_hub)
+            let stopping: bool = false
+            let ws_until_ms: u64 = 0u64
+            while true {
+                let before_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+                let cron_next: Option<u64> = CronControl.next_ms()
+                let wait_cap: Option<u64> = exchange_shutdown_wait_cap(stopping, r.is_draining(), ws_live.len(), Option.None, before_ms, 0u64, cron_next)
+                r.wait_until(before_ms, wait_cap)?
+                let cur: http.Now = date_cache.now()
+                if !r.is_draining() {
+                    if stopping || Shutdown.is_requested(stop) {
+                        stopping = true
+                        if http.WorkerLane.in_flight() == 0u64 {
+                            r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+                            ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+                        }
+                    } else {
+                        let _cron_fired: u64 = CronControl.tick(cur.ms)
+                    }
+                }
+                exchange_turn(mut r, transport, router, session, cur, mut ws_poll, mut ws_live, mut ws_events, ws_hub, r.is_draining(), ws_until_ms)?
+                if stopping && !r.is_draining() && http.WorkerLane.in_flight() == 0u64 {
+                    r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
+                    ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
+                }
+                if r.is_drained() && ws_live.len() == 0u64 { break }
+            }
+            Result.Ok(MT_SHARD_OK)
+        }
+    } catch {
+        std.sys.IoError { .. } => Result.Ok(MT_SHARD_IO),
+    }
+    match outcome {
+        .Ok(code) => code,
+        .Err(_) => MT_SHARD_IO,
+    }
+}
+
+/// Builds one shard Engine over a shared handle set and serves it with `http.WorkerLane.None`.
+priv fn exchange_shard_run_plain(
+    build: (mut Engine) -> (),
+    move shared: EngineShared,
+    lraw: i32,
+    options: http.ServeOptions,
+    pipe_cfg: http.PipeConfig,
+    has_sse: bool,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let seed: Engine = Engine.from_shared(move shared)
+    build(mut seed)
+    let stop: Shutdown = Engine.shutdown_handle(seed)
+    let code: u64 = provide { VeinExchange(move seed), http.WorkerLane.None, http.DnsLookup, http.PipeLane.Live(pipe_cfg) } {
+        exchange_shard_serve(lraw, options, has_sse, stop)
+    }
+    if code != MT_SHARD_OK {
+        Shutdown.request(stop)
+    }
+    Shutdown.release(move stop)
+    code
+}
+
+/// Builds one shard Engine over a shared handle set, creates its own `http.WorkerPool`, and
+/// serves it with `http.WorkerLane.FromPool(pool)` while `pool.run()` executes in a nested fork.
+priv fn exchange_shard_run_workers(
+    build: (mut Engine) -> (),
+    move shared: EngineShared,
+    lraw: i32,
+    options: http.ServeOptions,
+    pipe_cfg: http.PipeConfig,
+    has_sse: bool,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, http.WorkerHandler } {
+    let seed: Engine = Engine.from_shared(move shared)
+    build(mut seed)
+    let wcfg: WorkerPoolConfig = seed.worker_pool_cfg
+    if !worker_pool_cfg_valid(wcfg) {
+        drop_engine(move seed)
+        return MT_SHARD_WORKER
+    }
+    let pool_res: Result<http.WorkerPool, http.WorkerLimitExceeded> = try http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: wcfg.max_in_flight, retry_after_secs: wcfg.retry_after_secs },
+        workers: wcfg.workers,
+        max_response_bytes: wcfg.max_response_bytes,
+    })
+    let pool: http.WorkerPool = match pool_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            drop_engine(move seed)
+            return MT_SHARD_WORKER
+        },
+    }
+    let stop: Shutdown = Engine.shutdown_handle(seed)
+    let code: u64 = scope {
+        let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
+        let served: u64 = provide { VeinExchange(move seed), http.WorkerLane.FromPool(pool), http.DnsLookup, http.PipeLane.Live(pipe_cfg) } {
+            exchange_shard_serve(lraw, options, has_sse, stop)
+        }
+        pool.close()
+        let _joined: () = pool_task.join_ok()
+        served
+    }
+    pool.release()
+    if code != MT_SHARD_OK {
+        Shutdown.request(stop)
+    }
+    Shutdown.release(move stop)
+    code
+}
+
+priv fn close_watcher_opt(move opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match opt {
+        .Some(w) => { std.sys.Signals.close(w) ?? () },
+        .None => {},
+    }
+}
+
+priv fn watcher_pending(opt: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    match opt {
+        .Some(w) => {
+            let res: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.try_recv(w)
+            match res {
+                .Ok(v) => v is .Some(_),
+                .Err(_) => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Opens and configures the shared non-blocking listener; returns `Err(MT_SHARD_IO)` on failure.
+priv fn mt_bind_listener(addr: u32, port: u16) -> Result<std.os.Fd, u64> needs { std.sys.Net } {
+    let res: Result<std.os.Fd, std.sys.IoError> = try http.listen_on(addr, port)
+    let listener: std.os.Fd = match res {
+        .Ok(fd) => fd,
+        .Err(_) => return Result.Err(MT_SHARD_IO),
+    }
+    let nb_res: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(listener, true)
+    match nb_res {
+        .Ok(_) => Result.Ok(move listener),
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            Result.Err(MT_SHARD_IO)
+        },
+    }
+}
+
+/// Runs the ticker/shard tasks/supervisor on the bound shared listener. Takes shared state and
+/// the shutdown handle by read borrow, owns only the listener/watcher/task handles locally, and
+/// always releases them before returning the shard result code (`MT_SHARD_OK` etc.).
+priv fn mt_serve_bound(
+    shared: EngineShared,
+    stop: Shutdown,
+    eff_threads: u64,
+    options: http.ServeOptions,
+    port: u16,
+    pipe_cfg: http.PipeConfig,
+    has_sse: bool,
+    build: (mut Engine) -> (),
+    tick_jobs: JobQueue,
+    on_tick: |u64, JobQueue| -> http.TickAction,
+    watch_signals: bool,
+    use_workers: bool,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } {
+    let bound: Result<std.os.Fd, u64> = mt_bind_listener(options.addr, port)
+    let listener: std.os.Fd = match bound {
+        .Ok(fd) => fd,
+        .Err(code) => return code,
+    }
+    let lraw: i32 = listener.borrow().raw_fd()
+    let sig_opt: Option<std.sys.SignalWatcher> = if watch_signals {
+        open_stop_signals()
+    } else {
+        Option.None
+    }
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let tick_stop: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(64u64)
+    std.sync.Atomic.store(tick_stop, 0u64, std.sync.Ordering.Release)
+    let err_code: u64 = scope {
+        // Ticker task: runs on_tick once per due interval while shards are alive. Main task
+        // watches signals and shutdown and stops the ticker without calling user code.
+        let ticker: std.tasks.Task<u64, std.tasks.NoError> = fork {
+            let eff_tick: Option<u64> = normalize_tick_ms(options.tick_ms)
+            let next_tick_ms: u64 = first_tick_at(eff_tick, std.sys.Clock.now() / 1_000_000u64)
+            let ticks: u64 = 0u64
+            while std.sync.Atomic.load(tick_stop, std.sync.Ordering.Acquire) == 0u64 && std.sync.Atomic.load(done, std.sync.Ordering.Acquire) < eff_threads {
+                let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+                match tick_due(eff_tick, now_ms, next_tick_ms) {
+                    .Some(ms) => match on_tick(ms, tick_jobs) {
+                        .Stop => {
+                            std.sync.Atomic.store(tick_stop, 1u64, std.sync.Ordering.Release)
+                            break
+                        },
+                        .Continue => {
+                            next_tick_ms = next_tick_after(eff_tick, now_ms, next_tick_ms)
+                            ticks += 1u64
+                        },
+                    },
+                    .None => {},
+                }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+            ticks
+        }
+        let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _shard in 0..eff_threads {
+            let handle: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                let shard_shared: EngineShared = EngineShared.share(shared)
+                let code: u64 = if use_workers {
+                    exchange_shard_run_workers(build, move shard_shared, lraw, options, pipe_cfg, has_sse)
+                } else {
+                    exchange_shard_run_plain(build, move shard_shared, lraw, options, pipe_cfg, has_sse)
+                }
+                let _ = done.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                code
+            }
+            tasks.push_linear(move handle)
+        }
+        while std.sync.Atomic.load(done, std.sync.Ordering.Acquire) < eff_threads {
+            if watch_signals && watcher_pending(sig_opt) {
+                Shutdown.request(stop)
+            }
+            if Shutdown.is_requested(stop) {
+                if std.sync.Atomic.load(tick_stop, std.sync.Ordering.Acquire) == 0u64 {
+                    std.sync.Atomic.store(tick_stop, 2u64, std.sync.Ordering.Release)
+                }
+            } else if std.sync.Atomic.load(tick_stop, std.sync.Ordering.Acquire) == 1u64 {
+                Shutdown.request(stop)
+            }
+            std.sys.Clock.sleep(std.time.millis(2i64))
+        }
+        let code: u64 = MT_SHARD_OK
+        for handle in move tasks {
+            let c: u64 = handle.join_ok()
+            if c == MT_SHARD_ROUTE {
+                code = MT_SHARD_ROUTE
+            } else if c != MT_SHARD_OK && code == MT_SHARD_OK {
+                code = c
+            }
+        }
+        let _ticks: u64 = ticker.join_ok()
+        code
+    }
+    let _ = std.sync.Atomic.into_inner<u64>(move tick_stop)
+    let _ = std.sync.Atomic.into_inner<u64>(move done)
+    close_watcher_opt(move sig_opt)
+    std.sys.Net.close_quiet(move listener)
+    err_code
+}
+
+/// Shared implementation for all threaded Exchange entry points. `watch_signals` opens the
+/// process SIGINT/SIGTERM watcher; `use_workers` selects per-shard WorkerPool + WorkerLane.
+priv fn run_exchange_threads_core(
+    build: (mut Engine) -> (),
+    addr: str,
+    threads: u64,
+    on_tick: |u64, JobQueue| -> http.TickAction,
+    watch_signals: bool,
+    use_workers: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+    let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
+    let bind_any: bool = false
+    let port: u16 = 0u16
+    match parsed {
+        .Ok(v) => {
+            bind_any = v.0
+            port = v.1
+        },
+        .Err(err) => {
+            fail err
+        },
+    }
+    let eff_threads: u64 = effective_threads(threads)
+    let shared: EngineShared = EngineShared.new()
+    let main_shared: EngineShared = EngineShared.share(shared)
+    let e_main: Engine = Engine.from_shared(move main_shared)
+    build(mut e_main)
+    let s_fail: Option<SentinelFailure> = e_main.check_sentinels()
+    let sentinel_bad: bool = s_fail is .Some(_)
+    let s_name: str = ""
+    let s_msg: str = ""
+    if s_fail is .Some(sf) {
+        s_name = sf.name.clone()
+        s_msg = sf.message.clone()
+    }
+    let options: http.ServeOptions = serve_options(e_main, bind_any)
+    let pipe_cfg: http.PipeConfig = match e_main.pipe_config {
+        .Some(c) => c,
+        .None => default_proxy_pipe_config(),
+    }
+    let has_sse: bool = engine_has_sse_routes(e_main)
+    let wcfg: WorkerPoolConfig = e_main.worker_pool_cfg
+    let worker_bad: bool = use_workers && !worker_pool_cfg_valid(wcfg)
+    let will_start: bool = !sentinel_bad && !worker_bad
+    let err_code: u64 = MT_SHARD_OK
+    if sentinel_bad {
+        err_code = 10u64
+    } else if worker_bad {
+        err_code = 11u64
+    } else {
+        let _loaded: () = store_load_from_file(e_main)
+        let _boot: () = run_startup_hooks(e_main)
+        let stop: Shutdown = Engine.shutdown_handle(e_main)
+        let tick_jobs: JobQueue = Engine.job_queue(e_main)
+        let served_code: u64 = mt_serve_bound(shared, stop, eff_threads, options, port, pipe_cfg, has_sse, build, tick_jobs, on_tick, watch_signals, use_workers)
+        JobQueue.release(move tick_jobs)
+        Shutdown.release(move stop)
+        err_code = served_code
+    }
+    if will_start {
+        store_flush_quiet(e_main)
+        run_shutdown_hooks(e_main)
+    }
+    drop_engine(move e_main)
+    EngineShared.release(move shared)
+    if sentinel_bad {
+        fail Error.SentinelFailed { name: s_name, message: s_msg }
+    }
+    if err_code == MT_SHARD_ROUTE {
+        fail Error.RouteConflict {}
+    }
+    if err_code != MT_SHARD_OK {
+        fail Error.ServeFailed {}
+    }
+}
+
+/// Multi-threaded Exchange server (HTTP, SSE and WebSocket routes).
+///
+/// `build` receives an Engine seeded with the server-wide shared store, shutdown flag,
+/// telemetry, cron state and WebSocket Hub; register the application's middleware, routes,
+/// config and server tuning on it. It is called once for the lifecycle engine and once per
+/// shard, on the shard's carrier task. `threads == 0` uses `std.tasks.Tasks.width()` (CPU
+/// parallelism, capped at 64). Needs `std.tasks.PoolTasks` (or another concurrent `Tasks` layer),
+/// plus the usual Exchange services and `std.sys.Signals` (all in `std.sys.Host`). Provide
+/// `vein.SseHubThreaded(http.SseHubConfig {})` instead of `http.SseHub.Memory` when SSE routes
+/// are used; a single-reactor hub fails startup for multi-shard SSE.
+pub fn run_exchange_threads(build: (mut Engine) -> (), addr: str, threads: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+    provide { http.WorkerHandler.None } {
+        run_exchange_threads_core(build, addr, threads, |_ms: u64, _jobs: JobQueue| -> http.TickAction { http.TickAction.Continue }, false, false)?
+    }
+}
+
+/// `run_exchange_threads` with a tick hook called once per due interval on the supervisor task.
+/// The hook receives the tick time in milliseconds and a `JobQueue` handle over the server's
+/// shared store (so it can drain `Context.enqueue_job` jobs with `JobQueue.pop`). Returning
+/// `http.TickAction.Stop` requests a graceful drain of every shard.
+pub fn run_exchange_threads_with(build: (mut Engine) -> (), addr: str, threads: u64, on_tick: |u64, JobQueue| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+    provide { http.WorkerHandler.None } {
+        run_exchange_threads_core(build, addr, threads, on_tick, false, false)?
+    }
+}
+
+/// `run_exchange_threads` that also watches SIGINT and SIGTERM and drains every shard on either.
+pub fn run_exchange_threads_on_signals(build: (mut Engine) -> (), addr: str, threads: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+    provide { http.WorkerHandler.None } {
+        run_exchange_threads_core(build, addr, threads, |_ms: u64, _jobs: JobQueue| -> http.TickAction { http.TickAction.Continue }, true, false)?
+    }
+}
+
+/// `run_exchange_threads_on_signals` with a tick hook (see `run_exchange_threads_with`).
+pub fn run_exchange_threads_on_signals_with(build: (mut Engine) -> (), addr: str, threads: u64, on_tick: |u64, JobQueue| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+    provide { http.WorkerHandler.None } {
+        run_exchange_threads_core(build, addr, threads, on_tick, true, false)?
+    }
+}
+
+/// Multi-threaded Exchange server with one bounded `http.WorkerPool` per shard for routes
+/// registered with `Engine.*_worker` / `Engine.worker_route`, dispatched to the ambient
+/// `http.WorkerHandler` layer. The builder must call `set_worker_pool` with a valid config.
+pub fn run_exchange_workers_threads(build: (mut Engine) -> (), addr: str, threads: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+    run_exchange_threads_core(build, addr, threads, |_ms: u64, _jobs: JobQueue| -> http.TickAction { http.TickAction.Continue }, false, true)?
+}
+
+/// `run_exchange_workers_threads` with a tick hook (see `run_exchange_threads_with`).
+pub fn run_exchange_workers_threads_with(build: (mut Engine) -> (), addr: str, threads: u64, on_tick: |u64, JobQueue| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+    run_exchange_threads_core(build, addr, threads, on_tick, false, true)?
+}
+
+/// `run_exchange_workers_threads` that also watches SIGINT/SIGTERM.
+pub fn run_exchange_workers_threads_on_signals(build: (mut Engine) -> (), addr: str, threads: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+    run_exchange_threads_core(build, addr, threads, |_ms: u64, _jobs: JobQueue| -> http.TickAction { http.TickAction.Continue }, true, true)?
+}
+
+/// `run_exchange_workers_threads_on_signals` with a tick hook.
+pub fn run_exchange_workers_threads_on_signals_with(build: (mut Engine) -> (), addr: str, threads: u64, on_tick: |u64, JobQueue| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+    run_exchange_threads_core(build, addr, threads, on_tick, true, true)?
+}

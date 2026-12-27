@@ -163,6 +163,14 @@ let delivered: u64 = vein.publish("room/demo", "tick", "42")
   subscribes and immediately queues every retained event of the resolved topic with an id
   greater than `n`, in order. `vein.publish` keeps sending id-less frames and leaves the replay
   log untouched.
+- **Multi-threaded servers:** `run_exchange_threads*` shards share one SSE hub. Provide
+  `vein.SseHubThreaded(http.SseHubConfig {})` instead of `http.SseHub.Memory` when SSE routes
+  exist: each shard claims it for its own reactor, connections are tagged by the owning shard
+  thread, and `vein.publish` / `Context.publish_event` / `EventPublisher.publish` fan frames out
+  to every subscriber shard and wake the owner reactors. Standard `http.SseHub.Memory` is
+  single-reactor and fails closed for multi-shard SSE. The event id and `Last-Event-ID` replay
+  log live in the shared engine store, so replay works across shards too. See
+  [Serving](serving.md#multi-threaded-serving-exchange-shards).
 - Because SseHub is mutex-guarded and wakes the poll loop, a background task can publish on a
   timer while the server runs; see `examples/stream/main.blood`:
 
@@ -264,7 +272,14 @@ fn ws_echo(mut ws: vein.WsConn) {
   Many WebSocket sessions, SSE streams and ordinary HTTP requests therefore run concurrently on
   one `run_exchange` server. While any WebSocket session is open, the reactor wait is capped at a
   few milliseconds so the socket poller is serviced promptly; normal reactor events (HTTP, SSE
-  publishes) still wake it immediately. As with HTTP handlers, a WebSocket handler must not block:
+  publishes) still wake it immediately.
+- **Multi-threaded servers:** `run_exchange_threads*` (and `run_exchange_workers_threads*`)
+  runs one reactor and WebSocket poller per shard over a shared listener and a shared
+  `vein.ws.Hub`. Rooms, pub/sub topics, presence, recovery sessions and `ClusterNode` federation
+  therefore span shards; `WsConn.subscribe` / `Context.ws_broadcast` also mirror legacy
+  broadcast subscriptions through the shared Hub so broadcasts reach sessions on every shard.
+  See [Serving](serving.md#multi-threaded-serving-exchange-shards).
+- As with HTTP handlers, a WebSocket handler must not block:
   the framework invokes it synchronously on the reactor thread and it returns quickly after
   queueing its replies. Blood worker threads and structured tasks created in `main` are separate
   and can be used for background work, but the handler contract itself has no await or resume

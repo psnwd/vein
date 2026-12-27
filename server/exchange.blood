@@ -42,6 +42,24 @@ priv fn drop_exchange_state(move m: std.sync.Mutex<ExchangeState>) {
     let _ = std.sync.Mutex.into_inner(move m)
 }
 
+/// Runs the once-per-server startup lifecycle unless this Engine is a multi-thread shard handle
+/// (the threaded supervisor owns lifecycle work for all shards).
+priv fn vein_exchange_start(e: Engine) needs { std.sys.Fs } {
+    if e.lifecycle {
+        let _loaded: () = store_load_from_file(e)
+        let _boot: () = run_startup_hooks(e)
+    }
+}
+
+/// Runs the once-per-server shutdown lifecycle (store flush + shutdown hooks) for regular
+/// engines; shard handles have `lifecycle = false` and are flushed by the supervisor.
+priv fn vein_exchange_finish(e: Engine) needs { std.sys.Fs } {
+    if e.lifecycle {
+        store_flush_quiet(e)
+        run_shutdown_hooks(e)
+    }
+}
+
 /// `http.Exchange` layer that serves an `Engine` through `pkg/http`'s streaming-capable exchange
 /// pipeline. It supports everything `VeinApp` does (buffered replies, static files, queued
 /// `c.file` responses, upload writes, redirects, 404/405 handling) plus:
@@ -58,10 +76,8 @@ priv fn drop_exchange_state(move m: std.sync.Mutex<ExchangeState>) {
 /// helpers (`vein.xget`, `vein.xrequest`, ...), which use `http.call_exchange`.
 pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronControl needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, http.SseHub } {
     defer drop_engine(move engine)
-    defer store_flush_quiet(engine)
-    defer run_shutdown_hooks(engine)
-    let _loaded: () = store_load_from_file(engine)
-    let _boot: () = run_startup_hooks(engine)
+    defer vein_exchange_finish(engine)
+    let _started: () = vein_exchange_start(engine)
     let state: std.sync.Mutex<ExchangeState> = std.sync.Mutex.new(ExchangeState {})
     defer drop_exchange_state(move state)
 

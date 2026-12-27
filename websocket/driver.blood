@@ -308,14 +308,22 @@ priv fn ws_deliver_broadcasts(mut r: http.Reactor, mut ws_poll: std.sys.Poller, 
     let outbox: Vec<WsBroadcast> = WsControl.take_broadcasts()
     if outbox.len() == 0u64 { return }
     for b in outbox {
-        // Legacy route broadcasts (`Context.ws_broadcast` / `WsConn.broadcast`) use the WsControl
-        // subscription list; Hub pub/sub (`WsConn.hub_publish_text`) delivers through Hub queues.
+        // Route broadcasts (`Context.ws_broadcast` / `WsConn.broadcast`) publish through the
+        // shared Hub on a reserved mirror topic, so subscribers on every shard receive them.
+        // Sessions without a Hub mirror (legacy driver unit tests) fall back to the local
+        // WsControl subscription list below.
+        let _ = vein.ws.Hub.publish_text(hub, ws_legacy_hub_topic(b.topic), b.text, now_ms)
         let subs: Vec<u64> = WsControl.subscribers(b.topic)
         if subs.len() == 0u64 { continue }
         for i in 0..subs.len() {
             let key: u64 = subs[i]
             let live_opt: Option<WsLive> = ws_live.remove(key)
             let .Some(live) = live_opt else { continue }
+            if live.hub_id != 0u64 {
+                // Hub-backed session: the mirror publish above already queued the frame.
+                ws_live.insert(key, move live)
+                continue
+            }
             if !live.ending {
                 let outcome: vein.ws.EnqueueOutcome = vein.ws.Connection.send_text(mut live.conn, b.text, now_ms)
                 if outcome is .Disconnect {

@@ -1,0 +1,5 @@
+/// Standalone maintenance tools for the `vein` repository (not part of the library package).
+Package {
+    name: "vein.tools"
+    entry: "vein.tools.main"
+}

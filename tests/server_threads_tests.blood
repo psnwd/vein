@@ -1,0 +1,437 @@
+// Multi-threaded Exchange serving: shared listener shards, shared store/WS Hub, threaded SSE.
+namespace vein
+
+pub fn mt_tid(mut c: Context) {
+    let id: u64 = std.perf.thread_id()
+    c.string(200u16, "$id")
+}
+
+pub fn mt_set(mut c: Context) {
+    let id: str = c.param("id")
+    c.store_set("mt.value", id.clone())
+    c.string(200u16, "set:$id")
+}
+
+pub fn mt_get(mut c: Context) {
+    let v: str = c.store_get<str>("mt.value") ?? ""
+    c.string(200u16, "get:$v")
+}
+
+pub fn mt_shutdown(mut c: Context) {
+    c.request_shutdown()
+    c.string(200u16, "bye")
+}
+
+pub fn mt_enqueue(mut c: Context) {
+    let id: u64 = c.enqueue_job("mt.job", "payload")
+    c.string(201u16, "$id")
+}
+
+pub fn mt_sse(mut c: Context) {
+    c.sse_topic("mt-news")
+}
+
+pub fn mt_notify(mut c: Context) {
+    c.publish_event("mt-news", "note", "route")
+    c.string(200u16, "ok")
+}
+
+priv fn mt_wait_ready(port: u16) needs { std.sys.Net, std.tasks.Tasks } {
+    for _i in 0..500u64 {
+        let c_opt: Option<std.os.Fd> = live_connect(port)
+        match c_opt {
+            .Some(fd) => { std.sys.Net.close_quiet(move fd); return },
+            .None => { let _ = try std.tasks.sleep(std.time.millis(2i64)) },
+        }
+    }
+}
+
+priv fn mt_http_sse_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.SseHub } {
+    mt_wait_ready(port)
+    let srv: LiveServer = LiveServer { port }
+    let ok: bool = true
+    let seen: Vec<str> = []
+    for _i in 0..24u64 {
+        let r = vein.live_get(srv, "/tid")
+        if !r.is(200u16) { ok = false; break }
+        let t: str = r.text()
+        if !seen.contains(t) { seen.push(t) }
+    }
+    if seen.len() < 2u64 { ok = false }
+    let set_r = vein.live_get(srv, "/set/4242")
+    if !set_r.is(200u16) { ok = false }
+    let get_r = vein.live_get(srv, "/get")
+    if get_r.text() != "get:4242" { ok = false }
+    let s1_opt = vein.sse_open(srv, "/events")
+    let .Some(s1) = s1_opt else { stop_flag.store(1u64, std.sync.Ordering.Release); return false }
+    defer vein.sse_close(move s1)
+    let s2_opt = vein.sse_open(srv, "/events")
+    let .Some(s2) = s2_opt else { stop_flag.store(1u64, std.sync.Ordering.Release); return false }
+    defer vein.sse_close(move s2)
+    if vein.publish("mt-news", "tick", "one") != 2u64 { ok = false }
+    let e1 = vein.sse_next(mut s1, 2_000u64)
+    let .Some(ev1) = e1 else { stop_flag.store(1u64, std.sync.Ordering.Release); return false }
+    if !(ev1.event == "tick" && ev1.data == "one") { ok = false }
+    let e2 = vein.sse_next(mut s2, 2_000u64)
+    let .Some(ev2) = e2 else { stop_flag.store(1u64, std.sync.Ordering.Release); return false }
+    if !(ev2.event == "tick" && ev2.data == "one") { ok = false }
+    let n = vein.live_post_json(srv, "/notify", "{}")
+    if !n.is(200u16) { ok = false }
+    let r1 = vein.sse_next(mut s1, 2_000u64)
+    let .Some(rev1) = r1 else { stop_flag.store(1u64, std.sync.Ordering.Release); return false }
+    if !(rev1.event == "note" && rev1.data == "route") { ok = false }
+    let r2 = vein.sse_next(mut s2, 2_000u64)
+    let .Some(rev2) = r2 else { stop_flag.store(1u64, std.sync.Ordering.Release); return false }
+    if !(rev2.event == "note" && rev2.data == "route") { ok = false }
+    stop_flag.store(1u64, std.sync.Ordering.Release)
+    ok
+}
+
+test "mt: shared listener shards share store and threaded SSE fan-out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+        let port_opt: Option<u16> = live_ephemeral_port()
+        let .Some(port) = port_opt else { assert false; return }
+        let port_text: str = ""
+        port_text.push_u64(port.to_u64())
+        let addr: str = "127.0.0.1:$port_text"
+        let stop_flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let client_ok: bool = scope {
+            let cli = fork { mt_http_sse_client(port, stop_flag) }
+            let served: Result<(), Error> = try run_exchange_threads_with(|mut e: Engine| -> () {
+                e.get("/tid", mt_tid)
+                e.get("/set/:id", mt_set)
+                e.get("/get", mt_get)
+                e.sse("/events", mt_sse)
+                e.post("/notify", mt_notify)
+                e.set_server_config(ServerConfig { drain_ms: 500u64 })
+            }, addr, 4u64, |_ms: u64, _jobs: JobQueue| -> http.TickAction {
+                if std.sync.Atomic.load(stop_flag, std.sync.Ordering.Acquire) != 0u64 { http.TickAction.Stop } else { http.TickAction.Continue }
+            })
+            let cok: bool = cli.join_ok()
+            match served {
+                .Ok(_) => {},
+                .Err(err) => { std.sys.Stdio.write_out("serve err ${std.text.show(err)}\n") ?? () },
+            }
+            cok
+        }
+        let _ = std.sync.Atomic.into_inner<u64>(move stop_flag)
+        assert client_ok
+    }
+}
+
+pub fn mt_ws_route(mut ws: WsConn) {
+    if ws.kind() is .Open {
+        let _ = ws.hub_join_room("lobby")
+        let _ = ws.hub_presence_join("lobby", "user", "online")
+        ws.send_text("ready")
+    } else if ws.kind() is .Text {
+        let t: str = ws.text()
+        if t == "room" {
+            let _ = ws.hub_broadcast_room("lobby", "room-msg")
+        } else if t == "sub" {
+            ws.subscribe("legacy")
+            ws.send_text("sub-ok")
+        } else if t == "unsub" {
+            ws.unsubscribe("legacy")
+            ws.send_text("unsub-ok")
+        } else if t == "bcast" {
+            ws.broadcast("legacy", "legacy-msg")
+        } else {
+            ws.send_text("echo:$t")
+        }
+    }
+}
+
+priv fn mt_ws_dial(srv: LiveServer, path: str) -> Option<http.WsConn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let headers: Vec<(str, str)> = []
+    match vein.ws_dial(srv, path, Option.None, headers) {
+        .Ok(ws) => .Some(ws),
+        .Err(_) => .None,
+    }
+}
+
+priv fn mt_ws_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    mt_wait_ready(port)
+    let srv: LiveServer = LiveServer { port }
+    let ok: bool = true
+    let a_opt = mt_ws_dial(srv, "/ws/lobby")
+    let .Some(wa) = a_opt else { stop_flag.store(1u64, std.sync.Ordering.Release); return false }
+    defer vein.ws_close(move wa, 1000u16, "done")
+    let b_opt = mt_ws_dial(srv, "/ws/lobby")
+    let .Some(wb) = b_opt else { stop_flag.store(1u64, std.sync.Ordering.Release); return false }
+    defer vein.ws_close(move wb, 1000u16, "done")
+    let c_opt = mt_ws_dial(srv, "/ws/lobby")
+    let .Some(wc) = c_opt else { stop_flag.store(1u64, std.sync.Ordering.Release); return false }
+    defer vein.ws_close(move wc, 1000u16, "done")
+    if vein.ws_recv_text(mut wa, 2_000u64) != .Some("ready") { ok = false }
+    if vein.ws_recv_text(mut wb, 2_000u64) != .Some("ready") { ok = false }
+    if vein.ws_recv_text(mut wc, 2_000u64) != .Some("ready") { ok = false }
+
+    // Hub room broadcast from A reaches B and C through the shared Hub mirror queues.
+    if !vein.ws_send_text(mut wa, "room") { ok = false }
+    if vein.ws_recv_text(mut wa, 2_000u64) != .Some("room-msg") { ok = false }
+    if vein.ws_recv_text(mut wb, 2_000u64) != .Some("room-msg") { ok = false }
+    if vein.ws_recv_text(mut wc, 2_000u64) != .Some("room-msg") { ok = false }
+
+    // Legacy WsConn.subscribe/broadcast is mirrored through the shared Hub across shards.
+    if !vein.ws_send_text(mut wa, "sub") { ok = false }
+    if vein.ws_recv_text(mut wa, 2_000u64) != .Some("sub-ok") { ok = false }
+    if !vein.ws_send_text(mut wb, "sub") { ok = false }
+    if vein.ws_recv_text(mut wb, 2_000u64) != .Some("sub-ok") { ok = false }
+    if !vein.ws_send_text(mut wc, "sub") { ok = false }
+    if vein.ws_recv_text(mut wc, 2_000u64) != .Some("sub-ok") { ok = false }
+    if !vein.ws_send_text(mut wb, "bcast") { ok = false }
+    if vein.ws_recv_text(mut wa, 2_000u64) != .Some("legacy-msg") { ok = false }
+    if vein.ws_recv_text(mut wb, 2_000u64) != .Some("legacy-msg") { ok = false }
+    if vein.ws_recv_text(mut wc, 2_000u64) != .Some("legacy-msg") { ok = false }
+
+    // Unsubscribing A removes it from the legacy topic while B and C still receive.
+    if !vein.ws_send_text(mut wa, "unsub") { ok = false }
+    if vein.ws_recv_text(mut wa, 2_000u64) != .Some("unsub-ok") { ok = false }
+    if !vein.ws_send_text(mut wb, "bcast") { ok = false }
+    if vein.ws_recv_text(mut wb, 2_000u64) != .Some("legacy-msg") { ok = false }
+    if vein.ws_recv_text(mut wc, 2_000u64) != .Some("legacy-msg") { ok = false }
+    if vein.ws_recv_text(mut wa, 150u64) is .Some(_) { ok = false }
+    stop_flag.store(1u64, std.sync.Ordering.Release)
+    ok
+}
+
+test "mt: WebSocket Hub rooms and legacy broadcasts span shards" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+        let port_opt: Option<u16> = live_ephemeral_port()
+        let .Some(port) = port_opt else { assert false; return }
+        let port_text: str = ""
+        port_text.push_u64(port.to_u64())
+        let addr: str = "127.0.0.1:$port_text"
+        let stop_flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let client_ok: bool = scope {
+            let cli = fork { mt_ws_client(port, stop_flag) }
+            let served: Result<(), Error> = try run_exchange_threads_with(|mut e: Engine| -> () {
+                e.websocket("/ws/:room", mt_ws_route)
+                e.set_websocket_heartbeat(0u64, 0u64)
+                e.set_server_config(ServerConfig { drain_ms: 500u64 })
+            }, addr, 4u64, |_ms: u64, _jobs: JobQueue| -> http.TickAction {
+                if std.sync.Atomic.load(stop_flag, std.sync.Ordering.Acquire) != 0u64 { http.TickAction.Stop } else { http.TickAction.Continue }
+            })
+            let cok: bool = cli.join_ok()
+            match served {
+                .Ok(_) => {},
+                .Err(err) => { std.sys.Stdio.write_out("serve err ${std.text.show(err)}\n") ?? () },
+            }
+            cok
+        }
+        let _ = std.sync.Atomic.into_inner<u64>(move stop_flag)
+        assert client_ok
+    }
+}
+priv layer MtWorker(route_id: u32): http.WorkerHandler needs { std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == route_id {
+            let id: str = req.param(0u64) ?? ""
+            let r: http.Response = http.Response.text(200u16, "worker:$id")
+            http.Outcome.Reply(http.Response.with_header(move r, "X-Worker", "1"))
+        } else {
+            http.Outcome.Reply(http.Response.text(404u16, "no-worker-route"))
+        }
+    }
+}
+
+priv fn mt_worker_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    mt_wait_ready(port)
+    let srv: LiveServer = LiveServer { port }
+    let ok: bool = true
+    for i in 0..12u64 {
+        let r = vein.live_get(srv, "/work/w$i")
+        if !r.is(200u16) { ok = false; break }
+        if r.header("X-Worker") != .Some("1") { ok = false; break }
+        if r.text() != "worker:w$i" { ok = false; break }
+    }
+    let seen: Vec<str> = []
+    for _i in 0..24u64 {
+        let r = vein.live_get(srv, "/tid")
+        if !r.is(200u16) { ok = false; break }
+        let t: str = r.text()
+        if !seen.contains(t) { seen.push(t) }
+    }
+    if seen.len() < 2u64 { ok = false }
+    stop_flag.store(1u64, std.sync.Ordering.Release)
+    ok
+}
+
+test "mt workers: each shard runs its own WorkerPool and normal routes across shards" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}), MtWorker(0u32) } {
+        let port_opt: Option<u16> = live_ephemeral_port()
+        let .Some(port) = port_opt else { assert false; return }
+        let port_text: str = ""
+        port_text.push_u64(port.to_u64())
+        let addr: str = "127.0.0.1:$port_text"
+        let stop_flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let client_ok: bool = scope {
+            let cli = fork { mt_worker_client(port, stop_flag) }
+            let served: Result<(), Error> = try run_exchange_workers_threads_with(|mut e: Engine| -> () {
+                e.get_worker_named("mt_work", "/work/:id", mt_tid)
+                e.get("/tid", mt_tid)
+                e.set_worker_pool(WorkerPoolConfig { workers: 2u64, max_in_flight: 16u64, retry_after_secs: Option.Some(1u64) })
+                e.set_server_config(ServerConfig { drain_ms: 500u64 })
+            }, addr, 4u64, |_ms: u64, _jobs: JobQueue| -> http.TickAction {
+                if std.sync.Atomic.load(stop_flag, std.sync.Ordering.Acquire) != 0u64 { http.TickAction.Stop } else { http.TickAction.Continue }
+            })
+            let cok: bool = cli.join_ok()
+            match served {
+                .Ok(_) => {},
+                .Err(err) => { std.sys.Stdio.write_out("serve err ${std.text.show(err)}\n") ?? () },
+            }
+            cok
+        }
+        let _ = std.sync.Atomic.into_inner<u64>(move stop_flag)
+        assert client_ok
+    }
+}
+priv fn mt_shutdown_client(port: u16) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    mt_wait_ready(port)
+    let srv: LiveServer = LiveServer { port }
+    let r = vein.live_get(srv, "/shutdown")
+    let text: str = r.text()
+    r.is(200u16) && text == "bye"
+}
+
+@timeout(ms: 10000)
+test "mt: handler-requested shutdown drains every shard and returns from run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+        let port_opt: Option<u16> = live_ephemeral_port()
+        let .Some(port) = port_opt else { assert false; return }
+        let port_text: str = ""
+        port_text.push_u64(port.to_u64())
+        let addr: str = "127.0.0.1:$port_text"
+        let served_ok: bool = false
+        let client_ok: bool = false
+        scope {
+            let cli = fork { mt_shutdown_client(port) }
+            let served: Result<(), Error> = try run_exchange_threads(|mut e: Engine| -> () {
+                e.get("/tid", mt_tid)
+                e.get("/shutdown", mt_shutdown)
+                e.set_server_config(ServerConfig { drain_ms: 300u64 })
+            }, addr, 4u64)
+            client_ok = cli.join_ok()
+            match served {
+                .Ok(_) => { served_ok = true },
+                .Err(_) => {},
+            }
+        }
+        assert served_ok
+        assert client_ok
+    }
+}
+
+@timeout(ms: 10000)
+test "mt: route conflict is reported from shard compilation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+        let res: Result<(), Error> = try run_exchange_threads(|mut e: Engine| -> () {
+            e.get("/dup", mt_tid)
+            e.get("/dup", mt_tid)
+        }, "127.0.0.1:0", 2u64)
+        let is_conflict: bool = match res {
+            .Err(Error.RouteConflict { .. }) => true,
+            _ => false,
+        }
+        assert is_conflict
+    }
+}
+
+@timeout(ms: 10000)
+test "mt: single-reactor http.SseHub.Memory fails closed with SSE routes on multiple shards" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([9u8; 16]), http.SseHubConfig {}),
+    } {
+        let res: Result<(), Error> = try run_exchange_threads(|mut e: Engine| -> () {
+            e.sse("/events", mt_sse)
+        }, "127.0.0.1:0", 2u64)
+        let refused: bool = match res {
+            .Err(Error.ServeFailed { .. }) => true,
+            _ => false,
+        }
+        assert refused
+    }
+}
+
+@timeout(ms: 10000)
+test "mt: tick hook fires on supervisor task and Stop drains shards" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+        let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let served: Result<(), Error> = try run_exchange_threads_with(|mut e: Engine| -> () {
+            e.get("/tid", mt_tid)
+        }, "127.0.0.1:0", 3u64, |_ms: u64, _jobs: JobQueue| -> http.TickAction {
+            let n: u64 = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+            if n >= 3u64 { http.TickAction.Stop } else { http.TickAction.Continue }
+        })
+        let ok: bool = match served { .Ok(_) => true, .Err(_) => false }
+        let n: u64 = std.sync.Atomic.into_inner<u64>(move ticks)
+        assert ok
+        assert n >= 3u64
+    }
+}
+
+priv fn mt_enqueue_client(port: u16) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    mt_wait_ready(port)
+    let srv: LiveServer = LiveServer { port }
+    let sent: bool = false
+    for _i in 0..100u64 {
+        let r = vein.live_post_json(srv, "/enqueue", "{}")
+        if r.is(201u16) {
+            sent = true
+            break
+        }
+        let _ = try std.tasks.sleep(std.time.millis(2i64))
+    }
+    sent
+}
+
+@timeout(ms: 10000)
+test "mt: tick hook receives the shared JobQueue and drains handler jobs once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+        let port_opt: Option<u16> = live_ephemeral_port()
+        let .Some(port) = port_opt else { assert false; return }
+        let port_text: str = ""
+        port_text.push_u64(port.to_u64())
+        let addr: str = "127.0.0.1:$port_text"
+        let drained: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let served_ok: bool = false
+        let client_ok: bool = false
+        scope {
+            let cli = fork { mt_enqueue_client(port) }
+            let served: Result<(), Error> = try run_exchange_threads_with(|mut e: Engine| -> () {
+                e.post("/enqueue", mt_enqueue)
+                e.set_server_config(ServerConfig { tick_ms: Option.Some(5u64), drain_ms: 200u64 })
+            }, addr, 2u64, |_ms: u64, jobs: JobQueue| -> http.TickAction {
+                let mut_n: u64 = 0u64
+                while mut_n < 8u64 {
+                    match JobQueue.pop(jobs) {
+                        .Some(job) => {
+                            if job.kind == "mt.job" {
+                                let _ = drained.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            }
+                            mut_n += 1u64
+                        },
+                        .None => break,
+                    }
+                }
+                if std.sync.Atomic.load(drained, std.sync.Ordering.Acquire) >= 1u64 {
+                    http.TickAction.Stop
+                } else {
+                    http.TickAction.Continue
+                }
+            })
+            client_ok = cli.join_ok()
+            match served {
+                .Ok(_) => { served_ok = true },
+                .Err(_) => {},
+            }
+        }
+        let n: u64 = std.sync.Atomic.into_inner<u64>(move drained)
+        assert served_ok
+        assert client_ok
+        assert n >= 1u64
+    }
+}

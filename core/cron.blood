@@ -242,8 +242,11 @@ pub fn Engine.cron(mut e: Engine, expr: str, name: str, h: fn(mut CronTask) -> (
         expr: expr.trim().clone(),
         handler: .Some(h),
     })
+    let jobs_len: u64 = e.cron_jobs.len()
     std.sync.Shared.with_mutex<CronState, ()>(e.cron, |mut st: CronState| -> () {
-        st.next.push(-1i64)
+        if st.next.len() < jobs_len {
+            st.next.push(-1i64)
+        }
     })
     .Ok(())
 }
@@ -266,8 +269,11 @@ pub fn Engine.cron_job(mut e: Engine, expr: str, kind: str, payload: str) -> Res
         job_kind: kind.clone(),
         job_payload: payload.clone(),
     })
+    let jobs_len: u64 = e.cron_jobs.len()
     std.sync.Shared.with_mutex<CronState, ()>(e.cron, |mut st: CronState| -> () {
-        st.next.push(-1i64)
+        if st.next.len() < jobs_len {
+            st.next.push(-1i64)
+        }
     })
     .Ok(())
 }
