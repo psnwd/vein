@@ -655,6 +655,58 @@ pub fn xml_to_json(body: str) -> Option<str> {
     xml_to_json_text(body)
 }
 
+/// Config-oriented XML -> JSON: the root element is dropped, child elements become object
+/// fields, and repeated sibling names (two or more) become arrays. Unlike [[xml_to_json]],
+/// single-child wrappers such as `<config><name>demo</name></config>` stay objects rather than
+/// becoming one-element arrays, so nested config maps and single-entry profiles round-trip.
+priv fn xml_config_node_to_jval(node: XNode) -> JVal {
+    let fields: Vec<(str, JVal)> = []
+    for pair in node.attrs {
+        fields.push((pair.0.clone(), text_to_jval(pair.1)))
+    }
+    if node.children.len() > 0u64 {
+        let names: Vec<str> = []
+        let values: Vec<Vec<JVal>> = []
+        for i in 0..node.children.len() {
+            let cname: str = node.children[i].name.clone()
+            let cval: JVal = xml_config_node_to_jval(node.children[i].clone())
+            match find_str_index(names, cname) {
+                .Some(gi) => { values[gi].push(move cval) },
+                .None => {
+                    names.push(cname)
+                    let one: Vec<JVal> = []
+                    one.push(move cval)
+                    values.push(move one)
+                },
+            }
+        }
+        for gi in 0..names.len() {
+            if values[gi].len() > 1u64 {
+                fields.push((names[gi].clone(), JVal.Arr(values[gi].clone())))
+            } else if values[gi].len() == 1u64 {
+                fields.push((names[gi].clone(), values[gi][0u64].clone()))
+            }
+        }
+        return JVal.Obj(fields)
+    }
+    let text: str = node.text.trim().clone()
+    if fields.len() == 0u64 {
+        return text_to_jval(text)
+    }
+    if text.len() > 0u64 {
+        fields.push(("text", text_to_jval(text)))
+    }
+    JVal.Obj(fields)
+}
+
+/// Parses an XML config document into JSON text for `Engine.load_config_xml` /
+/// `Engine.load_config_text(..., "xml")`: root dropped, single-child wrappers stay objects,
+/// repeated siblings become arrays, scalars are coerced like JSON values.
+pub fn xml_config_to_json(body: str) -> Option<str> {
+    let .Some(root) = xml_parse_doc(body) else { return .None }
+    let tree: JVal = xml_config_node_to_jval(root)
+    .Some(jv_to_json(tree))
+}
 /// Parses YAML (block mappings / sequences, flow collections, quoted and plain scalars,
 /// comments) into JSON text. `None` for malformed input or unsupported features.
 pub fn yaml_to_json(body: str) -> Option<str> {

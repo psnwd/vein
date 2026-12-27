@@ -1,0 +1,208 @@
+namespace vein.tests
+
+// Multi-format config loading: JSON, YAML, XML, TOML, .env/.properties and auto-detection by
+// file extension, including nested config flattening and profiles.
+
+priv fn cf_json_text() -> str {
+    r#"{"max_body":2048,"max_conns":32,"drain_ms":1500,"queue_at_cap":true,"config":{"app_name":"demo","port":8080,"debug":false,"db":{"host":"localhost","port":5432},"tags":["a","b"]},"profiles":{"production":{"max_body":4096,"config":{"app_name":"prod"}}}}"#
+}
+
+priv fn cf_yaml_text() -> str {
+    "max_body: 4096\nmax_conns: 48\nmethod_not_allowed: true\nconfig:\n  app_name: demo\n  port: 8080\n  db:\n    host: localhost\n    port: 5432\nprofiles:\n  production:\n    max_body: 8192\n    config:\n      app_name: prod\n"
+}
+
+priv fn cf_xml_text() -> str {
+    "<server><max_body>8192</max_body><config><app_name>demo</app_name><db><host>localhost</host><port>5432</port></db></config><profiles><production><max_body>16384</max_body><config><app_name>prod</app_name></config></production></profiles></server>"
+}
+
+priv fn cf_env_text() -> str {
+    "# app settings\nexport APP_NAME=demo\nAPP_ADDR=127.0.0.1:9090\nQUOTED=\"hello\\nworld\"\nSINGLE='a # b'\nINLINE=value # trailing comment\nURL=https://example.test/path#frag\nEMPTY=\nVEIN_MAX_BODY=7777\nVEIN_QUEUE_AT_CAP=true\nDUP=first\nDUP=second\n"
+}
+
+test "config: JSON loads fields, nested config values, lists and profiles" {
+    let e = vein.new()
+    let res = e.load_config_json(cf_json_text())
+    assert res is .Ok(_)
+    let sc = e.server_config()
+    assert sc.max_body == 2048u64
+    assert sc.max_conns == 32u64
+    assert sc.drain_ms == 1500u64
+    assert sc.queue_at_cap == true
+    assert e.config("app_name") == .Some("demo")
+    assert e.config("port") == .Some("8080")
+    assert e.config("debug") == .Some("false")
+    assert e.config("db.host") == .Some("localhost")
+    assert e.config("db.port") == .Some("5432")
+    assert e.config("tags") == .Some("[\"a\",\"b\"]")
+    e.close()
+
+    let p = vein.new()
+    let pres = p.load_config_json(cf_json_text(), "production")
+    assert pres is .Ok(_)
+    assert p.server_config().max_body == 4096u64
+    assert p.config("app_name") == .Some("prod")
+    p.close()
+
+    let missing = vein.new()
+    assert missing.load_config_json(cf_json_text(), "staging") is .Err(_)
+    missing.close()
+}
+
+test "config: YAML loads block mappings, scalars, nested config and profiles" {
+    let e = vein.new()
+    let res = e.load_config_yaml(cf_yaml_text())
+    assert res is .Ok(_)
+    let sc = e.server_config()
+    assert sc.max_body == 4096u64
+    assert sc.max_conns == 48u64
+    assert vein.Engine.method_not_allowed_enabled(e)
+    assert e.config("app_name") == .Some("demo")
+    assert e.config("port") == .Some("8080")
+    assert e.config("db.host") == .Some("localhost")
+    assert e.config("db.port") == .Some("5432")
+    e.close()
+
+    let p = vein.new()
+    let pres = p.load_config_yaml(cf_yaml_text(), "production")
+    assert pres is .Ok(_)
+    assert p.server_config().max_body == 8192u64
+    assert p.config("app_name") == .Some("prod")
+    p.close()
+
+    let bad = vein.new()
+    assert bad.load_config_yaml("max_body: [unclosed\n") is .Err(_)
+    bad.close()
+}
+
+test "config: XML loads elements, nested config and profiles" {
+    let e = vein.new()
+    let res = e.load_config_xml(cf_xml_text())
+    assert res is .Ok(_)
+    assert e.server_config().max_body == 8192u64
+    assert e.config("app_name") == .Some("demo")
+    assert e.config("db.host") == .Some("localhost")
+    assert e.config("db.port") == .Some("5432")
+    e.close()
+
+    let p = vein.new()
+    let pres = p.load_config_xml(cf_xml_text(), "production")
+    assert pres is .Ok(_)
+    assert p.server_config().max_body == 16384u64
+    assert p.config("app_name") == .Some("prod")
+    p.close()
+
+    let bad = vein.new()
+    assert bad.load_config_xml("<server><max_body>1</server>") is .Err(_)
+    bad.close()
+}
+
+test "config: parse_env_file handles comments, export, quotes, escapes, inline comments and duplicates" {
+    let parsed = vein.parse_env_file(cf_env_text())
+    let .Ok(entries) = parsed else { assert false; return }
+    assert entries.get_cloned("APP_NAME") == .Some("demo")
+    assert entries.get_cloned("APP_ADDR") == .Some("127.0.0.1:9090")
+    assert entries.get_cloned("QUOTED") == .Some("hello\nworld")
+    assert entries.get_cloned("SINGLE") == .Some("a # b")
+    assert entries.get_cloned("INLINE") == .Some("value")
+    assert entries.get_cloned("URL") == .Some("https://example.test/path#frag")
+    assert entries.get_cloned("EMPTY") == .Some("")
+    assert entries.get_cloned("DUP") == .Some("second")
+
+    // UTF-8 BOM and colon-less lines.
+    let bom_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_buf.push_byte(0xEFu8)
+    bom_buf.push_byte(0xBBu8)
+    bom_buf.push_byte(0xBFu8)
+    bom_buf.push_str("APP=bom\n")
+    let bom_text: str = std.bytes.to_str(bom_buf.view_of()) ?? ""
+    let bom = vein.parse_env_file(bom_text)
+    let .Ok(bom_entries) = bom else { assert false; return }
+    assert bom_entries.get_cloned("APP") == .Some("bom")
+    assert vein.parse_env_file("NO_EQUALS") is .Err(_)
+    assert vein.parse_env_file("BAD KEY=x") is .Err(_)
+    assert vein.parse_env_file("A=\"unterminated\n") is .Err(_)
+    assert vein.parse_env_file("A='unterminated\n") is .Err(_)
+    assert vein.parse_env_file("A=\"x\" trailing\n") is .Err(_)
+}
+
+test "config: load_config_env merges keys into config and applies VEIN_* server settings" {
+    let e = vein.new()
+    let res = e.load_config_env(cf_env_text())
+    assert res is .Ok(_)
+    assert e.config("APP_NAME") == .Some("demo")
+    assert e.config("INLINE") == .Some("value")
+    assert e.config("DUP") == .Some("second")
+    let sc = e.server_config()
+    assert sc.max_body == 7777u64
+    assert sc.queue_at_cap == true
+    e.close()
+}
+
+test "config: Engine.env_var prefers process environment over .env config entries" {
+    provide { std.sys.Env.Test } {
+        let e = vein.new()
+        let res = e.load_config_env(cf_env_text())
+        assert res is .Ok(_)
+        std.sys.Env.Test.set("APP_NAME", "from-process")
+        assert e.env_var("APP_NAME") == .Some("from-process")
+        assert e.env_var("APP_ADDR") == .Some("127.0.0.1:9090")
+        assert e.env_var("MISSING_KEY") is .None
+        e.close()
+    }
+}
+
+test "config: load_config_file detects toml, json, yaml, yml, xml, env and properties by extension" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/conf")?
+        std.sys.write_text("/conf/app.toml", "max_body = 101\n[config]\napp_name = \"toml\"\n")?
+        std.sys.write_text("/conf/app.json", "{\"max_body\":102,\"config\":{\"app_name\":\"json\"}}")?
+        std.sys.write_text("/conf/app.yaml", "max_body: 103\nconfig:\n  app_name: yaml\n")?
+        std.sys.write_text("/conf/app.yml", "max_body: 104\nconfig:\n  app_name: yml\n")?
+        std.sys.write_text("/conf/app.xml", "<app><max_body>105</max_body><config><app_name>xml</app_name></config></app>")?
+        std.sys.write_text("/conf/.env", "APP_NAME=env\nVEIN_MAX_BODY=106\n")?
+        std.sys.write_text("/conf/.env.production", "APP_NAME=env-prod\nVEIN_MAX_BODY=107\n")?
+        std.sys.write_text("/conf/app.properties", "! properties comment\napp.name=properties\nAPP_MODE=fast\n")?
+
+        let cases: Vec<(str, u64, str, str)> = [
+            ("/conf/app.toml", 101u64, "app_name", "toml"),
+            ("/conf/app.json", 102u64, "app_name", "json"),
+            ("/conf/app.yaml", 103u64, "app_name", "yaml"),
+            ("/conf/app.yml", 104u64, "app_name", "yml"),
+            ("/conf/app.xml", 105u64, "app_name", "xml"),
+            ("/conf/.env", 106u64, "APP_NAME", "env"),
+            ("/conf/.env.production", 107u64, "APP_NAME", "env-prod"),
+        ]
+        for c in cases {
+            let e = vein.new()
+            let res = e.load_config_file(c.0.clone())
+            assert res is .Ok(_)
+            assert e.server_config().max_body == c.1
+            assert e.config(c.2.clone()) == .Some(c.3.clone())
+            e.close()
+        }
+
+        let props = vein.new()
+        let pres = props.load_config_file("/conf/app.properties")
+        assert pres is .Ok(_)
+        assert props.config("app.name") == .Some("properties")
+        assert props.config("APP_MODE") == .Some("fast")
+        props.close()
+
+        let unknown = vein.new()
+        assert unknown.load_config_file("/conf/app.conf") is .Err(_)
+        unknown.close()
+        let missing = vein.new()
+        assert missing.load_config_file("/conf/nope.yaml") is .Err(_)
+        missing.close()
+    }
+}
+
+test "config: malformed structured documents and bad formats return errors" {
+    let e = vein.new()
+    assert e.load_config_json("{not json") is .Err(_)
+    assert e.load_config_json("{\"max_body\":\"oops\"}") is .Err(_)
+    assert e.load_config_text("x", "ini") is .Err(_)
+    assert e.load_config_text("max_body = 1", "toml") is .Ok(_)
+    assert e.server_config().max_body == 1u64
+    e.close()
+}

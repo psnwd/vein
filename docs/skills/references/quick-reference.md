@@ -186,10 +186,15 @@ Jobs and cron: `e.job_queue()` returns a `JobQueue`; `c.enqueue_job(...)`; `e.cr
 - Startup sentinels: `e.sentinel(name, check)` with `fn() -> Option<str>`,
   `e.check_sentinels() -> Option<vein.SentinelFailure>`, `e.sentinel_count()`; `run*` fails with
   `vein.Error.SentinelFailed { name, message }` when a check returns `.Some(msg)`.
-- `e.apply_config_options(opts)`, `e.load_config_toml(text, profile = "")`,
-  `e.load_config_file(path, profile = "")` (needs `std.sys.Fs`), `e.apply_env_config()` (needs
-  `std.sys.Env`). Config keys are read with `c.config("key")`, `c.config_u64/i64/f64/bool`,
-  `e.config_u64` and `e.config_bool`.
+- `e.apply_config_options(opts)`, `e.load_config_text(text, format, profile = "")`,
+  `e.load_config_toml/json/yaml/xml(text, profile = "")`, `e.load_config_env(text)`,
+  `e.load_config_file(path, profile = "")` (needs `std.sys.Fs`; detects `.toml`, `.json`,
+  `.yaml`/`.yml`, `.xml`, `.env`/`.env.*`, `.properties`), `e.apply_env_config()` (needs
+  `std.sys.Env`), `e.env_var(name)` (needs `std.sys.Env`; process env first, then engine
+  config), `vein.parse_env_file(text)` and `vein.load_env_file(path)`
+  (`Result<Map<str, str>, str>`). Nested structured `config` maps flatten with dot keys; `.env`
+  entries go into engine config and `VEIN_*` keys update server settings. Config keys are read
+  with `c.config("key")`, `c.config_u64/i64/f64/bool`, `e.config_u64` and `e.config_bool`.
 - `e.seed_entropy()` in `main` (inside `provide { std.sys.Host }`) enables seeded randomness
   helpers in handlers.
 - TOML profiles use `[profiles.<name>]`; env variables are `VEIN_MAX_BODY`, `VEIN_MAX_CONNS`,

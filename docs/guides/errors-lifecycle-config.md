@@ -59,16 +59,36 @@ attach order after an error catcher handled a `>= 400` status. Attaching a fairi
 existing name replaces it in place. `e.fairing_count()` and `e.fairing_names()` inspect the
 registry. Request-body fairings (`on_data`) have no counterpart because bodies are buffered.
 
-## Config files (TOML)
+## Config files and environment files
 
-`e.apply_config_options(opts)` applies a `vein.ConfigOptions` value; `e.load_config_toml(text,
-profile = "")` and `e.load_config_file(path, profile = "")` (needs `std.sys.Fs`) parse TOML
-into it. Non-zero numeric fields update the pending `ServerConfig` (and `max_body`, `tick_ms`,
-`method_not_allowed`, `ws_max_message`); `[config]` entries are merged into `e.cfg`; when
-`profile` is non-empty the matching `[profiles.<profile>]` table is applied on top. Unknown
-fields are ignored; malformed TOML or unknown profiles return `.Err(message)`. Both loaders
-return `Result<(), str>` directly (match on the result; do not wrap the call in `try`, because the
+`e.apply_config_options(opts)` applies a `vein.ConfigOptions` value. The loaders return
+`Result<(), str>` directly (match on the result; do not wrap the call in `try`, because the
 compiler rejects `try` on a non-failing call).
+
+Structured formats use the same fields as `ConfigOptions` at top level, an optional `config`
+map of application keys, and optional `profiles.<name>` overrides. Supported formats are TOML,
+JSON, YAML (Vein's block/flow subset), and XML:
+
+```blood
+e.load_config_toml(text, profile = "")      // [profiles.<name>], [config]
+e.load_config_json(text, profile = "")      // {"profiles": {...}, "config": {...}}
+e.load_config_yaml(text, profile = "")      // profiles:/config: mappings
+e.load_config_xml(text, profile = "")       // <profiles><name>...</name></profiles>
+e.load_config_env(text)                     // dotenv / .properties key=value pairs
+e.load_config_text(text, "yaml", profile = "")   // explicit format name
+e.load_config_file(path, profile = "")      // needs std.sys.Fs; detects format by extension
+```
+
+`load_config_file` detects `.toml`, `.json`, `.yaml`/`.yml`, `.xml`, `.env` / `.env.*`, and
+`.properties` (case-insensitive). Unknown extensions return `.Err("unsupported config format:
+...")`; read, parse and unknown-profile failures return `.Err(message)`.
+
+Non-zero numeric fields update the pending `ServerConfig` (and `max_body`, `tick_ms`,
+`method_not_allowed`, `ws_max_message`); booleans update `queue_at_cap` / `method_not_allowed`.
+`config` entries are merged into engine config (`e.config("key")`, `e.set_config`). Nested
+config objects are flattened with dot keys (`config: { db: { host: "localhost" } }` becomes
+`db.host = "localhost"`); numbers, booleans and null become their JSON text, and lists are
+stored as compact JSON. Unknown top-level fields are ignored.
 
 ```toml
 max_body = 12345
@@ -81,9 +101,79 @@ max_body = 99999
 app_name = "prod"
 ```
 
-`e.apply_env_config()` (needs `std.sys.Env`) overlays `VEIN_*` variables on the engine:
-`VEIN_MAX_BODY`, `VEIN_MAX_CONNS`, `VEIN_DRAIN_MS`, `VEIN_IDLE_MS`, `VEIN_READ_PROGRESS_MS`,
-`VEIN_WRITE_MS`, `VEIN_LINGER_MS`, `VEIN_LINGER_MAX_BYTES`, `VEIN_MAX_REQUESTS`,
-`VEIN_MAX_CHUNKED_WIRE`, `VEIN_TICK_MS`, `VEIN_QUEUE_AT_CAP`, `VEIN_METHOD_NOT_ALLOWED`,
-`VEIN_WS_MAX_MESSAGE` (unset/malformed ignored). Apply TOML first, then env, for standard
-file < environment precedence. `vein.Engine.method_not_allowed_enabled(e)` reads the flag.
+```yaml
+max_body: 12345
+max_conns: 64
+config:
+  app_name: demo
+  db:
+    host: localhost
+profiles:
+  production:
+    max_body: 99999
+    config:
+      app_name: prod
+```
+
+```json
+{
+  "max_body": 12345,
+  "config": { "app_name": "demo" },
+  "profiles": { "production": { "max_body": 99999, "config": { "app_name": "prod" } } }
+}
+```
+
+```xml
+<server>
+  <max_body>12345</max_body>
+  <config>
+    <app_name>demo</app_name>
+  </config>
+  <profiles>
+    <production>
+      <max_body>99999</max_body>
+      <config><app_name>prod</app_name></config>
+    </production>
+  </profiles>
+</server>
+```
+
+XML config parsing drops the root element, keeps single-child wrappers as objects (so a
+one-entry `config` or `profiles` block works), turns repeated sibling names into arrays, and
+coerces scalar text like JSON values.
+
+### `.env` and `.properties`
+
+`e.load_config_file(".env")` (or `.env.local`, `.env.production`, `.properties`) parses flat
+`KEY=VALUE` files. Entries are merged into engine config under their exact keys, and recognized
+`VEIN_*` keys update server settings like `apply_env_config`. `vein.parse_env_file(text)` and
+`vein.load_env_file(path)` return the parsed `Map<str, str>` for custom consumers.
+
+```dotenv
+# comments start with # or !
+export APP_NAME=demo
+APP_ADDR=127.0.0.1:8080
+QUOTED="line1\nline2"
+SINGLE='literal # value'
+INLINE=value # trailing comment
+VEIN_MAX_BODY=4194304
+```
+
+Supported syntax: blank lines and `#`/`!` comments, optional `export ` prefix, unquoted values
+with inline `#` comments after whitespace, single-quoted literals, double-quoted values with
+`\n`, `\r`, `\t`, `\\`, `\"` escapes, and later duplicate keys overriding earlier ones. No
+variable interpolation is performed. Malformed lines return `.Err("env config line N: ...")`.
+Flat files do not have profiles; use separate files (for example `.env.production`).
+
+Process environment variables are not mutated by loading a file. `e.env_var("APP_NAME")` (needs
+`std.sys.Env`) reads the process environment first and falls back to the engine config entry,
+so real environment variables override `.env` values; `e.configure`/app code can also read
+`e.config("APP_NAME")` directly.
+
+`e.apply_env_config()` (needs `std.sys.Env`) overlays `VEIN_*` process environment variables on
+the engine: `VEIN_MAX_BODY`, `VEIN_MAX_CONNS`, `VEIN_DRAIN_MS`, `VEIN_IDLE_MS`,
+`VEIN_READ_PROGRESS_MS`, `VEIN_WRITE_MS`, `VEIN_LINGER_MS`, `VEIN_LINGER_MAX_BYTES`,
+`VEIN_MAX_REQUESTS`, `VEIN_MAX_CHUNKED_WIRE`, `VEIN_TICK_MS`, `VEIN_QUEUE_AT_CAP`,
+`VEIN_METHOD_NOT_ALLOWED`, `VEIN_WS_MAX_MESSAGE` (unset/malformed ignored). For standard
+precedence, apply config files first, then `apply_env_config()`, so the process environment
+wins. `vein.Engine.method_not_allowed_enabled(e)` reads the flag.

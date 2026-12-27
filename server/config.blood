@@ -209,9 +209,10 @@ priv fn wait_cap_ms_cron(draining: bool, tick_ms: Option<u64>, now_ms: u64, next
     }
 }
 
-/// Declarative engine/settings loaded from TOML (`Engine.load_config_toml` /
-/// `Engine.load_config_file`). Zero/empty fields leave the current engine setting unchanged;
-/// `config` entries are merged into the engine config map (`Engine.set_config` keys).
+/// Declarative engine/settings loaded from structured config files (TOML, JSON, YAML, XML) or
+/// flat `.env`/`.properties` files (`Engine.load_config_*`). Zero/empty fields leave the current
+/// engine setting unchanged; `config` entries are merged into the engine config map
+/// (`Engine.set_config` keys).
 ///
 ///     # vein.toml
 ///     max_body = 4194304
@@ -258,10 +259,10 @@ pub struct ConfigOptions {
     pub config: Map<str, str> = Map.new(),
 }
 
-/// A TOML config document: the same fields as [`ConfigOptions`] at top level plus named profile
-/// overrides under `[profiles.<name>]`.
-@derive(std.Json, std.Eq, std.Show)
-priv struct ConfigFile {
+/// Raw structured config document decoded from JSON/YAML/XML/TOML. Top-level server fields use
+/// the same names as [`ConfigOptions`]; `config` values accept any JSON scalar/object/list.
+@derive(std.Json)
+priv struct RawConfigProfile {
     priv max_body: u64 = 0u64,
     priv max_conns: u64 = 0u64,
     priv drain_ms: u64 = 0u64,
@@ -276,8 +277,27 @@ priv struct ConfigFile {
     priv queue_at_cap: bool = false,
     priv method_not_allowed: bool = false,
     priv ws_max_message: u64 = 0u64,
-    priv config: Map<str, str> = Map.new(),
-    priv profiles: Map<str, ConfigOptions> = Map.new(),
+    priv config: Map<str, std.json.Value> = Map.new(),
+}
+
+@derive(std.Json)
+priv struct RawConfigFile {
+    priv max_body: u64 = 0u64,
+    priv max_conns: u64 = 0u64,
+    priv drain_ms: u64 = 0u64,
+    priv idle_ms: u64 = 0u64,
+    priv read_progress_ms: u64 = 0u64,
+    priv write_ms: u64 = 0u64,
+    priv linger_ms: u64 = 0u64,
+    priv linger_max_bytes: u64 = 0u64,
+    priv max_requests: u64 = 0u64,
+    priv max_chunked_wire: u64 = 0u64,
+    priv tick_ms: u64 = 0u64,
+    priv queue_at_cap: bool = false,
+    priv method_not_allowed: bool = false,
+    priv ws_max_message: u64 = 0u64,
+    priv config: Map<str, std.json.Value> = Map.new(),
+    priv profiles: Map<str, RawConfigProfile> = Map.new(),
 }
 
 /// Applies a [`ConfigOptions`] layer to the engine: non-zero numeric fields update the pending
@@ -307,62 +327,213 @@ pub fn Engine.apply_config_options(mut e: Engine, opts: ConfigOptions) {
     }
 }
 
-priv fn config_file_base(f: ConfigFile) -> ConfigOptions {
-    ConfigOptions {
-        max_body: f.max_body,
-        max_conns: f.max_conns,
-        drain_ms: f.drain_ms,
-        idle_ms: f.idle_ms,
-        read_progress_ms: f.read_progress_ms,
-        write_ms: f.write_ms,
-        linger_ms: f.linger_ms,
-        linger_max_bytes: f.linger_max_bytes,
-        max_requests: f.max_requests,
-        max_chunked_wire: f.max_chunked_wire,
-        tick_ms: f.tick_ms,
-        queue_at_cap: f.queue_at_cap,
-        method_not_allowed: f.method_not_allowed,
-        ws_max_message: f.ws_max_message,
-        config: f.config.clone(),
+/// Converts a structured `config` map into flat string config entries. Nested objects are
+/// flattened with dot-separated keys (`config: { db: { host: x } }` -> `db.host = "x"`), lists
+/// are stored as compact JSON, numbers/bools/null become their JSON text.
+priv fn config_map_from_values(values: Map<str, std.json.Value>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for key in values.keys_view() {
+        match values.get_view(key) {
+            .Some(v) => config_flatten_value(key, v, mut out),
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn config_join_key(prefix: str, key: str) -> str {
+    let out: str = ""
+    if prefix.len() > 0u64 {
+        out.push(prefix)
+        out.push(".")
+    }
+    out.push(key)
+    out
+}
+
+priv fn config_flatten_value(prefix: str, value: std.json.Value, mut out: Map<str, str>) {
+    match value {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0u64
+            while i < n {
+                let next: str = config_join_key(prefix, keys.get(i))
+                config_flatten_value(next, values.get(i), mut out)
+                i += 1u64
+            }
+        },
+        .List { items } => {
+            let encoded: str = "["
+            let n: u64 = items.len()
+            let i: u64 = 0u64
+            while i < n {
+                if i > 0u64 { encoded.push(",") }
+                encoded.push(std.json.Value.encode(items.get(i)))
+                i += 1u64
+            }
+            encoded.push("]")
+            out.insert(prefix.clone(), encoded)
+        },
+        .Null => { out.insert(prefix.clone(), "") },
+        .Bool { value: b } => { out.insert(prefix.clone(), if b { "true" } else { "false" }) },
+        .Number { value: n } => { out.insert(prefix.clone(), n.text.clone()) },
+        .Str { value: text } => { out.insert(prefix.clone(), text.clone()) },
     }
 }
 
-priv fn apply_config_toml(mut e: Engine, text: str, profile: str) -> Result<(), str> {
-    let json: Option<str> = toml_to_json(text)
-    let .Some(raw) = json else { return .Err("invalid TOML config") }
-    let parsed: Result<ConfigFile, std.json.Bad> = try std.json.decode<ConfigFile>(raw)
-    let .Ok(doc) = parsed else { return .Err("invalid config fields") }
-    let base: ConfigOptions = config_file_base(doc)
+priv fn raw_profile_to_options(move raw: RawConfigProfile) -> ConfigOptions {
+    let RawConfigProfile {
+        max_body, max_conns, drain_ms, idle_ms, read_progress_ms, write_ms, linger_ms,
+        linger_max_bytes, max_requests, max_chunked_wire, tick_ms, queue_at_cap,
+        method_not_allowed, ws_max_message, config,
+    } = move raw
+    ConfigOptions {
+        max_body,
+        max_conns,
+        drain_ms,
+        idle_ms,
+        read_progress_ms,
+        write_ms,
+        linger_ms,
+        linger_max_bytes,
+        max_requests,
+        max_chunked_wire,
+        tick_ms,
+        queue_at_cap,
+        method_not_allowed,
+        ws_max_message,
+        config: config_map_from_values(config),
+    }
+}
+
+priv fn apply_raw_config(mut e: Engine, move raw: RawConfigFile, profile: str) -> Result<(), str> {
+    let RawConfigFile {
+        max_body, max_conns, drain_ms, idle_ms, read_progress_ms, write_ms, linger_ms,
+        linger_max_bytes, max_requests, max_chunked_wire, tick_ms, queue_at_cap,
+        method_not_allowed, ws_max_message, config, profiles,
+    } = move raw
+    let base: ConfigOptions = ConfigOptions {
+        max_body,
+        max_conns,
+        drain_ms,
+        idle_ms,
+        read_progress_ms,
+        write_ms,
+        linger_ms,
+        linger_max_bytes,
+        max_requests,
+        max_chunked_wire,
+        tick_ms,
+        queue_at_cap,
+        method_not_allowed,
+        ws_max_message,
+        config: config_map_from_values(config),
+    }
     Engine.apply_config_options(mut e, base)
-    if profile.len() == 0u64 { return .Ok(()) }
-    match doc.profiles.lookup(profile) {
+    if profile.len() == 0u64 { return Result.Ok(()) }
+    match profiles.lookup(profile) {
         .Some(over) => {
-            let copied: ConfigOptions = over.clone()
-            Engine.apply_config_options(mut e, copied)
-            .Ok(())
+            let copied: RawConfigProfile = over.clone()
+            Engine.apply_config_options(mut e, raw_profile_to_options(copied))
+            Result.Ok(())
         },
         .None => {
             let msg: str = "unknown config profile: "
             msg.push(profile)
-            .Err(msg)
+            Result.Err(msg)
         },
     }
+}
+
+/// Applies a JSON-projected structured config document to the engine.
+priv fn apply_config_json_body(mut e: Engine, raw: str, profile: str, format_name: str) -> Result<(), str> {
+    let syntax_ok: bool = try {
+        let _ = std.json.Value.parse(raw)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !syntax_ok {
+        return Result.Err("invalid ${format_name} config")
+    }
+    let parsed: Result<RawConfigFile, std.json.Bad> = try std.json.decode<RawConfigFile>(raw)
+    let .Ok(doc) = parsed else { return Result.Err("invalid config fields") }
+    apply_raw_config(mut e, doc, profile)
+}
+
+/// Strips a leading UTF-8 BOM from config text when present.
+priv fn config_strip_bom(text: str) -> str {
+    if text.len() >= 3u64 && text.byte(0u64) == 0xEFu8 && text.byte(1u64) == 0xBBu8 && text.byte(2u64) == 0xBFu8 {
+        return text[3u64..].clone()
+    }
+    text.clone()
+}
+
+/// Applies a structured config document of the named format (`toml`, `json`, `yaml`/`yml`,
+/// `xml`) or a flat key/value file (`env`/`dotenv`, `properties`). On malformed input or an
+/// unknown profile returns `.Err(message)`.
+pub fn Engine.load_config_text(mut e: Engine, text: str, format: str, profile: str = "") -> Result<(), str> {
+    let fmt: str = std.text.ascii_lower_str(format.trim().clone())
+    let body: str = config_strip_bom(text)
+    if fmt == "env" || fmt == "dotenv" || fmt == "properties" || fmt == "props" {
+        return Engine.load_config_env(mut e, body)
+    }
+    if fmt == "json" {
+        return apply_config_json_body(mut e, body, profile, "json")
+    }
+    let converted: Option<str> = if fmt == "toml" {
+        toml_to_json(body)
+    } else if fmt == "yaml" || fmt == "yml" {
+        yaml_to_json_text(body)
+    } else if fmt == "xml" {
+        xml_config_to_json(body)
+    } else {
+        return Result.Err("unsupported config format: ${format}")
+    }
+    let .Some(raw) = converted else { return Result.Err("invalid ${fmt} config") }
+    apply_config_json_body(mut e, raw, profile, fmt)
+}
+
+/// Applies a JSON config document (same fields as [`ConfigOptions`], plus `config` and
+/// `profiles`). Malformed JSON or invalid fields answer `.Err(...)`; an unknown non-empty
+/// `profile` answers `.Err("unknown config profile: ...")`.
+pub fn Engine.load_config_json(mut e: Engine, text: str, profile: str = "") -> Result<(), str> {
+    Engine.load_config_text(mut e, text, "json", profile)
+}
+
+/// Applies a YAML config document (block mappings/sequences and flow collections supported by
+/// Vein's YAML subset) with the same fields and `profiles` support as JSON/TOML.
+pub fn Engine.load_config_yaml(mut e: Engine, text: str, profile: str = "") -> Result<(), str> {
+    Engine.load_config_text(mut e, text, "yaml", profile)
+}
+
+/// Applies an XML config document (root element dropped; child elements/attributes become
+/// fields; `config` and `profiles` work like JSON/TOML).
+pub fn Engine.load_config_xml(mut e: Engine, text: str, profile: str = "") -> Result<(), str> {
+    Engine.load_config_text(mut e, text, "xml", profile)
 }
 
 /// Applies a TOML config document (see [`ConfigOptions`]) to the engine, merging its top-level
 /// fields. When `profile` is non-empty, the matching `[profiles.<profile>]` table is applied on
 /// top. Unknown fields are ignored; malformed TOML answers `.Err(...)`.
 ///
-///     e.load_config_toml(std.sys.Env.var("VEIN_CONFIG") ?? "")?   // or pass file text
+///     e.load_config_file("vein.toml", std.sys.Env.var("VEIN_PROFILE") ?? "")?
 pub fn Engine.load_config_toml(mut e: Engine, text: str, profile: str = "") -> Result<(), str> {
-    apply_config_toml(mut e, text, profile)
+    Engine.load_config_text(mut e, text, "toml", profile)
 }
 
-/// Reads a TOML config file from disk and applies it (`Engine.load_config_toml`); needs
-/// `std.sys.Fs`. Read errors and parse errors are returned as `Err(message)`.
+/// Reads a config file from disk and applies it based on its name/extension:
+/// `.toml`, `.json`, `.yaml`/`.yml`, `.xml`, `.env`/`.env.*` (dotenv) or `.properties`.
+/// Needs `std.sys.Fs`; read, parse and format errors return `.Err(message)`.
 ///
-///     e.load_config_file("vein.toml", std.sys.Env.var("VEIN_PROFILE") ?? "")?
+///     e.load_config_file("vein.yaml", std.sys.Env.var("VEIN_PROFILE") ?? "")?
 pub fn Engine.load_config_file(mut e: Engine, path: str, profile: str = "") -> Result<(), str> needs { std.sys.Fs } {
+    let fmt_opt: Option<str> = config_format_for_path(path)
+    let .Some(fmt) = fmt_opt else {
+        let msg: str = "unsupported config format: "
+        msg.push(path)
+        return Result.Err(msg)
+    }
     let res: Option<str> = try {
         .Some(std.sys.Fs.read_text(path)?)
     } catch {
@@ -372,9 +543,258 @@ pub fn Engine.load_config_file(mut e: Engine, path: str, profile: str = "") -> R
     let .Some(text) = res else {
         let msg: str = "cannot read config file: "
         msg.push(path)
-        return .Err(msg)
+        return Result.Err(msg)
     }
-    apply_config_toml(mut e, text, profile)
+    Engine.load_config_text(mut e, text, fmt, profile)
+}
+
+/// Lowercased base filename format detection for config files.
+priv fn config_format_for_path(path: str) -> Option<str> {
+    let lower: str = std.text.ascii_lower_str(path)
+    let base: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lower.len() {
+        let b: u8 = lower.byte(i)
+        if b == '/' || b == '\\' { base = i + 1u64 }
+        i += 1u64
+    }
+    let name: str = lower[base..].clone()
+    if name == ".env" || name.starts_with(".env.") { return .Some("env") }
+    if name.ends_with(".toml") { return .Some("toml") }
+    if name.ends_with(".json") { return .Some("json") }
+    if name.ends_with(".yaml") || name.ends_with(".yml") { return .Some("yaml") }
+    if name.ends_with(".xml") { return .Some("xml") }
+    if name.ends_with(".properties") { return .Some("properties") }
+    .None
+}
+
+/// Parses a `.env` / properties document into key/value entries. Supports blank lines, `#`
+/// and `!` comments, optional `export ` prefix, unquoted values with inline `#` comments
+/// (after whitespace), single-quoted literals, double-quoted values with `\n`, `\r`, `\t`,
+/// `\\` and `\"` escapes, and later duplicate keys overriding earlier ones. Invalid lines
+/// answer `.Err("env config line N: ...")`. No variable interpolation is performed.
+pub fn parse_env_file(text: str) -> Result<Map<str, str>, str> {
+    let out: Map<str, str> = Map.new()
+    let body: str = config_strip_bom(text)
+    let lines: Vec<str> = body.split("\n")
+    let line_no: u64 = 0u64
+    for raw_line in lines {
+        line_no += 1u64
+        let line: str = raw_line.trim().clone()
+        if line.len() == 0u64 || line.byte(0u64) == '#' || line.byte(0u64) == '!' { continue }
+        let content: str = if line.starts_with("export ") || line.starts_with("export\t") {
+            line[7u64..].trim().clone()
+        } else {
+            line.clone()
+        }
+        let eq_opt: Option<u64> = try {
+            .Some(content.find("=")?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(eq_pos) = eq_opt else {
+            let msg: str = "env config line ${line_no}: expected KEY=VALUE"
+            return Result.Err(msg)
+        }
+        let key: str = content[..eq_pos].trim().clone()
+        if !config_env_key_valid(key) {
+            let msg: str = "env config line ${line_no}: invalid key"
+            return Result.Err(msg)
+        }
+        let raw_value: str = content[eq_pos + 1u64..].trim().clone()
+        match config_env_value(raw_value, line_no) {
+            .Ok(value) => { out.insert(key, value) },
+            .Err(msg) => return Result.Err(msg),
+        }
+    }
+    Result.Ok(out)
+}
+
+/// Reads and parses a `.env` file into key/value entries (process environment is not modified;
+/// see `Engine.load_config_file` and `Engine.env_var`). Needs `std.sys.Fs`.
+pub fn load_env_file(path: str) -> Result<Map<str, str>, str> needs { std.sys.Fs } {
+    let res: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = res else {
+        let msg: str = "cannot read env file: "
+        msg.push(path)
+        return Result.Err(msg)
+    }
+    parse_env_file(text)
+}
+
+priv fn config_env_key_valid(key: str) -> bool {
+    if key.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < key.len() {
+        let b: u8 = key.byte(i)
+        let letter: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        let rest: bool = (b >= '0' && b <= '9') || b == '.' || b == '-'
+        if i == 0u64 {
+            if !letter { return false }
+        } else if !letter && !rest {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn config_env_comment_ok(rest: str) -> bool {
+    let trimmed: str = rest.trim().clone()
+    trimmed.len() == 0u64 || trimmed.byte(0u64) == '#'
+}
+
+priv fn config_env_value(raw: str, line_no: u64) -> Result<str, str> {
+    if raw.len() == 0u64 { return Result.Ok("") }
+    let first: u8 = raw.byte(0u64)
+    if first == '"' {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let i: u64 = 1u64
+        let closed: bool = false
+        while i < raw.len() {
+            let b: u8 = raw.byte(i)
+            if b == '\\' && i + 1u64 < raw.len() {
+                i += 1u64
+                let e: u8 = raw.byte(i)
+                if e == 'n' { buf.push_byte(10u8) }
+                else if e == 'r' { buf.push_byte(13u8) }
+                else if e == 't' { buf.push_byte(9u8) }
+                else if e == '\\' { buf.push_byte('\\') }
+                else if e == '"' { buf.push_byte('"') }
+                else { buf.push_byte(e) }
+                i += 1u64
+            } else if b == '"' {
+                closed = true
+                i += 1u64
+                break
+            } else {
+                buf.push_byte(b)
+                i += 1u64
+            }
+        }
+        if !closed {
+            let msg: str = "env config line ${line_no}: unterminated double-quoted value"
+            return Result.Err(msg)
+        }
+        if !config_env_comment_ok(raw[i..].clone()) {
+            let msg: str = "env config line ${line_no}: unexpected text after quoted value"
+            return Result.Err(msg)
+        }
+        match try std.bytes.to_str(buf.view_of()) {
+            .Ok(text) => Result.Ok(text),
+            .Err(_) => {
+                let msg: str = "env config line ${line_no}: value is not valid UTF-8"
+                Result.Err(msg)
+            },
+        }
+    } else if first == '\'' {
+        let i: u64 = 1u64
+        let close_at: Option<u64> = .None
+        while i < raw.len() {
+            if raw.byte(i) == '\'' {
+                close_at = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        let .Some(end) = close_at else {
+            let msg: str = "env config line ${line_no}: unterminated single-quoted value"
+            return Result.Err(msg)
+        }
+        if !config_env_comment_ok(raw[end + 1u64..].clone()) {
+            let msg: str = "env config line ${line_no}: unexpected text after quoted value"
+            return Result.Err(msg)
+        }
+        Result.Ok(raw[1u64..end].clone())
+    } else {
+        let end: u64 = raw.len()
+        let i: u64 = 0u64
+        while i < raw.len() {
+            if raw.byte(i) == '#' && (i == 0u64 || raw.byte(i - 1u64) == ' ' || raw.byte(i - 1u64) == '\t') {
+                end = i
+                break
+            }
+            i += 1u64
+        }
+        Result.Ok(raw[..end].trim().clone())
+    }
+}
+
+/// Applies a `.env`/properties document to the engine: entries are merged into engine config
+/// (`Engine.set_config` keys, so `e.config("APP_NAME")` works), and recognized `VEIN_*` keys
+/// update server settings just like `Engine.apply_env_config`. Call `apply_env_config()`
+/// afterwards if process environment variables should win over the file for `VEIN_*` options.
+pub fn Engine.load_config_env(mut e: Engine, text: str) -> Result<(), str> {
+    let entries: Map<str, str> = match parse_env_file(text) {
+        .Ok(entries) => entries,
+        .Err(msg) => return Result.Err(msg),
+    }
+    let opts: ConfigOptions = env_options_from_map(entries)
+    Engine.apply_config_options(mut e, opts)
+    for key in entries.keys_view() {
+        match entries.get_cloned(key.clone()) {
+            .Some(v) => { e.cfg.insert(key.clone(), v) },
+            .None => {},
+        }
+    }
+    Result.Ok(())
+}
+
+/// Reads an environment variable from the process environment first, falling back to an engine
+/// config entry (for example one loaded from `.env` with `Engine.load_config_file`).
+pub fn Engine.env_var(e: Engine, name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => .Some(v),
+        .None => Engine.config(e, name),
+    }
+}
+
+priv fn map_u64(m: Map<str, str>, name: str) -> Option<u64> {
+    match m.get_view(name) {
+        .Some(raw) => try {
+            .Some(std.num.parse_u64(raw.trim())?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn map_bool(m: Map<str, str>, name: str) -> Option<bool> {
+    match m.get_view(name) {
+        .Some(raw) => {
+            let v: str = std.text.ascii_lower_str(raw.trim().clone())
+            if v == "1" || v == "true" || v == "yes" || v == "on" { .Some(true) }
+            else if v == "0" || v == "false" || v == "no" || v == "off" { .Some(false) }
+            else { .None }
+        },
+        .None => .None,
+    }
+}
+
+priv fn env_options_from_map(entries: Map<str, str>) -> ConfigOptions {
+    let opts: ConfigOptions = ConfigOptions {}
+    match map_u64(entries, "VEIN_MAX_BODY") { .Some(v) => { opts.max_body = v }, .None => {} }
+    match map_u64(entries, "VEIN_MAX_CONNS") { .Some(v) => { opts.max_conns = v }, .None => {} }
+    match map_u64(entries, "VEIN_DRAIN_MS") { .Some(v) => { opts.drain_ms = v }, .None => {} }
+    match map_u64(entries, "VEIN_IDLE_MS") { .Some(v) => { opts.idle_ms = v }, .None => {} }
+    match map_u64(entries, "VEIN_READ_PROGRESS_MS") { .Some(v) => { opts.read_progress_ms = v }, .None => {} }
+    match map_u64(entries, "VEIN_WRITE_MS") { .Some(v) => { opts.write_ms = v }, .None => {} }
+    match map_u64(entries, "VEIN_LINGER_MS") { .Some(v) => { opts.linger_ms = v }, .None => {} }
+    match map_u64(entries, "VEIN_LINGER_MAX_BYTES") { .Some(v) => { opts.linger_max_bytes = v }, .None => {} }
+    match map_u64(entries, "VEIN_MAX_REQUESTS") { .Some(v) => { opts.max_requests = v }, .None => {} }
+    match map_u64(entries, "VEIN_MAX_CHUNKED_WIRE") { .Some(v) => { opts.max_chunked_wire = v }, .None => {} }
+    match map_u64(entries, "VEIN_TICK_MS") { .Some(v) => { opts.tick_ms = v }, .None => {} }
+    match map_bool(entries, "VEIN_QUEUE_AT_CAP") { .Some(v) => { opts.queue_at_cap = v }, .None => {} }
+    match map_bool(entries, "VEIN_METHOD_NOT_ALLOWED") { .Some(v) => { opts.method_not_allowed = v }, .None => {} }
+    match map_u64(entries, "VEIN_WS_MAX_MESSAGE") { .Some(v) => { opts.ws_max_message = v }, .None => {} }
+    opts
 }
 
 /// Parses an unsigned decimal environment variable, or `None` when unset/malformed.
@@ -409,7 +829,7 @@ priv fn env_bool(name: str) -> Option<bool> needs { std.sys.Env } {
 /// `VEIN_READ_PROGRESS_MS`, `VEIN_WRITE_MS`, `VEIN_LINGER_MS`, `VEIN_LINGER_MAX_BYTES`,
 /// `VEIN_MAX_REQUESTS`, `VEIN_MAX_CHUNKED_WIRE`, `VEIN_TICK_MS`, `VEIN_QUEUE_AT_CAP`,
 /// `VEIN_METHOD_NOT_ALLOWED`, `VEIN_WS_MAX_MESSAGE`. Unset/malformed variables are ignored.
-/// Precedence: apply TOML config first, then call this to let the environment win.
+/// Precedence: apply config files first, then call this to let the process environment win.
 pub fn Engine.apply_env_config(mut e: Engine) needs { std.sys.Env } {
     let opts: ConfigOptions = ConfigOptions {}
     match env_u64("VEIN_MAX_BODY") { .Some(v) => { opts.max_body = v }, .None => {} }

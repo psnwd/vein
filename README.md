@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.25" src="https://img.shields.io/badge/Blood-0.0.25-e6194b?style=flat-square"></a>
-  <a href="#tests"><img alt="257 tests passing" src="https://img.shields.io/badge/tests-257%20passing-2ea043?style=flat-square"></a>
+  <a href="#tests"><img alt="265 tests passing" src="https://img.shields.io/badge/tests-265%20passing-2ea043?style=flat-square"></a>
   <a href="docs/README.md"><img alt="Docs" src="https://img.shields.io/badge/docs-read%20the%20guides-1f6feb?style=flat-square"></a>
   <a href="docs/reference/llm-guide.md"><img alt="LLM guide" src="https://img.shields.io/badge/LLM-guide-8250df?style=flat-square"></a>
 </p>
@@ -92,7 +92,7 @@ pub fn main() -> u8 {
 
 ```sh
 blood run vein.examples.hello.main      # serves /ping on :8080 (PORT overrides)
-blood test                             # 257 framework and example tests
+blood test                             # 265 framework and example tests
 ```
 
 ## A taste of the API
@@ -141,7 +141,7 @@ fn routes() -> vein.Engine {
 | **Binding and validation** | JSON, query, form, multipart, uri, header, XML, YAML, TOML, MessagePack, BSON, protobuf, plain text and NDJSON. Rich `@derive(vein.Form)` mapping for forms and files (`rename_all`, `collection_format`, `strict`, `trim` / `lowercase` / `uppercase`, validated form binding), and `@derive(vein.Validate)` rules with text checks, Zod-style string formats (UUID/GUID, IP/CIDR, MAC, ISO date/time with precision, IBAN, credit card, JWT, hashes, base64, emoji, Nano ID, CUID/CUID2, ULID, XID, KSUID, ISO durations, currency codes and more), integer and fractional bounds, numeric sign/step rules, unique collections, field comparisons, nested structs, custom `FieldRule` types, custom messages, opt-in error metadata (`code`, `expected`, `rule`), localized message catalogs (`en`, `fr`, `es`, `de`) and JSON Schema export. |
 | **Extractors** | `FromRequestParts` and `FromRequest` traits, built-in `Json`, `JsonLines`, `Query`, `FormBody`, `Uri`, `Headers`, `MappedForm`, `Validated`, `ValidatedForm`, `BearerToken`, `BasicCredentials`, typed header guards, `Option`, `Either`, tuple and `WithRejection` composition, metadata guards (`MatchedPath`, `OriginalUri`, `RawQuery`, `RawForm`, `NestedPath`) and `CookieJar`. Typed `Rejection`s and `Accept` / language / charset negotiation. |
 | **Responses** | JSON (pretty, ASCII, secure, JSONP), text, HTML, raw data, XML/YAML/TOML/CSV/MessagePack/protobuf/BSON renderers, NDJSON, redirects, files and attachments. Signed, encrypted and key-ring cookies, flash messages, server-side sessions, and templates with layouts, partials, filters (built-in plus `date` and custom `e.template_filter` functions), `with` scopes, local macros, loops, conditionals and disk reload. |
-| **State and lifecycle** | Shared JSON store, typed `Engine.manage` / `Context.managed` values, typed request extensions, `on_startup` / `on_shutdown` hooks, named fairings (`on_request`, `on_response`, `on_catcher`), startup sentinels, TOML config files with profiles and `VEIN_*` environment overlays, plus status and default error catchers. |
+| **State and lifecycle** | Shared JSON store, typed `Engine.manage` / `Context.managed` values, typed request extensions, `on_startup` / `on_shutdown` hooks, named fairings (`on_request`, `on_response`, `on_catcher`), startup sentinels, config files (TOML, JSON, YAML, XML, `.env`/`.properties`, with profiles and dot-key flattening), `VEIN_*` environment overlays, `Engine.env_var`, plus status and default error catchers. |
 | **Middleware** | CLI flowline access logs (colored status and method, route, latency, size, request id) and structured JSON logs (sampling and field redaction), Basic and multi-account auth, API keys, JWT, CORS, gzip / deflate / zstd response compression, request decompression, body limits, timeouts, keyed and fixed/sliding-window rate limits, CSRF, trusted proxies and real IP, request IDs, secure header policy (HSTS, CSP with `{nonce}`, Permissions-Policy, COOP/COEP/CORP), flash messages, ETag, Last-Modified and Cache-Control policies, response cache, host allowlist, maintenance mode, Prometheus metrics and OpenTelemetry tracing. Write your own as a plain `fn(mut Context)`. |
 | **Serving and transports** | Graceful drain through `Shutdown`, signals and tick hooks, with `ServerConfig` for connection limits and timeouts. Worker routes offloaded to OS worker threads via `Engine.*_worker` and `run_exchange_workers*` with an application `http.WorkerHandler` (`WorkerPoolConfig`, bounded `503` + `Retry-After` overload). TLS 1.3 over HTTP/1.1 (`run_tls*`), Unix sockets (`run_unix*`), cleartext HTTP/2 (`run_h2`) and TLS ALPN `h2` (`run_h2_tls`), multi-listener serving with `Engine.share`, OpenAPI 3 export from route metadata (tags, security schemes, query/header parameters, request/response schemas, servers), plus reverse proxy piping. |
 | **Streaming** | Chunked responses, lazily produced streams (`stream_from` / `route_stream`), SSE with publish/subscribe, replay and heartbeats, and RFC 6455 WebSockets with permessage-deflate. |
@@ -158,7 +158,7 @@ Full guides live in [`docs/`](docs/README.md):
 | [Context, state and binding basics](docs/guides/context.md) | Request accessors, response helpers, middleware flow, shared and typed state |
 | [Request binding](docs/guides/binding.md) | Content-type binding, `@derive(vein.Form)`, validation |
 | [Extractors and rejections](docs/guides/extractors.md) | `FromRequestParts` / `FromRequest`, built-in extractors, rejections, content negotiation |
-| [Errors, lifecycle and config](docs/guides/errors-lifecycle-config.md) | Catchers, startup and shutdown hooks, TOML profiles, `VEIN_*` env |
+| [Errors, lifecycle and config](docs/guides/errors-lifecycle-config.md) | Catchers, startup and shutdown hooks, TOML/JSON/YAML/XML/`.env` config, profiles, `VEIN_*` env |
 | [Uploads and files](docs/guides/uploads-and-files.md) | Multipart parts, streaming uploads to disk, `c.file` and attachments |
 | [Cookies and sessions](docs/guides/cookies-and-sessions.md) | Cookie attributes, signed, encrypted and ring cookies, sessions |
 | [Templates and renderers](docs/guides/templates-and-renderers.md) | Layouts, partials, loops, structure formats, file templates |
@@ -206,7 +206,7 @@ See [`examples/README.md`](examples/README.md) for curl walkthroughs and expecte
 
 ```sh
 blood check              # typecheck framework and examples
-blood test               # 257 framework, example and workspace tests
+blood test               # 265 framework, example and workspace tests
 blood lint               # style and lint advice
 blood bench -k context   # micro-benchmarks in bench/benchmarks.blood
 ```
