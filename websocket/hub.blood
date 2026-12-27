@@ -1,0 +1,473 @@
+/// Hub: connection registry, rooms, prepared broadcast messages and per-client backpressure,
+/// backed by a shared mutex so the event loop and workers can share one hub handle.
+namespace vein.ws
+
+/// Shared immutable prepared frame: encode a broadcast once and copy it into recipient queues.
+@derive(std.Eq, std.Show)
+pub struct PreparedMessage {
+    pub frame: Vec<u8> = [],
+}
+
+pub fn prepare_message(opcode: Opcode, payload: [u8]) -> PreparedMessage {
+    PreparedMessage { frame: encode_frame(true, false, opcode, payload, Option.None) }
+}
+
+pub fn prepare_text(text: str) -> PreparedMessage {
+    prepare_message(.Text, std.bytes.of_str(text))
+}
+
+pub fn PreparedMessage.len(m: PreparedMessage) -> u64 { m.frame.len() }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct BroadcastReport {
+    pub recipients: u64 = 0u64,
+    pub enqueued: u64 = 0u64,
+    pub dropped: u64 = 0u64,
+    pub disconnected: u64 = 0u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct HubStats {
+    pub active_connections: u64 = 0u64,
+    pub total_accepted: u64 = 0u64,
+    pub total_closed: u64 = 0u64,
+    pub rooms: u64 = 0u64,
+    pub broadcast_operations: u64 = 0u64,
+    pub broadcast_enqueued: u64 = 0u64,
+    pub broadcast_dropped: u64 = 0u64,
+    pub slow_client_disconnects: u64 = 0u64,
+}
+
+pub struct HubState {
+    connections: Map<u64, Connection>,
+    rooms: Map<str, Vec<u64>>,
+    next_id: u64,
+    total_accepted: u64,
+    total_closed: u64,
+    broadcast_operations: u64,
+    broadcast_enqueued: u64,
+    broadcast_dropped: u64,
+    slow_client_disconnects: u64,
+}
+
+/// Shared hub handle. Create with `Hub.new`, clone handles with `Hub.share`, release with
+/// `Hub.release(hub)`.
+pub struct Hub {
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+}
+
+pub fn Hub.new() -> Hub {
+    let st: HubState = HubState {
+        connections: Map.new(),
+        rooms: Map.new(),
+        next_id: 1u64,
+        total_accepted: 0u64,
+        total_closed: 0u64,
+        broadcast_operations: 0u64,
+        broadcast_enqueued: 0u64,
+        broadcast_dropped: 0u64,
+        slow_client_disconnects: 0u64,
+    }
+    Hub { state: std.sync.Shared.new_mutex<HubState>(move st) }
+}
+
+pub fn Hub.share(hub: Hub) -> Hub {
+    Hub { state: std.sync.Shared.share<std.sync.Mutex<HubState>>(hub.state) }
+}
+
+pub fn Hub.release(move hub: Hub) {
+    std.sync.Shared.release_mutex<HubState>(move hub.state)
+}
+
+fn hub_cleanup_rooms(mut st: HubState, id: u64) {
+    let names: Vec<str> = st.rooms.keys()
+    for name in names {
+        match st.rooms.get_cloned(name.clone()) {
+            .Some(members) => {
+                let keep: Vec<u64> = []
+                for member in members {
+                    if member != id { keep.push(member) }
+                }
+                if keep.len() == 0u64 {
+                    let _ = st.rooms.remove(name)
+                } else if keep.len() != 0u64 {
+                    st.rooms.insert(name.clone(), move keep)
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+fn hub_mark_closed(mut st: HubState, id: u64) {
+    st.total_closed += 1u64
+    hub_cleanup_rooms(mut st, id)
+}
+
+/// Inserts a connection back into the registry, or finalizes it when it is closed.
+fn hub_put_back(mut st: HubState, id: u64, move conn: Connection) {
+    if conn.state() is .Closed {
+        hub_mark_closed(mut st, id)
+    } else {
+        st.connections.insert(id, move conn)
+    }
+}
+
+/// Registers a new connection and returns its id.
+pub fn Hub.open(hub: Hub, config: ConnectionConfig, now_ms: u64) -> u64 {
+    std.sync.Shared.with_mutex<HubState, u64>(hub.state, |mut st: HubState| -> u64 {
+        let id: u64 = st.next_id
+        st.next_id += 1u64
+        st.connections.insert(id, Connection.new(id, config, now_ms))
+        st.total_accepted += 1u64
+        id
+    })
+}
+
+pub fn Hub.close_connection(hub: Hub, id: u64, code: u16, reason: str, now_ms: u64) -> bool {
+    std.sync.Shared.with_mutex<HubState, bool>(hub.state, |mut st: HubState| -> bool {
+        let conn_opt: Option<Connection> = st.connections.remove(id)
+        let .Some(conn) = conn_opt else { return false }
+        let out: EnqueueOutcome = Connection.close(mut conn, code, reason, now_ms)
+        hub_put_back(mut st, id, move conn)
+        out is .Enqueued
+    })
+}
+
+/// Removes a connection immediately (transport error, shutdown, slow-client disconnect).
+pub fn Hub.remove(hub: Hub, id: u64) -> bool {
+    std.sync.Shared.with_mutex<HubState, bool>(hub.state, |mut st: HubState| -> bool {
+        match st.connections.remove(id) {
+            .Some(_) => {
+                hub_mark_closed(mut st, id)
+                true
+            },
+            .None => false,
+        }
+    })
+}
+
+/// Feeds received bytes to connection `id` and returns its events. Connections reaching the
+/// closed state are removed from the registry/rooms.
+pub fn Hub.feed(hub: Hub, id: u64, data: [u8], now_ms: u64) -> Vec<ConnEvent> {
+    std.sync.Shared.with_mutex<HubState, Vec<ConnEvent>>(hub.state, |mut st: HubState| -> Vec<ConnEvent> {
+        let conn_opt: Option<Connection> = st.connections.remove(id)
+        let .Some(conn) = conn_opt else { return [] }
+        let events: Vec<ConnEvent> = Connection.feed_rx(mut conn, data, now_ms)
+        hub_put_back(mut st, id, move conn)
+        events
+    })
+}
+
+/// Runs heartbeat/deadline ticks for one connection and returns events.
+pub fn Hub.tick(hub: Hub, id: u64, now_ms: u64) -> Vec<ConnEvent> {
+    std.sync.Shared.with_mutex<HubState, Vec<ConnEvent>>(hub.state, |mut st: HubState| -> Vec<ConnEvent> {
+        let conn_opt: Option<Connection> = st.connections.remove(id)
+        let .Some(conn) = conn_opt else { return [] }
+        let events: Vec<ConnEvent> = Connection.tick(mut conn, now_ms)
+        hub_put_back(mut st, id, move conn)
+        events
+    })
+}
+
+/// Ticks every active connection. Returns `(connection_id, event)` pairs.
+pub fn Hub.tick_all(hub: Hub, now_ms: u64) -> Vec<(u64, ConnEvent)> {
+    std.sync.Shared.with_mutex<HubState, Vec<(u64, ConnEvent)>>(hub.state, |mut st: HubState| -> Vec<(u64, ConnEvent)> {
+        let out: Vec<(u64, ConnEvent)> = []
+        let ids: Vec<u64> = st.connections.keys()
+        for id in ids {
+            let conn_opt: Option<Connection> = st.connections.remove(id)
+            let .Some(conn) = conn_opt else { continue }
+            let evs: Vec<ConnEvent> = Connection.tick(mut conn, now_ms)
+            for ev in move evs { out.push((id, ev)) }
+            hub_put_back(mut st, id, move conn)
+        }
+        out
+    })
+}
+
+pub fn Hub.connection_ids(hub: Hub) -> Vec<u64> {
+    std.sync.Shared.with_mutex<HubState, Vec<u64>>(hub.state, |mut st: HubState| -> Vec<u64> {
+        st.connections.keys()
+    })
+}
+
+pub fn Hub.has_connection(hub: Hub, id: u64) -> bool {
+    std.sync.Shared.with_mutex<HubState, bool>(hub.state, |mut st: HubState| -> bool {
+        st.connections.contains(id)
+    })
+}
+
+pub fn Hub.connection_state(hub: Hub, id: u64) -> Option<ConnState> {
+    std.sync.Shared.with_mutex<HubState, Option<ConnState>>(hub.state, |mut st: HubState| -> Option<ConnState> {
+        match st.connections.get_view(id) {
+            .Some(conn) => .Some(conn.state()),
+            .None => .None,
+        }
+    })
+}
+
+pub fn Hub.connection_snapshot(hub: Hub, id: u64) -> Option<ConnectionSnapshot> {
+    std.sync.Shared.with_mutex<HubState, Option<ConnectionSnapshot>>(hub.state, |mut st: HubState| -> Option<ConnectionSnapshot> {
+        match st.connections.get_view(id) {
+            .Some(conn) => .Some(ConnectionSnapshot {
+                id,
+                state: conn.state(),
+                close_reason: conn.close_reason(),
+                close_code: conn.close_code(),
+                queued_messages: conn.queued_messages(),
+                queued_bytes: conn.queued_bytes(),
+                dropped_messages: conn.dropped_messages(),
+                messages_received: conn.messages_received(),
+                messages_sent: conn.messages_sent(),
+                frames_received: conn.frames_received(),
+                bytes_received: conn.bytes_received(),
+                bytes_sent: conn.bytes_sent(),
+                pings_sent: conn.pings_sent(),
+                pongs_received: conn.pongs_received(),
+            }),
+            .None => .None,
+        }
+    })
+}
+
+/// Snapshot of one connection's metrics/state.
+@derive(std.Eq, std.Show)
+pub struct ConnectionSnapshot {
+    pub id: u64 = 0u64,
+    pub state: ConnState = .Closed,
+    pub close_reason: CloseReason = .None,
+    pub close_code: u16 = 0u16,
+    pub queued_messages: u64 = 0u64,
+    pub queued_bytes: u64 = 0u64,
+    pub dropped_messages: u64 = 0u64,
+    pub messages_received: u64 = 0u64,
+    pub messages_sent: u64 = 0u64,
+    pub frames_received: u64 = 0u64,
+    pub bytes_received: u64 = 0u64,
+    pub bytes_sent: u64 = 0u64,
+    pub pings_sent: u64 = 0u64,
+    pub pongs_received: u64 = 0u64,
+}
+
+/// Drains up to `max_bytes` of encoded outbound bytes for connection `id` (`0` drains all).
+pub fn Hub.next_outbound(hub: Hub, id: u64, max_bytes: u64) -> Vec<u8> {
+    std.sync.Shared.with_mutex<HubState, Vec<u8>>(hub.state, |mut st: HubState| -> Vec<u8> {
+        let conn_opt: Option<Connection> = st.connections.remove(id)
+        let .Some(conn) = conn_opt else { return [] }
+        let batch: Vec<u8> = Connection.next_outbound(mut conn, max_bytes)
+        st.connections.insert(id, move conn)
+        batch
+    })
+}
+
+fn hub_finish_send(mut st: HubState, id: u64, outcome: EnqueueOutcome, move conn: Connection) {
+    if outcome is .Disconnect {
+        st.slow_client_disconnects += 1u64
+        // `conn` is already removed from the registry; finalize room membership.
+        hub_mark_closed(mut st, id)
+    } else {
+        hub_put_back(mut st, id, move conn)
+    }
+}
+
+pub fn Hub.send_text(hub: Hub, id: u64, text: str, now_ms: u64) -> EnqueueOutcome {
+    std.sync.Shared.with_mutex<HubState, EnqueueOutcome>(hub.state, |mut st: HubState| -> EnqueueOutcome {
+        let conn_opt: Option<Connection> = st.connections.remove(id)
+        let .Some(conn) = conn_opt else { return .Closed }
+        let outcome: EnqueueOutcome = Connection.send_text(mut conn, text, now_ms)
+        hub_finish_send(mut st, id, outcome, move conn)
+        outcome
+    })
+}
+
+pub fn Hub.send_binary(hub: Hub, id: u64, data: [u8], now_ms: u64) -> EnqueueOutcome {
+    std.sync.Shared.with_mutex<HubState, EnqueueOutcome>(hub.state, |mut st: HubState| -> EnqueueOutcome {
+        let conn_opt: Option<Connection> = st.connections.remove(id)
+        let .Some(conn) = conn_opt else { return .Closed }
+        let outcome: EnqueueOutcome = Connection.send_binary(mut conn, data, now_ms)
+        hub_finish_send(mut st, id, outcome, move conn)
+        outcome
+    })
+}
+
+pub fn Hub.send_prepared(hub: Hub, id: u64, prepared: PreparedMessage, now_ms: u64) -> EnqueueOutcome {
+    std.sync.Shared.with_mutex<HubState, EnqueueOutcome>(hub.state, |mut st: HubState| -> EnqueueOutcome {
+        let conn_opt: Option<Connection> = st.connections.remove(id)
+        let .Some(conn) = conn_opt else { return .Closed }
+        let outcome: EnqueueOutcome = Connection.send_prepared(mut conn, prepared.frame.view_of(), now_ms)
+        hub_finish_send(mut st, id, outcome, move conn)
+        outcome
+    })
+}
+
+pub fn Hub.join_room(hub: Hub, id: u64, room: str) -> bool {
+    std.sync.Shared.with_mutex<HubState, bool>(hub.state, |mut st: HubState| -> bool {
+        if !st.connections.contains(id) { return false }
+        match st.rooms.get_cloned(room) {
+            .Some(members) => {
+                for m in members {
+                    if m == id { return true }
+                }
+                members.push(id)
+                st.rooms.insert(room.clone(), move members)
+            },
+            .None => {
+                let members: Vec<u64> = [id]
+                st.rooms.insert(room.clone(), move members)
+            },
+        }
+        true
+    })
+}
+
+pub fn Hub.leave_room(hub: Hub, id: u64, room: str) -> bool {
+    std.sync.Shared.with_mutex<HubState, bool>(hub.state, |mut st: HubState| -> bool {
+        match st.rooms.get_cloned(room) {
+            .Some(members) => {
+                let kept: Vec<u64> = []
+                for m in members {
+                    if m != id { kept.push(m) }
+                }
+                if kept.len() == 0u64 {
+                    let _ = st.rooms.remove(room)
+                } else {
+                    st.rooms.insert(room.clone(), move kept)
+                }
+                true
+            },
+            .None => false,
+        }
+    })
+}
+
+pub fn Hub.room_members(hub: Hub, room: str) -> Vec<u64> {
+    std.sync.Shared.with_mutex<HubState, Vec<u64>>(hub.state, |mut st: HubState| -> Vec<u64> {
+        match st.rooms.get_view(room) {
+            .Some(members) => {
+                let out: Vec<u64> = []
+                for m in members { out.push(m) }
+                out
+            },
+            .None => [],
+        }
+    })
+}
+
+fn hub_collect_targets(st: HubState, room: str, has_room: bool, excluded: Option<u64>) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    if has_room {
+        match st.rooms.get_view(room) {
+            .Some(members) => {
+                for m in members {
+                    let skip: bool = match excluded {
+                        .Some(ex) => ex == m,
+                        .None => false,
+                    }
+                    if !skip && st.connections.contains(m) { ids.push(m) }
+                }
+            },
+            .None => {},
+        }
+    } else {
+        for id in st.connections.keys() {
+            let skip: bool = match excluded {
+                .Some(ex) => ex == id,
+                .None => false,
+            }
+            if !skip { ids.push(id) }
+        }
+    }
+    ids
+}
+
+fn hub_broadcast_frame(mut st: HubState, targets: Vec<u64>, frame: [u8], now_ms: u64) -> BroadcastReport {
+    let report: BroadcastReport = BroadcastReport {}
+    for id in targets {
+        report.recipients += 1u64
+        let conn_opt: Option<Connection> = st.connections.remove(id)
+        let .Some(conn) = conn_opt else { continue }
+        let outcome: EnqueueOutcome = Connection.send_prepared(mut conn, frame, now_ms)
+        match outcome {
+            .Enqueued => {
+                report.enqueued += 1u64
+                hub_put_back(mut st, id, move conn)
+            },
+            .DroppedOldest { .. } => {
+                report.enqueued += 1u64
+                report.dropped += 1u64
+                hub_put_back(mut st, id, move conn)
+            },
+            .DroppedNewest | .WouldBlock => {
+                report.dropped += 1u64
+                hub_put_back(mut st, id, move conn)
+            },
+            .Disconnect => {
+                report.disconnected += 1u64
+                st.slow_client_disconnects += 1u64
+                hub_mark_closed(mut st, id)
+            },
+            .Closed => {
+                hub_mark_closed(mut st, id)
+            },
+        }
+    }
+    st.broadcast_operations += 1u64
+    st.broadcast_enqueued += report.enqueued
+    st.broadcast_dropped += report.dropped
+    report
+}
+
+/// Broadcasts a prepared frame to every connection, optionally excluding one id.
+pub fn Hub.broadcast_prepared_except_opt(hub: Hub, prepared: PreparedMessage, excluded: Option<u64>, now_ms: u64) -> BroadcastReport {
+    std.sync.Shared.with_mutex<HubState, BroadcastReport>(hub.state, |mut st: HubState| -> BroadcastReport {
+        let targets: Vec<u64> = hub_collect_targets(st, "", false, excluded)
+        hub_broadcast_frame(mut st, targets, prepared.frame.view_of(), now_ms)
+    })
+}
+
+pub fn Hub.broadcast_prepared(hub: Hub, prepared: PreparedMessage, now_ms: u64) -> BroadcastReport {
+    Hub.broadcast_prepared_except_opt(hub, prepared, Option.None, now_ms)
+}
+
+pub fn Hub.broadcast_prepared_except(hub: Hub, prepared: PreparedMessage, excluded: u64, now_ms: u64) -> BroadcastReport {
+    Hub.broadcast_prepared_except_opt(hub, prepared, Option.Some(excluded), now_ms)
+}
+
+/// Broadcasts a prepared frame to all members of `room`.
+pub fn Hub.broadcast_prepared_room(hub: Hub, room: str, prepared: PreparedMessage, now_ms: u64) -> BroadcastReport {
+    std.sync.Shared.with_mutex<HubState, BroadcastReport>(hub.state, |mut st: HubState| -> BroadcastReport {
+        let targets: Vec<u64> = hub_collect_targets(st, room, true, Option.None)
+        hub_broadcast_frame(mut st, targets, prepared.frame.view_of(), now_ms)
+    })
+}
+
+pub fn Hub.broadcast_text(hub: Hub, text: str, now_ms: u64) -> BroadcastReport {
+    let prepared: PreparedMessage = prepare_text(text)
+    Hub.broadcast_prepared(hub, prepared, now_ms)
+}
+
+pub fn Hub.broadcast_text_room(hub: Hub, room: str, text: str, now_ms: u64) -> BroadcastReport {
+    let prepared: PreparedMessage = prepare_text(text)
+    Hub.broadcast_prepared_room(hub, room, prepared, now_ms)
+}
+
+pub fn Hub.broadcast_text_except(hub: Hub, text: str, excluded: u64, now_ms: u64) -> BroadcastReport {
+    let prepared: PreparedMessage = prepare_text(text)
+    Hub.broadcast_prepared_except(hub, prepared, excluded, now_ms)
+}
+
+pub fn Hub.stats(hub: Hub) -> HubStats {
+    std.sync.Shared.with_mutex<HubState, HubStats>(hub.state, |mut st: HubState| -> HubStats {
+        HubStats {
+            active_connections: st.connections.len(),
+            total_accepted: st.total_accepted,
+            total_closed: st.total_closed,
+            rooms: st.rooms.len(),
+            broadcast_operations: st.broadcast_operations,
+            broadcast_enqueued: st.broadcast_enqueued,
+            broadcast_dropped: st.broadcast_dropped,
+            slow_client_disconnects: st.slow_client_disconnects,
+        }
+    })
+}

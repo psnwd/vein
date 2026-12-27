@@ -1,0 +1,509 @@
+namespace vein.tests
+
+// Connection queue/backpressure policies, connection lifecycle/heartbeat/close handshake and
+// hub registry/rooms/broadcast tests.
+
+priv fn client_frame(fin: bool, rsv1: bool, opcode: vein.ws.Opcode, payload: [u8]) -> Vec<u8> {
+    let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    vein.ws.encode_frame(fin, rsv1, opcode, payload, Option.Some(mask))
+}
+
+test "ws queue: bounded limits and all backpressure policies" {
+    let q: vein.ws.OutboundQueue = vein.ws.OutboundQueue.new(2u64, 10u64, .DropNewest)
+    let f1: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let f2: Vec<u8> = [5u8, 6u8, 7u8, 8u8]
+    let f3: Vec<u8> = [9u8, 10u8, 11u8, 12u8]
+    assert vein.ws.OutboundQueue.push(mut q, move f1, false) is .Enqueued
+    assert vein.ws.OutboundQueue.push(mut q, move f2, false) is .Enqueued
+    assert vein.ws.OutboundQueue.push(mut q, move f3, false) is .DroppedNewest
+    assert vein.ws.OutboundQueue.len(q) == 2u64
+    assert vein.ws.OutboundQueue.bytes(q) == 8u64
+    assert vein.ws.OutboundQueue.dropped_messages(q) == 1u64
+    assert vein.ws.OutboundQueue.dropped_bytes(q) == 4u64
+    let batch: Vec<u8> = vein.ws.OutboundQueue.pop_batch(mut q, 0u64)
+    assert batch.len() == 8u64
+    assert batch[0u64] == 1u8 && batch[4u64] == 5u8
+    assert vein.ws.OutboundQueue.len(q) == 0u64
+
+    // DropNewest on a single frame larger than the byte limit.
+    let q2: vein.ws.OutboundQueue = vein.ws.OutboundQueue.new(4u64, 4u64, .DropNewest)
+    let big: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8]
+    assert vein.ws.OutboundQueue.push(mut q2, move big, false) is .DroppedNewest
+
+    // DropOldest removes front frames until the incoming frame fits.
+    let q3: vein.ws.OutboundQueue = vein.ws.OutboundQueue.new(2u64, 10u64, .DropOldest)
+    let a: Vec<u8> = [1u8, 1u8, 1u8, 1u8]
+    let b: Vec<u8> = [2u8, 2u8, 2u8, 2u8]
+    let c: Vec<u8> = [3u8, 3u8, 3u8, 3u8, 3u8, 3u8]
+    assert vein.ws.OutboundQueue.push(mut q3, move a, false) is .Enqueued
+    assert vein.ws.OutboundQueue.push(mut q3, move b, false) is .Enqueued
+    let out3 = vein.ws.OutboundQueue.push(mut q3, move c, false)
+    match out3 {
+        .DroppedOldest { messages, bytes } => {
+            assert messages == 1u64
+            assert bytes == 4u64
+        },
+        _ => assert false,
+    }
+    assert vein.ws.OutboundQueue.len(q3) == 2u64
+    assert vein.ws.OutboundQueue.bytes(q3) == 10u64
+    let batch3: Vec<u8> = vein.ws.OutboundQueue.pop_batch(mut q3, 0u64)
+    assert batch3[0u64] == 2u8 && batch3[4u64] == 3u8
+
+    // DisconnectSlowClient and BlockWithTimeout report their outcome and counters.
+    let q4: vein.ws.OutboundQueue = vein.ws.OutboundQueue.new(1u64, 100u64, .DisconnectSlowClient)
+    let one: Vec<u8> = [1u8, 2u8]
+    let two: Vec<u8> = [3u8, 4u8]
+    assert vein.ws.OutboundQueue.push(mut q4, move one, false) is .Enqueued
+    assert vein.ws.OutboundQueue.push(mut q4, move two, false) is .Disconnect
+    assert vein.ws.OutboundQueue.slow_client_disconnects(q4) == 1u64
+
+    let q5: vein.ws.OutboundQueue = vein.ws.OutboundQueue.new(1u64, 100u64, .BlockWithTimeout)
+    let one5: Vec<u8> = [1u8, 2u8]
+    let two5: Vec<u8> = [3u8, 4u8]
+    assert vein.ws.OutboundQueue.push(mut q5, move one5, false) is .Enqueued
+    assert vein.ws.OutboundQueue.push(mut q5, move two5, false) is .WouldBlock
+    assert vein.ws.OutboundQueue.would_block_count(q5) == 1u64
+
+    // Forced control frame clears a full queue so close handshakes can still be sent.
+    let q6: vein.ws.OutboundQueue = vein.ws.OutboundQueue.new(1u64, 4u64, .DisconnectSlowClient)
+    let data6: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    assert vein.ws.OutboundQueue.push(mut q6, move data6, false) is .Enqueued
+    let close6: Vec<u8> = [9u8, 9u8]
+    vein.ws.OutboundQueue.push_control_force(mut q6, move close6)
+    assert vein.ws.OutboundQueue.len(q6) == 1u64
+    assert vein.ws.OutboundQueue.bytes(q6) == 2u64
+    let batch6: Vec<u8> = vein.ws.OutboundQueue.pop_batch(mut q6, 0u64)
+    assert batch6.len() == 2u64 && batch6[0u64] == 9u8
+}
+
+test "ws connection: text/binary messages, ping/pong and outbound frames" {
+    let cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig { ping_interval_ms: 0u64 }
+    let conn: vein.ws.Connection = vein.ws.Connection.new(1u64, cfg, 0u64)
+    assert vein.ws.Connection.state(conn) is .Open
+
+    let hello: Vec<u8> = client_frame(true, false, .Text, b"hello")
+    // Split the client frame across two feeds; nothing is emitted until complete.
+    assert vein.ws.Connection.feed_rx(mut conn, hello.view_range(0u64, 3u64), 10u64).len() == 0u64
+    let evs: Vec<vein.ws.ConnEvent> = vein.ws.Connection.feed_rx(mut conn, hello.view_range(3u64, hello.len()), 20u64)
+    assert evs.len() == 1u64
+    match evs[0u64] {
+        .Message { message } => {
+            assert message.opcode is .Text
+            assert vein.ws.Message.text(message) == "hello"
+        },
+        _ => assert false,
+    }
+    assert vein.ws.Connection.messages_received(conn) == 1u64
+    assert vein.ws.Connection.frames_received(conn) == 1u64
+    assert vein.ws.Connection.bytes_received(conn) == hello.len()
+
+    // Sending text/binary encodes unmasked server frames.
+    assert vein.ws.Connection.send_text(mut conn, "reply", 30u64) is .Enqueued
+    assert vein.ws.Connection.send_binary(mut conn, b"\x01\x02", 30u64) is .Enqueued
+    let batch: Vec<u8> = vein.ws.Connection.next_outbound(mut conn, 0u64)
+    match vein.ws.parse_frame(batch.view_range(0u64, 7u64), false, 0u64, false) {
+        .Complete { frame, consumed } => {
+            assert consumed == 7u64
+            assert frame.opcode is .Text
+            assert vein.ws.Message.text(vein.ws.Message { opcode: .Text, payload: frame.payload }) == "reply"
+        },
+        _ => assert false,
+    }
+
+    // Ping gets an automatic pong; a peer pong clears the pong deadline.
+    let ping: Vec<u8> = client_frame(true, false, .Ping, b"beat")
+    let pevs: Vec<vein.ws.ConnEvent> = vein.ws.Connection.feed_rx(mut conn, ping.view_of(), 40u64)
+    assert pevs.len() == 1u64
+    match pevs[0u64] {
+        .Ping { payload } => assert (std.bytes.to_str(payload.view_of()) ?? "") == "beat",
+        _ => assert false,
+    }
+    let pong_out: Vec<u8> = vein.ws.Connection.next_outbound(mut conn, 0u64)
+    match vein.ws.parse_frame(pong_out.view_of(), false, 0u64, false) {
+        .Complete { frame, .. } => {
+            assert frame.opcode is .Pong
+            assert (std.bytes.to_str(frame.payload.view_of()) ?? "") == "beat"
+        },
+        _ => assert false,
+    }
+    let pong: Vec<u8> = client_frame(true, false, .Pong, b"ok")
+    let pong_evs: Vec<vein.ws.ConnEvent> = vein.ws.Connection.feed_rx(mut conn, pong.view_of(), 50u64)
+    assert pong_evs.len() == 1u64
+    assert vein.ws.Connection.pongs_received(conn) == 1u64
+}
+
+test "ws connection: fragmented messages across feeds" {
+    let cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig { ping_interval_ms: 0u64 }
+    let conn: vein.ws.Connection = vein.ws.Connection.new(2u64, cfg, 0u64)
+    let p1: Vec<u8> = client_frame(false, false, .Text, b"frag")
+    let p2: Vec<u8> = client_frame(true, false, .Ping, b"mid")
+    let p3: Vec<u8> = client_frame(true, false, .Continuation, b"mented")
+    let all: Vec<u8> = []
+    all.push_bytes(p1.view_of())
+    all.push_bytes(p2.view_of())
+    all.push_bytes(p3.view_of())
+    // Feed one byte at a time: incremental parser must reassemble everything.
+    let messages: u64 = 0u64
+    let pings: u64 = 0u64
+    let i: u64 = 0u64
+    while i < all.len() {
+        let evs: Vec<vein.ws.ConnEvent> = vein.ws.Connection.feed_rx(mut conn, all.view_range(i, i + 1u64), 100u64 + i)
+        for ev in move evs {
+            match ev {
+                .Message { message } => {
+                    messages += 1u64
+                    assert message.opcode is .Text
+                    assert vein.ws.Message.text(message) == "fragmented"
+                },
+                .Ping { payload } => {
+                    pings += 1u64
+                    assert (std.bytes.to_str(payload.view_of()) ?? "") == "mid"
+                },
+                _ => {},
+            }
+        }
+        i += 1u64
+    }
+    assert messages == 1u64
+    assert pings == 1u64
+    let out: Vec<u8> = vein.ws.Connection.next_outbound(mut conn, 0u64)
+    match vein.ws.parse_frame(out.view_of(), false, 0u64, false) {
+        .Complete { frame, .. } => assert frame.opcode is .Pong,
+        _ => assert false,
+    }
+}
+
+test "ws connection: close handshake, timeouts and protocol errors close cleanly" {
+    // Peer-initiated close: echo close, wait for close timeout, then Closed.
+    let cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig { ping_interval_ms: 0u64, close_timeout_ms: 50u64 }
+    let c1: vein.ws.Connection = vein.ws.Connection.new(3u64, cfg, 0u64)
+    let close_in: Vec<u8> = client_frame(true, false, .Close, [0x03u8, 0xE8u8, 0x62u8, 0x79u8, 0x65u8])
+    let evs1: Vec<vein.ws.ConnEvent> = vein.ws.Connection.feed_rx(mut c1, close_in.view_of(), 10u64)
+    assert evs1.len() == 1u64
+    match evs1[0u64] {
+        .Close { code, reason, peer } => {
+            assert code == 1000u16
+            assert reason == "bye"
+            assert peer
+        },
+        _ => assert false,
+    }
+    assert vein.ws.Connection.state(c1) is .Closing
+    let close_out: Vec<u8> = vein.ws.Connection.next_outbound(mut c1, 0u64)
+    match vein.ws.parse_frame(close_out.view_of(), false, 0u64, false) {
+        .Complete { frame, .. } => {
+            assert frame.opcode is .Close
+            let asm: vein.ws.MessageAssembler = vein.ws.MessageAssembler.new(1024u64, false)
+            match vein.ws.MessageAssembler.push(mut asm, move frame) {
+                .Close { code, .. } => assert code == 1000u16,
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert vein.ws.Connection.tick(mut c1, 20u64).len() == 0u64
+    let tick_evs: Vec<vein.ws.ConnEvent> = vein.ws.Connection.tick(mut c1, 60u64)
+    assert tick_evs.len() == 1u64
+    assert tick_evs[0u64] is .Closed { reason: .PeerClose }
+    assert vein.ws.Connection.state(c1) is .Closed
+    assert vein.ws.Connection.close_reason(c1) is .PeerClose
+
+    // Local close then peer acknowledgement.
+    let c2: vein.ws.Connection = vein.ws.Connection.new(4u64, cfg, 0u64)
+    assert vein.ws.Connection.close(mut c2, 1000u16, "done", 10u64) is .Enqueued
+    assert vein.ws.Connection.state(c2) is .Closing
+    assert vein.ws.Connection.send_text(mut c2, "no", 20u64) is .Closed
+    let ack: Vec<u8> = client_frame(true, false, .Close, [0x03u8, 0xE8u8])
+    let evs2: Vec<vein.ws.ConnEvent> = vein.ws.Connection.feed_rx(mut c2, ack.view_of(), 20u64)
+    assert evs2.len() == 2u64
+    assert vein.ws.Connection.state(c2) is .Closed
+    assert vein.ws.Connection.close_reason(c2) is .PeerClose
+
+    // Invalid UTF-8 text frame -> protocol error close 1007; tick deadline closes.
+    let c3: vein.ws.Connection = vein.ws.Connection.new(5u64, cfg, 0u64)
+    let bad: Vec<u8> = client_frame(true, false, .Text, [0xFFu8, 0xFEu8])
+    let evs3: Vec<vein.ws.ConnEvent> = vein.ws.Connection.feed_rx(mut c3, bad.view_of(), 10u64)
+    assert evs3.len() == 1u64
+    assert evs3[0u64] is .Error { error: .InvalidUtf8 }
+    assert vein.ws.Connection.state(c3) is .Closing
+    assert vein.ws.Connection.close_code(c3) == 1007u16
+    let err_close: Vec<u8> = vein.ws.Connection.next_outbound(mut c3, 0u64)
+    match vein.ws.parse_frame(err_close.view_of(), false, 0u64, false) {
+        .Complete { frame, .. } => {
+            assert frame.opcode is .Close
+            let code: u16 = (frame.payload[0u64].to_u16() << 8u16) | frame.payload[1u64].to_u16()
+            assert code == 1007u16
+        },
+        _ => assert false,
+    }
+    let expired: Vec<vein.ws.ConnEvent> = vein.ws.Connection.tick(mut c3, 100u64)
+    assert expired.len() == 1u64
+    assert vein.ws.Connection.state(c3) is .Closed
+}
+
+test "ws connection: heartbeat ping/pong deadline, idle and max lifetime" {
+    let cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig {
+        ping_interval_ms: 100u64,
+        pong_timeout_ms: 50u64,
+        idle_timeout_ms: 0u64,
+        max_lifetime_ms: 0u64,
+    }
+    let c1: vein.ws.Connection = vein.ws.Connection.new(6u64, cfg, 0u64)
+    assert vein.ws.Connection.tick(mut c1, 99u64).len() == 0u64
+    assert vein.ws.Connection.tick(mut c1, 100u64).len() == 0u64
+    assert vein.ws.Connection.pings_sent(c1) == 1u64
+    let ping_out: Vec<u8> = vein.ws.Connection.next_outbound(mut c1, 0u64)
+    match vein.ws.parse_frame(ping_out.view_of(), false, 0u64, false) {
+        .Complete { frame, .. } => assert frame.opcode is .Ping,
+        _ => assert false,
+    }
+    // Pong before the 50 ms deadline clears the pending timeout.
+    let pong: Vec<u8> = client_frame(true, false, .Pong, b"")
+    let pevs: Vec<vein.ws.ConnEvent> = vein.ws.Connection.feed_rx(mut c1, pong.view_of(), 120u64)
+    assert pevs.len() == 1u64
+    assert vein.ws.Connection.tick(mut c1, 200u64).len() == 0u64 // next ping, no timeout
+    assert vein.ws.Connection.pings_sent(c1) == 2u64
+    // No pong for the second ping -> timeout at 250 ms, close 1001 queued.
+    let tevs: Vec<vein.ws.ConnEvent> = vein.ws.Connection.tick(mut c1, 250u64)
+    assert tevs.len() == 1u64
+    match tevs[0u64] {
+        .Close { code, reason, peer } => {
+            assert code == 1001u16
+            assert reason == "pong timeout"
+            assert !peer
+        },
+        _ => assert false,
+    }
+    assert vein.ws.Connection.state(c1) is .Closing
+    assert vein.ws.Connection.close_reason(c1) is .PongTimeout
+
+    // Idle timeout closes an inactive connection with 1001.
+    let idle_cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig {
+        ping_interval_ms: 0u64,
+        idle_timeout_ms: 100u64,
+    }
+    let c2: vein.ws.Connection = vein.ws.Connection.new(7u64, idle_cfg, 0u64)
+    assert vein.ws.Connection.tick(mut c2, 100u64).len() == 1u64
+    assert vein.ws.Connection.close_reason(c2) is .IdleTimeout
+
+    // Max lifetime closes even an active connection.
+    let life_cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig {
+        ping_interval_ms: 0u64,
+        max_lifetime_ms: 100u64,
+    }
+    let c3: vein.ws.Connection = vein.ws.Connection.new(8u64, life_cfg, 0u64)
+    let msg: Vec<u8> = client_frame(true, false, .Text, b"hi")
+    let _ = vein.ws.Connection.feed_rx(mut c3, msg.view_of(), 90u64)
+    assert vein.ws.Connection.tick(mut c3, 100u64).len() == 1u64
+    assert vein.ws.Connection.close_reason(c3) is .MaxLifetime
+}
+
+test "ws connection: slow client queue policies and deflate send/receive" {
+    // DropNewest keeps the connection open and counts drops.
+    let cfg_drop: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig {
+        ping_interval_ms: 0u64,
+        max_queue_messages: 1u64,
+        max_queue_bytes: 0u64,
+        backpressure: .DropNewest,
+    }
+    let c1: vein.ws.Connection = vein.ws.Connection.new(9u64, cfg_drop, 0u64)
+    assert vein.ws.Connection.send_text(mut c1, "one", 0u64) is .Enqueued
+    assert vein.ws.Connection.send_text(mut c1, "two", 0u64) is .DroppedNewest
+    assert vein.ws.Connection.state(c1) is .Open
+    assert vein.ws.Connection.dropped_messages(c1) == 1u64
+
+    // DisconnectSlowClient marks the connection closed with QueueOverflow reason.
+    let cfg_disc: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig {
+        ping_interval_ms: 0u64,
+        max_queue_messages: 1u64,
+        max_queue_bytes: 0u64,
+        backpressure: .DisconnectSlowClient,
+    }
+    let c2: vein.ws.Connection = vein.ws.Connection.new(10u64, cfg_disc, 0u64)
+    assert vein.ws.Connection.send_text(mut c2, "one", 0u64) is .Enqueued
+    assert vein.ws.Connection.send_text(mut c2, "two", 0u64) is .Disconnect
+    assert vein.ws.Connection.state(c2) is .Closed
+    assert vein.ws.Connection.close_reason(c2) is .QueueOverflow
+
+    // Deflate negotiated: large text sends RSV1-compressed and accepts compressed client frames.
+    let cfg_def: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig {
+        ping_interval_ms: 0u64,
+        deflate: true,
+        deflate_min_size: 16u64,
+    }
+    let c3: vein.ws.Connection = vein.ws.Connection.new(11u64, cfg_def, 0u64)
+    let text: str = "the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog"
+    assert vein.ws.Connection.send_text(mut c3, text, 0u64) is .Enqueued
+    let out: Vec<u8> = vein.ws.Connection.next_outbound(mut c3, 0u64)
+    assert (out[0u64] & 0x40u8) != 0u8
+    match vein.ws.parse_frame(out.view_of(), false, 0u64, true) {
+        .Complete { frame, .. } => {
+            assert frame.rsv1
+            let dec_opt: Option<Vec<u8>> = vein.ws.deflate_decompress(frame.payload.view_of(), 4096u64)
+            let .Some(dec) = dec_opt else { assert false; return }
+            assert (std.bytes.to_str(dec.view_of()) ?? "") == text
+        },
+        _ => assert false,
+    }
+    // Client compressed frame (masked).
+    let payload: Vec<u8> = []
+    payload.push_bytes(std.bytes.of_str(text).view_of())
+    let comp: Vec<u8> = vein.ws.deflate_compress(payload.view_of())
+    let comp_frame: Vec<u8> = client_frame(true, true, .Text, comp.view_of())
+    let evs: Vec<vein.ws.ConnEvent> = vein.ws.Connection.feed_rx(mut c3, comp_frame.view_of(), 10u64)
+    assert evs.len() == 1u64
+    match evs[0u64] {
+        .Message { message } => assert vein.ws.Message.text(message) == text,
+        _ => assert false,
+    }
+}
+
+test "ws hub: registry, rooms, broadcast, prepared messages and shared handles" {
+    let hub: vein.ws.Hub = vein.ws.Hub.new()
+    let cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig { ping_interval_ms: 0u64 }
+    let c1: u64 = vein.ws.Hub.open(hub, cfg.clone(), 0u64)
+    let c2: u64 = vein.ws.Hub.open(hub, cfg.clone(), 0u64)
+    let c3: u64 = vein.ws.Hub.open(hub, cfg.clone(), 0u64)
+    assert c1 == 1u64 && c2 == 2u64 && c3 == 3u64
+    assert vein.ws.Hub.has_connection(hub, c2)
+    assert vein.ws.Hub.connection_ids(hub).len() == 3u64
+
+    assert vein.ws.Hub.join_room(hub, c1, "room-a")
+    assert vein.ws.Hub.join_room(hub, c2, "room-a")
+    assert vein.ws.Hub.join_room(hub, c2, "room-a") // idempotent
+    assert vein.ws.Hub.join_room(hub, c3, "room-b")
+    assert vein.ws.Hub.room_members(hub, "room-a").len() == 2u64
+    assert vein.ws.Hub.leave_room(hub, c2, "room-a")
+    assert vein.ws.Hub.room_members(hub, "room-a") == [c1]
+    assert !vein.ws.Hub.join_room(hub, 999u64, "nope")
+    assert vein.ws.Hub.join_room(hub, c2, "room-a")
+
+    // Broadcast all.
+    let report = vein.ws.Hub.broadcast_text(hub, "all", 100u64)
+    assert report.recipients == 3u64
+    assert report.enqueued == 3u64
+    assert report.dropped == 0u64
+    let o1: Vec<u8> = vein.ws.Hub.next_outbound(hub, c1, 0u64)
+    match vein.ws.parse_frame(o1.view_of(), false, 0u64, false) {
+        .Complete { frame, .. } => {
+            assert frame.opcode is .Text
+            assert vein.ws.Message.text(vein.ws.Message { opcode: .Text, payload: frame.payload }) == "all"
+        },
+        _ => assert false,
+    }
+    let _ = vein.ws.Hub.next_outbound(hub, c2, 0u64)
+    let _ = vein.ws.Hub.next_outbound(hub, c3, 0u64)
+
+    // Broadcast room, except and prepared.
+    let rr = vein.ws.Hub.broadcast_text_room(hub, "room-a", "room-msg", 110u64)
+    assert rr.recipients == 2u64
+    assert rr.enqueued == 2u64
+    let r1: Vec<u8> = vein.ws.Hub.next_outbound(hub, c1, 0u64)
+    let r2: Vec<u8> = vein.ws.Hub.next_outbound(hub, c2, 0u64)
+    assert r1.len() > 0u64 && r2.len() > 0u64
+    assert vein.ws.Hub.next_outbound(hub, c3, 0u64).len() == 0u64
+
+    let rex = vein.ws.Hub.broadcast_text_except(hub, "except-c1", c1, 120u64)
+    assert rex.recipients == 2u64
+    assert vein.ws.Hub.next_outbound(hub, c1, 0u64).len() == 0u64
+    let _ = vein.ws.Hub.next_outbound(hub, c2, 0u64)
+    let _ = vein.ws.Hub.next_outbound(hub, c3, 0u64)
+
+    let prepared: vein.ws.PreparedMessage = vein.ws.prepare_text("prepared")
+    let rp = vein.ws.Hub.broadcast_prepared(hub, prepared, 130u64)
+    assert rp.recipients == 3u64
+    let p3: Vec<u8> = vein.ws.Hub.next_outbound(hub, c3, 0u64)
+    match vein.ws.parse_frame(p3.view_of(), false, 0u64, false) {
+        .Complete { frame, .. } => assert vein.ws.Message.text(vein.ws.Message { opcode: .Text, payload: frame.payload }) == "prepared",
+        _ => assert false,
+    }
+    let _ = vein.ws.Hub.next_outbound(hub, c1, 0u64)
+    let _ = vein.ws.Hub.next_outbound(hub, c2, 0u64)
+
+    // A direct message echoing through Hub.feed reaches the connection and send_text works.
+    let hello: Vec<u8> = client_frame(true, false, .Text, b"hi")
+    let evs: Vec<vein.ws.ConnEvent> = vein.ws.Hub.feed(hub, c1, hello.view_of(), 140u64)
+    assert evs.len() == 1u64
+    assert vein.ws.Hub.send_text(hub, c1, "back", 150u64) is .Enqueued
+    let _ = vein.ws.Hub.next_outbound(hub, c1, 0u64)
+
+    // Shared handle sees the same state.
+    let hub2: vein.ws.Hub = vein.ws.Hub.share(hub)
+    let c4: u64 = vein.ws.Hub.open(hub2, cfg.clone(), 160u64)
+    assert vein.ws.Hub.has_connection(hub, c4)
+    assert vein.ws.Hub.stats(hub).active_connections == 4u64
+    assert vein.ws.Hub.remove(hub2, c4)
+    assert vein.ws.Hub.stats(hub).active_connections == 3u64
+
+    // Removing c2 cleans its room membership.
+    assert vein.ws.Hub.remove(hub, c2)
+    assert vein.ws.Hub.room_members(hub, "room-a") == [c1]
+    let stats = vein.ws.Hub.stats(hub)
+    assert stats.active_connections == 2u64
+    assert stats.broadcast_operations == 4u64
+    assert stats.broadcast_enqueued == 10u64
+    assert stats.total_accepted == 4u64
+    assert stats.total_closed == 2u64
+
+    vein.ws.Hub.release(hub2)
+    vein.ws.Hub.release(hub)
+}
+
+test "ws hub: broadcast backpressure disconnects slow clients and reports drops" {
+    let hub: vein.ws.Hub = vein.ws.Hub.new()
+    // c1 is slow (one message max, disconnect policy), c2 is healthy.
+    let slow_cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig {
+        ping_interval_ms: 0u64,
+        max_queue_messages: 1u64,
+        max_queue_bytes: 0u64,
+        backpressure: .DisconnectSlowClient,
+    }
+    let fast_cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig { ping_interval_ms: 0u64 }
+    let c1: u64 = vein.ws.Hub.open(hub, slow_cfg, 0u64)
+    let c2: u64 = vein.ws.Hub.open(hub, fast_cfg, 0u64)
+    let report1 = vein.ws.Hub.broadcast_text(hub, "fill", 10u64)
+    assert report1.enqueued == 2u64
+    let report2 = vein.ws.Hub.broadcast_text(hub, "overflow", 20u64)
+    assert report2.recipients == 2u64
+    assert report2.enqueued == 1u64
+    assert report2.disconnected == 1u64
+    assert !vein.ws.Hub.has_connection(hub, c1)
+    assert vein.ws.Hub.has_connection(hub, c2)
+    let stats = vein.ws.Hub.stats(hub)
+    assert stats.slow_client_disconnects == 1u64
+    assert stats.total_closed == 1u64
+
+    // DropOldest connection stays connected and reports dropped messages.
+    let old_cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig {
+        ping_interval_ms: 0u64,
+        max_queue_messages: 1u64,
+        max_queue_bytes: 0u64,
+        backpressure: .DropOldest,
+    }
+    let c3: u64 = vein.ws.Hub.open(hub, old_cfg, 30u64)
+    let _ = vein.ws.Hub.broadcast_text(hub, "a", 40u64)
+    let r = vein.ws.Hub.broadcast_text_room(hub, "missing-room", "b", 50u64)
+    assert r.recipients == 0u64
+    let r2 = vein.ws.Hub.broadcast_text_except(hub, "c", c2, 60u64) // targets c3 only
+    assert r2.recipients == 1u64
+    assert r2.dropped == 1u64
+    assert r2.enqueued == 1u64
+    assert vein.ws.Hub.has_connection(hub, c3)
+    let snap_opt = vein.ws.Hub.connection_snapshot(hub, c3)
+    let .Some(snap) = snap_opt else { assert false; return }
+    assert snap.dropped_messages == 1u64
+    assert snap.state is .Open
+    let _ = vein.ws.Hub.next_outbound(hub, c2, 0u64)
+    let _ = vein.ws.Hub.next_outbound(hub, c3, 0u64)
+
+    // close_connection queues a close frame; connection stays until closed/timeout.
+    assert vein.ws.Hub.close_connection(hub, c2, 1001u16, "shutdown", 70u64)
+    assert vein.ws.Hub.connection_state(hub, c2) is .Some(.Closing)
+    let close_batch: Vec<u8> = vein.ws.Hub.next_outbound(hub, c2, 0u64)
+    match vein.ws.parse_frame(close_batch.view_of(), false, 0u64, false) {
+        .Complete { frame, .. } => assert frame.opcode is .Close,
+        _ => assert false,
+    }
+    vein.ws.Hub.release(hub)
+}

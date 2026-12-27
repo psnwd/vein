@@ -1,0 +1,206 @@
+/// Bounded per-connection outbound queue with byte and message limits and slow-client policies.
+namespace vein.ws
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BackpressurePolicy {
+    /// Reject the connection when the queue cannot accept a message.
+    DisconnectSlowClient,
+    /// Drop the incoming message when the queue is full.
+    DropNewest,
+    /// Remove the oldest queued messages until the incoming message fits.
+    DropOldest,
+    /// Report `WouldBlock` so the caller can wait/timeout or disconnect.
+    BlockWithTimeout,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum EnqueueOutcome {
+    Enqueued,
+    DroppedNewest,
+    DroppedOldest { messages: u64, bytes: u64 },
+    WouldBlock,
+    Disconnect,
+    Closed,
+}
+
+@derive(std.Eq, std.Show)
+pub struct QueuedFrame {
+    pub bytes: Vec<u8> = [],
+    pub is_control: bool = false,
+}
+
+/// Queue one connection's encoded outbound frames. Limits of `0` mean unlimited.
+pub struct OutboundQueue {
+    items: std.VecDeque<QueuedFrame>,
+    queued_bytes: u64,
+    max_messages: u64,
+    max_bytes: u64,
+    policy: BackpressurePolicy,
+    closed: bool,
+    enqueued_messages: u64,
+    enqueued_bytes: u64,
+    dropped_messages: u64,
+    dropped_bytes: u64,
+    would_block_count: u64,
+    slow_client_disconnects: u64,
+}
+
+pub fn OutboundQueue.new(max_messages: u64, max_bytes: u64, policy: BackpressurePolicy) -> OutboundQueue {
+    OutboundQueue {
+        items: std.VecDeque.new<QueuedFrame>(),
+        queued_bytes: 0u64,
+        max_messages,
+        max_bytes,
+        policy,
+        closed: false,
+        enqueued_messages: 0u64,
+        enqueued_bytes: 0u64,
+        dropped_messages: 0u64,
+        dropped_bytes: 0u64,
+        would_block_count: 0u64,
+        slow_client_disconnects: 0u64,
+    }
+}
+
+pub fn OutboundQueue.len(q: OutboundQueue) -> u64 { q.items.len() }
+
+pub fn OutboundQueue.bytes(q: OutboundQueue) -> u64 { q.queued_bytes }
+
+pub fn OutboundQueue.is_closed(q: OutboundQueue) -> bool { q.closed }
+
+pub fn OutboundQueue.is_empty(q: OutboundQueue) -> bool { q.items.is_empty() }
+
+pub fn OutboundQueue.enqueued_messages(q: OutboundQueue) -> u64 { q.enqueued_messages }
+
+pub fn OutboundQueue.enqueued_bytes(q: OutboundQueue) -> u64 { q.enqueued_bytes }
+
+pub fn OutboundQueue.dropped_messages(q: OutboundQueue) -> u64 { q.dropped_messages }
+
+pub fn OutboundQueue.dropped_bytes(q: OutboundQueue) -> u64 { q.dropped_bytes }
+
+pub fn OutboundQueue.would_block_count(q: OutboundQueue) -> u64 { q.would_block_count }
+
+pub fn OutboundQueue.slow_client_disconnects(q: OutboundQueue) -> u64 { q.slow_client_disconnects }
+
+pub fn OutboundQueue.clear(mut q: OutboundQueue) {
+    q.items.clear()
+    q.queued_bytes = 0u64
+}
+
+pub fn OutboundQueue.close(mut q: OutboundQueue) {
+    q.closed = true
+    q.items.clear()
+    q.queued_bytes = 0u64
+}
+
+fn queue_full(q: OutboundQueue, add_bytes: u64) -> bool {
+    if q.max_messages > 0u64 && q.items.len() >= q.max_messages { return true }
+    if q.max_bytes > 0u64 {
+        if add_bytes > q.max_bytes { return true }
+        if q.queued_bytes > q.max_bytes - add_bytes { return true }
+    }
+    false
+}
+
+fn queue_push(mut q: OutboundQueue, move frame: QueuedFrame) {
+    let n: u64 = frame.bytes.len()
+    q.items.push_back(move frame)
+    q.queued_bytes += n
+    q.enqueued_messages += 1u64
+    q.enqueued_bytes += n
+}
+
+/// Enqueues an encoded frame using the configured policy.
+pub fn OutboundQueue.push(mut q: OutboundQueue, move bytes: Vec<u8>, is_control: bool) -> EnqueueOutcome {
+    if q.closed { return .Closed }
+    let n: u64 = bytes.len()
+    if !queue_full(q, n) {
+        q.items.push_back(QueuedFrame { bytes: move bytes, is_control })
+        q.queued_bytes += n
+        q.enqueued_messages += 1u64
+        q.enqueued_bytes += n
+        return .Enqueued
+    }
+    match q.policy {
+        .DisconnectSlowClient => {
+            q.slow_client_disconnects += 1u64
+            .Disconnect
+        },
+        .DropNewest => {
+            q.dropped_messages += 1u64
+            q.dropped_bytes += n
+            .DroppedNewest
+        },
+        .BlockWithTimeout => {
+            q.would_block_count += 1u64
+            .WouldBlock
+        },
+        .DropOldest => {
+            let dropped_count: u64 = 0u64
+            let dropped_bytes: u64 = 0u64
+            loop {
+                let fits: bool = !queue_full(q, n)
+                if fits { break }
+                let old_opt: Option<QueuedFrame> = q.items.pop_front()
+                let .Some(old) = old_opt else { break }
+                let old_len: u64 = old.bytes.len()
+                if q.queued_bytes >= old_len { q.queued_bytes -= old_len } else { q.queued_bytes = 0u64 }
+                dropped_count += 1u64
+                dropped_bytes += old_len
+            }
+            if queue_full(q, n) {
+                // A single frame larger than the byte limit cannot fit even in an empty queue.
+                q.dropped_messages += 1u64
+                q.dropped_bytes += n
+                return .DroppedNewest
+            }
+            q.items.push_back(QueuedFrame { bytes: move bytes, is_control })
+            q.queued_bytes += n
+            q.enqueued_messages += 1u64
+            q.enqueued_bytes += n
+            q.dropped_messages += dropped_count
+            q.dropped_bytes += dropped_bytes
+            if dropped_count > 0u64 { .DroppedOldest { messages: dropped_count, bytes: dropped_bytes } } else { .Enqueued }
+        },
+    }
+}
+
+/// Adds a control frame (close/pong) even when the queue is over its limits. Used for close
+/// handshake frames that must still be written; the queue is cleared first when it is full.
+pub fn OutboundQueue.push_control_force(mut q: OutboundQueue, move bytes: Vec<u8>) {
+    let n: u64 = bytes.len()
+    if q.closed {
+        q.closed = false
+    }
+    if queue_full(q, n) {
+        q.dropped_messages += q.items.len()
+        q.dropped_bytes += q.queued_bytes
+        q.items.clear()
+        q.queued_bytes = 0u64
+    }
+    q.items.push_back(QueuedFrame { bytes: move bytes, is_control: true })
+    q.queued_bytes += n
+    q.enqueued_messages += 1u64
+    q.enqueued_bytes += n
+}
+
+pub fn OutboundQueue.push_ping_force(mut q: OutboundQueue, move bytes: Vec<u8>) {
+    OutboundQueue.push_control_force(mut q, move bytes)
+}
+
+/// Moves up to `max_bytes` of queued frame bytes (and at least one frame when `max_bytes > 0`)
+/// into a contiguous write batch. `max_bytes == 0` drains everything.
+pub fn OutboundQueue.pop_batch(mut q: OutboundQueue, max_bytes: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    loop {
+        let front_opt: Option<view QueuedFrame> = q.items.front()
+        let .Some(front) = front_opt else { break }
+        let flen: u64 = front.bytes.len()
+        if max_bytes > 0u64 && out.len() > 0u64 && out.len() + flen > max_bytes { break }
+        let item_opt: Option<QueuedFrame> = q.items.pop_front()
+        let .Some(item) = item_opt else { break }
+        if q.queued_bytes >= flen { q.queued_bytes -= flen } else { q.queued_bytes = 0u64 }
+        out.push_bytes(item.bytes.view_of())
+    }
+    out
+}

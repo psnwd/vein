@@ -1,0 +1,377 @@
+/// Connection state machine: frame parsing/reassembly, close handshake, heartbeat/timeout
+/// bookkeeping, bounded outbound queue and backpressure policy. Transport-independent: the
+/// caller feeds received bytes and timestamps, drains encoded batches and writes them to a socket.
+namespace vein.ws
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ConnState { Open, Closing, Closed }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CloseReason {
+    None,
+    Normal,
+    PeerClose,
+    LocalClose,
+    ProtocolError,
+    InvalidPayload,
+    MessageTooBig,
+    QueueOverflow,
+    PongTimeout,
+    IdleTimeout,
+    MaxLifetime,
+    CloseTimeout,
+    TransportError,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ConnectionConfig {
+    /// Server connections expect masked client frames; client connections set this to `false`.
+    pub expect_masked: bool = true,
+    pub max_message: u64 = 1_048_576u64,
+    /// Per-frame payload cap (`0` uses `max_message`).
+    pub max_frame: u64 = 0u64,
+    /// permessage-deflate negotiated for this connection.
+    pub deflate: bool = false,
+    pub deflate_min_size: u64 = 128u64,
+    pub max_queue_messages: u64 = 256u64,
+    pub max_queue_bytes: u64 = 1_048_576u64,
+    pub backpressure: BackpressurePolicy = .DisconnectSlowClient,
+    /// Ping interval in milliseconds (`0` disables periodic pings).
+    pub ping_interval_ms: u64 = 30_000u64,
+    /// How long to wait for a pong after a ping (`0` disables the timeout).
+    pub pong_timeout_ms: u64 = 10_000u64,
+    /// Bound on the close handshake after a close frame is queued.
+    pub close_timeout_ms: u64 = 5_000u64,
+    /// Close after this long without received bytes (`0` disables).
+    pub idle_timeout_ms: u64 = 0u64,
+    /// Close after this connection lifetime (`0` disables).
+    pub max_lifetime_ms: u64 = 0u64,
+}
+
+pub fn ConnectionConfig.default() -> ConnectionConfig {
+    ConnectionConfig {}
+}
+
+@derive(std.Eq, std.Show)
+pub enum ConnEvent {
+    Message { message: Message },
+    Ping { payload: Vec<u8> },
+    Pong { payload: Vec<u8> },
+    Close { code: u16, reason: str, peer: bool },
+    Error { error: ProtocolError },
+    Closed { reason: CloseReason },
+}
+
+pub struct Connection {
+    id: u64,
+    config: ConnectionConfig,
+    state: ConnState,
+    parser: FrameParser,
+    assembler: MessageAssembler,
+    outbound: OutboundQueue,
+    opened_ms: u64,
+    last_rx_ms: u64,
+    last_ping_ms: u64,
+    last_pong_ms: u64,
+    pong_deadline_ms: u64,
+    close_deadline_ms: u64,
+    close_sent: bool,
+    close_received: bool,
+    close_reason: CloseReason,
+    close_code: u16,
+    close_reason_text: str,
+    frames_rx: u64,
+    messages_rx: u64,
+    messages_tx: u64,
+    bytes_rx: u64,
+    bytes_tx: u64,
+    pings_sent: u64,
+    pongs_rx: u64,
+}
+
+pub fn Connection.new(id: u64, config: ConnectionConfig, now_ms: u64) -> Connection {
+    let max_payload: u64 = if config.max_frame > 0u64 { config.max_frame } else { config.max_message }
+    let parser: FrameParser = FrameParser.new(config.expect_masked, config.deflate, max_payload)
+    let assembler: MessageAssembler = MessageAssembler.new(config.max_message, config.deflate)
+    let outbound: OutboundQueue = OutboundQueue.new(config.max_queue_messages, config.max_queue_bytes, config.backpressure)
+    Connection {
+        id,
+        config: config.clone(),
+        state: .Open,
+        parser,
+        assembler,
+        outbound,
+        opened_ms: now_ms,
+        last_rx_ms: now_ms,
+        last_ping_ms: now_ms,
+        last_pong_ms: now_ms,
+        pong_deadline_ms: 0u64,
+        close_deadline_ms: 0u64,
+        close_sent: false,
+        close_received: false,
+        close_reason: .None,
+        close_code: 1000u16,
+        close_reason_text: "",
+        frames_rx: 0u64,
+        messages_rx: 0u64,
+        messages_tx: 0u64,
+        bytes_rx: 0u64,
+        bytes_tx: 0u64,
+        pings_sent: 0u64,
+        pongs_rx: 0u64,
+    }
+}
+
+pub fn Connection.id(c: Connection) -> u64 { c.id }
+pub fn Connection.state(c: Connection) -> ConnState { c.state }
+pub fn Connection.close_reason(c: Connection) -> CloseReason { c.close_reason }
+pub fn Connection.close_code(c: Connection) -> u16 { c.close_code }
+pub fn Connection.close_reason_text(c: Connection) -> str { c.close_reason_text.clone() }
+pub fn Connection.is_open(c: Connection) -> bool { c.state is .Open }
+pub fn Connection.is_closed(c: Connection) -> bool { c.state is .Closed }
+pub fn Connection.queued_messages(c: Connection) -> u64 { c.outbound.len() }
+pub fn Connection.queued_bytes(c: Connection) -> u64 { c.outbound.bytes() }
+pub fn Connection.dropped_messages(c: Connection) -> u64 { c.outbound.dropped_messages() }
+pub fn Connection.frames_received(c: Connection) -> u64 { c.frames_rx }
+pub fn Connection.messages_received(c: Connection) -> u64 { c.messages_rx }
+pub fn Connection.messages_sent(c: Connection) -> u64 { c.messages_tx }
+pub fn Connection.bytes_received(c: Connection) -> u64 { c.bytes_rx }
+pub fn Connection.bytes_sent(c: Connection) -> u64 { c.bytes_tx }
+pub fn Connection.pings_sent(c: Connection) -> u64 { c.pings_sent }
+pub fn Connection.pongs_received(c: Connection) -> u64 { c.pongs_rx }
+pub fn Connection.config(c: Connection) -> ConnectionConfig { c.config.clone() }
+
+fn close_code_for_error(error: ProtocolError) -> u16 {
+    match error {
+        .InvalidUtf8 | .InvalidCloseCode | .InvalidClosePayload => 1007u16,
+        .PayloadTooLarge | .MaxMessageSize => 1009u16,
+        _ => 1002u16,
+    }
+}
+
+fn reason_for_error(error: ProtocolError) -> CloseReason {
+    match error {
+        .InvalidUtf8 | .InvalidCloseCode | .InvalidClosePayload => .InvalidPayload,
+        .PayloadTooLarge | .MaxMessageSize => .MessageTooBig,
+        _ => .ProtocolError,
+    }
+}
+
+fn queue_close_force(mut c: Connection, move frame: Vec<u8>) {
+    c.outbound.push_control_force(move frame)
+}
+
+fn fail_protocol(mut c: Connection, error: ProtocolError, now_ms: u64) -> ConnEvent {
+    let code: u16 = close_code_for_error(error)
+    let text: str = std.text.show(error)
+    c.close_code = code
+    c.close_reason_text = text.clone()
+    c.close_reason = reason_for_error(error)
+    c.close_sent = true
+    c.state = .Closing
+    c.close_deadline_ms = if c.config.close_timeout_ms > 0u64 { now_ms + c.config.close_timeout_ms } else { now_ms }
+    c.outbound.clear()
+    let frame: Vec<u8> = encode_close_frame(Option.Some(code), text)
+    queue_close_force(mut c, move frame)
+    ConnEvent.Error { error }
+}
+
+fn start_close(mut c: Connection, code: u16, reason: CloseReason, text: str, now_ms: u64, peer: bool) -> ConnEvent {
+    if c.state is .Open {
+        c.state = .Closing
+        c.close_sent = true
+        c.close_code = code
+        c.close_reason_text = text.clone()
+        c.close_reason = reason
+        c.close_deadline_ms = if c.config.close_timeout_ms > 0u64 { now_ms + c.config.close_timeout_ms } else { now_ms }
+        let frame: Vec<u8> = encode_close_frame(if code == CLOSE_NO_STATUS { Option.None } else { Option.Some(code) }, text)
+        queue_close_force(mut c, move frame)
+    } else if c.state is .Closing && !peer && !c.close_sent {
+        c.close_sent = true
+        let frame: Vec<u8> = encode_close_frame(Option.Some(code), text)
+        queue_close_force(mut c, move frame)
+    }
+    ConnEvent.Close { code, reason: text.clone(), peer }
+}
+
+/// Feeds newly received bytes into the connection. Returns application/control events; encoded
+/// responses (pong/close) are queued for [[Connection.next_outbound]].
+pub fn Connection.feed_rx(mut c: Connection, data: [u8], now_ms: u64) -> Vec<ConnEvent> {
+    let events: Vec<ConnEvent> = []
+    if c.state is .Closed { return events }
+    let n: u64 = data.len
+    c.bytes_rx += n
+    if n > 0u64 { c.last_rx_ms = now_ms }
+    c.parser.feed(data)
+    while c.state != .Closed {
+        let parsed: FrameParse = c.parser.next_frame()
+        match parsed {
+            .Incomplete => break,
+            .Error { error } => {
+                let ev: ConnEvent = fail_protocol(mut c, error, now_ms)
+                events.push(move ev)
+                break
+            },
+            .Complete { frame, consumed: _ } => {
+                c.frames_rx += 1u64
+                let ev: AssemblyEvent = c.assembler.push(move frame)
+                match ev {
+                    .NeedMore => {},
+                    .Message { message } => {
+                        if c.state is .Open {
+                            c.messages_rx += 1u64
+                            events.push(ConnEvent.Message { message })
+                        }
+                    },
+                    .Ping { payload } => {
+                        let pong: Vec<u8> = encode_control_frame(.Pong, payload.view_of())
+                        let outcome: EnqueueOutcome = c.outbound.push(move pong, true)
+                        if outcome is .Disconnect {
+                            c.state = .Closed
+                            c.close_reason = .QueueOverflow
+                            events.push(ConnEvent.Closed { reason: .QueueOverflow })
+                        }
+                        events.push(ConnEvent.Ping { payload })
+                    },
+                    .Pong { payload } => {
+                        c.last_pong_ms = now_ms
+                        c.pong_deadline_ms = 0u64
+                        c.pongs_rx += 1u64
+                        events.push(ConnEvent.Pong { payload })
+                    },
+                    .Close { code, reason } => {
+                        c.close_received = true
+                        if c.state is .Open {
+                            let respond: u16 = if code == CLOSE_NO_STATUS { CLOSE_NO_STATUS } else { code }
+                            let text: str = reason.clone()
+                            let ev2: ConnEvent = start_close(mut c, respond, .PeerClose, text, now_ms, true)
+                            events.push(move ev2)
+                        } else if c.state is .Closing {
+                            c.state = .Closed
+                            c.close_reason = .PeerClose
+                            c.close_code = code
+                            c.close_reason_text = reason.clone()
+                            c.close_deadline_ms = 0u64
+                            events.push(ConnEvent.Close { code, reason, peer: true })
+                            events.push(ConnEvent.Closed { reason: .PeerClose })
+                        }
+                    },
+                    .Error { error } => {
+                        let ev2: ConnEvent = fail_protocol(mut c, error, now_ms)
+                        events.push(move ev2)
+                        break
+                    },
+                }
+            },
+        }
+    }
+    events
+}
+
+fn push_data(mut c: Connection, move frame: Vec<u8>) -> EnqueueOutcome {
+    let n: u64 = frame.len()
+    let outcome: EnqueueOutcome = c.outbound.push(move frame, false)
+    if outcome is .Disconnect {
+        c.state = .Closed
+        c.close_reason = .QueueOverflow
+        c.close_reason_text = "slow client: outbound queue full"
+        return .Disconnect
+    }
+    if outcome is .Enqueued || outcome is .DroppedOldest { c.messages_tx += 1u64; c.bytes_tx += n }
+    outcome
+}
+
+/// Queues a text message (UTF-8 bytes) on the connection.
+pub fn Connection.send_text(mut c: Connection, text: str, now_ms: u64) -> EnqueueOutcome {
+    let _ = now_ms
+    if c.state != .Open { return .Closed }
+    let data: [u8] = std.bytes.of_str(text)
+    let frame: Vec<u8> = encode_data_message(.Text, data, c.config.deflate, c.config.deflate_min_size)
+    push_data(mut c, move frame)
+}
+
+/// Queues a binary message on the connection.
+pub fn Connection.send_binary(mut c: Connection, data: [u8], now_ms: u64) -> EnqueueOutcome {
+    let _ = now_ms
+    if c.state != .Open { return .Closed }
+    let frame: Vec<u8> = encode_data_message(.Binary, data, c.config.deflate, c.config.deflate_min_size)
+    push_data(mut c, move frame)
+}
+
+/// Queues a ping control frame. Pings are forced into the queue so a full data queue does not
+/// suppress heartbeat traffic.
+pub fn Connection.send_ping(mut c: Connection, payload: [u8], now_ms: u64) -> EnqueueOutcome {
+    let _ = now_ms
+    if c.state != .Open { return .Closed }
+    let frame: Vec<u8> = encode_control_frame(.Ping, payload)
+    c.outbound.push_control_force(move frame)
+    c.pings_sent += 1u64
+    .Enqueued
+}
+
+/// Starts the local close handshake with `code` and `reason`.
+pub fn Connection.close(mut c: Connection, code: u16, reason: str, now_ms: u64) -> EnqueueOutcome {
+    if c.state != .Open { return .Closed }
+    let ev: ConnEvent = start_close(mut c, code, .LocalClose, reason, now_ms, false)
+    let _ = ev
+    .Enqueued
+}
+
+/// Drives heartbeat, idle/lifetime and close-handshake deadlines. Call from the connection loop
+/// even when application workers are busy.
+pub fn Connection.tick(mut c: Connection, now_ms: u64) -> Vec<ConnEvent> {
+    let events: Vec<ConnEvent> = []
+    if c.state is .Closed { return events }
+    if c.state is .Closing {
+        if now_ms >= c.close_deadline_ms {
+            c.state = .Closed
+            if c.close_reason is .None { c.close_reason = .CloseTimeout }
+            events.push(ConnEvent.Closed { reason: c.close_reason })
+        }
+        return events
+    }
+    if c.config.idle_timeout_ms > 0u64 && now_ms - c.last_rx_ms >= c.config.idle_timeout_ms {
+        let ev: ConnEvent = start_close(mut c, 1001u16, .IdleTimeout, "idle timeout", now_ms, false)
+        events.push(move ev)
+        return events
+    }
+    if c.config.max_lifetime_ms > 0u64 && now_ms - c.opened_ms >= c.config.max_lifetime_ms {
+        let ev: ConnEvent = start_close(mut c, 1001u16, .MaxLifetime, "max lifetime", now_ms, false)
+        events.push(move ev)
+        return events
+    }
+    if c.pong_deadline_ms > 0u64 && now_ms >= c.pong_deadline_ms {
+        let ev: ConnEvent = start_close(mut c, 1001u16, .PongTimeout, "pong timeout", now_ms, false)
+        events.push(move ev)
+        return events
+    }
+    if c.config.ping_interval_ms > 0u64 && now_ms - c.last_ping_ms >= c.config.ping_interval_ms {
+        let counter: str = "vein.ws:"
+        counter.push_u64(c.pings_sent + 1u64)
+        let frame: Vec<u8> = encode_control_frame(.Ping, std.bytes.of_str(counter))
+        c.outbound.push_control_force(move frame)
+        c.pings_sent += 1u64
+        c.last_ping_ms = now_ms
+        if c.config.pong_timeout_ms > 0u64 && c.pong_deadline_ms == 0u64 {
+            c.pong_deadline_ms = now_ms + c.config.pong_timeout_ms
+        }
+    }
+    events
+}
+
+/// Drains up to `max_bytes` of encoded outbound frames (one contiguous batch). `0` drains all.
+pub fn Connection.next_outbound(mut c: Connection, max_bytes: u64) -> Vec<u8> {
+    let batch: Vec<u8> = c.outbound.pop_batch(max_bytes)
+    c.bytes_tx += batch.len()
+    batch
+}
+
+/// Convenience: queues a prepared unmasked frame (encoded once by a broadcaster) as a data
+/// frame. The bytes are copied into the queue so callers may reuse the prepared buffer.
+pub fn Connection.send_prepared(mut c: Connection, frame: [u8], now_ms: u64) -> EnqueueOutcome {
+    let _ = now_ms
+    if c.state != .Open { return .Closed }
+    let copy: Vec<u8> = []
+    copy.push_bytes(frame)
+    push_data(mut c, move copy)
+}

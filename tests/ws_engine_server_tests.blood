@@ -1,0 +1,310 @@
+namespace vein.tests
+
+// Live loopback server tests: handshake, frame echo, ping/pong, close and bad handshake replies.
+
+fn srv_done_set(done: std.sync.Shared<std.sync.Mutex<u32>>) {
+    std.sync.Shared.with_mutex<u32, ()>(done, |mut v: u32| -> () { v = 1u32 })
+}
+
+fn srv_done_get(done: std.sync.Shared<std.sync.Mutex<u32>>) -> bool {
+    std.sync.Shared.with_mutex<u32, u32>(done, |mut v: u32| -> u32 { v }) != 0u32
+}
+
+fn srv_connect(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(vein.ws.SERVER_LOOPBACK), port)
+    let res: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, Option.None)?) } catch { std.sys.IoError { .. } => .None }
+    res
+}
+
+fn srv_send(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.send(fd, bytes) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn srv_recv_more(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.recv_upto(fd, mut buf, 4096u64) {
+        .Ok(n) => n > 0u64,
+        .Err(_) => false,
+    }
+}
+
+fn srv_read_head(fd: std.os.Fd) -> Option<(str, std.bytes.Bytes)> needs { std.sys.Net } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let end_opt: Option<u64> = vein.ws.find_header_end(buf.view_of())
+        if end_opt is .Some(end) {
+            let head: str = std.bytes.to_str(buf.view_range(0u64, end)) ?? ""
+            let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+            if end + 4u64 < buf.len() { rest.push_bytes(buf.view_range(end + 4u64, buf.len())) }
+            return .Some((head, move rest))
+        }
+        if !srv_recv_more(fd, mut buf) { return .None }
+    }
+    .None
+}
+
+fn srv_read_frame(fd: std.os.Fd, mut inbox: std.bytes.Bytes) -> Option<vein.ws.Frame> needs { std.sys.Net } {
+    loop {
+        let res: vein.ws.FrameParse = vein.ws.parse_frame(inbox.view_of(), false, 0u64, true)
+        match res {
+            .Complete { frame, consumed } => {
+                inbox.consume(consumed)
+                return .Some(frame)
+            },
+            .Incomplete => {
+                if !srv_recv_more(fd, mut inbox) { return .None }
+            },
+            .Error { .. } => return .None,
+        }
+    }
+    .None
+}
+
+fn srv_client_mask() -> [u8; 4] {
+    [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+}
+
+fn srv_echo_client(port: u16, done: std.sync.Shared<std.sync.Mutex<u32>>) -> bool needs { std.sys.Net } {
+    let fd_opt: Option<std.os.Fd> = srv_connect(port)
+    let .Some(fd) = fd_opt else { srv_done_set(done); return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let request: str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat\r\n\r\n"
+    let req_bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(request))
+    if !srv_send(fd, req_bytes.view_of()) { srv_done_set(done); return false }
+    let head_opt = srv_read_head(fd)
+    let .Some((head, inbox)) = head_opt else { srv_done_set(done); return false }
+    let ok_head: bool = head.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+        && head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        && head.contains("Sec-WebSocket-Protocol: chat")
+    if !ok_head { srv_done_set(done); return false }
+    let mask: [u8; 4] = srv_client_mask()
+
+    // Text echo.
+    let text_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Text, b"hello", Option.Some(mask))
+    if !srv_send(fd, text_wire.view_of()) { srv_done_set(done); return false }
+    let reply_opt = srv_read_frame(fd, mut inbox)
+    let .Some(reply) = reply_opt else { srv_done_set(done); return false }
+    if reply.opcode != .Text || (std.bytes.to_str(reply.payload.view_of()) ?? "") != "echo:hello" {
+        srv_done_set(done)
+        return false
+    }
+
+    // Binary echo on the same connection.
+    let bin_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Binary, [1u8, 2u8, 3u8], Option.Some(mask))
+    if !srv_send(fd, bin_wire.view_of()) { srv_done_set(done); return false }
+    let bin_inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bin_opt = srv_read_frame(fd, mut bin_inbox)
+    let .Some(bin) = bin_opt else { srv_done_set(done); return false }
+    if bin.opcode != .Binary || bin.payload.len() != 3u64 || bin.payload[0u64] != 1u8 {
+        srv_done_set(done)
+        return false
+    }
+
+    // Ping -> automatic pong.
+    let ping_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Ping, b"hb", Option.Some(mask))
+    if !srv_send(fd, ping_wire.view_of()) { srv_done_set(done); return false }
+    let pong_inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pong_opt = srv_read_frame(fd, mut pong_inbox)
+    let .Some(pong) = pong_opt else { srv_done_set(done); return false }
+    if pong.opcode != .Pong || (std.bytes.to_str(pong.payload.view_of()) ?? "") != "hb" {
+        srv_done_set(done)
+        return false
+    }
+
+    // Close handshake echo.
+    let close_payload: Vec<u8> = vein.ws.close_payload(Option.Some(1000u16), "bye")
+    let close_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Close, close_payload.view_of(), Option.Some(mask))
+    if !srv_send(fd, close_wire.view_of()) { srv_done_set(done); return false }
+    let close_inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    let close_opt = srv_read_frame(fd, mut close_inbox)
+    let .Some(close) = close_opt else { srv_done_set(done); return false }
+    let close_ok: bool = close.opcode == .Close && close.payload.len() >= 2u64
+        && ((close.payload[0u64].to_u16() << 8u16) | close.payload[1u64].to_u16()) == 1000u16
+    srv_done_set(done)
+    close_ok
+}
+
+fn srv_bad_handshake_client(port: u16, done: std.sync.Shared<std.sync.Mutex<u32>>) -> bool needs { std.sys.Net } {
+    let fd_opt: Option<std.os.Fd> = srv_connect(port)
+    let .Some(fd) = fd_opt else { srv_done_set(done); return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let request: str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n"
+    let req_bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(request))
+    let _ = srv_send(fd, req_bytes.view_of())
+    let head_opt = srv_read_head(fd)
+    let .Some((head, _)) = head_opt else { srv_done_set(done); return false }
+    let ok: bool = head.starts_with("HTTP/1.1 426 Upgrade Required\r\n") && head.contains("Sec-WebSocket-Version: 13")
+    srv_done_set(done)
+    ok
+}
+@timeout(ms: 5000)
+test "ws server: live loopback handshake, text/binary echo, ping/pong and close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let config: vein.ws.ServerConfig = vein.ws.ServerConfig {
+            handshake: vein.ws.HandshakeConfig { subprotocols: ["chat"] },
+            connection: vein.ws.ConnectionConfig { ping_interval_ms: 0u64, close_timeout_ms: 50u64 },
+        }
+        let bound = vein.ws.Server.bind_loopback(0u16, config)
+        let .Ok(srv) = bound else { assert false; return }
+        let port: u16 = vein.ws.Server.port(srv)
+        assert port != 0u16
+        let done: std.sync.Shared<std.sync.Mutex<u32>> = std.sync.Shared.new_mutex<u32>(0u32)
+        let client_ok: bool = false
+        scope {
+            let client_task = fork { srv_echo_client(port, done) }
+            let connected: u64 = 0u64
+            let messages: u64 = 0u64
+            let iterations: u64 = 0u64
+            while !srv_done_get(done) && iterations < 500u64 {
+                let evs: Vec<vein.ws.ServerEvent> = vein.ws.Server.poll(mut srv, 10u64)
+                for ev in move evs {
+                    match ev {
+                        .Connected { id, target: _, subprotocol, deflate } => {
+                            connected += 1u64
+                            assert subprotocol == "chat"
+                            assert !deflate
+                            let _ = id
+                        },
+                        .Conn { id, event } => match event {
+                            .Message { message } => {
+                                messages += 1u64
+                                match message.opcode {
+                                    .Text => {
+                                        let txt: str = vein.ws.Message.text(message)
+                                        let _ = vein.ws.Server.send_text(mut srv, id, "echo:$txt")
+                                    },
+                                    .Binary => { let _ = vein.ws.Server.send_binary(mut srv, id, message.payload.view_of()) },
+                                    _ => {},
+                                }
+                            },
+                            _ => {},
+                        },
+                        _ => {},
+                    }
+                }
+                iterations += 1u64
+            }
+            client_ok = client_task.join_ok()
+            assert connected == 1u64
+            assert messages == 2u64
+        }
+        vein.ws.Server.close(srv)
+        assert client_ok
+        std.sync.Shared.release_mutex<u32>(move done)
+    }
+}
+
+@timeout(ms: 5000)
+test "ws server: bad handshake receives an HTTP error and HandshakeRejected event" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bound = vein.ws.Server.bind_loopback(0u16, vein.ws.ServerConfig.default())
+        let .Ok(srv) = bound else { assert false; return }
+        let port: u16 = vein.ws.Server.port(srv)
+        let done: std.sync.Shared<std.sync.Mutex<u32>> = std.sync.Shared.new_mutex<u32>(0u32)
+        let status_ok: bool = false
+        scope {
+            let client_task = fork { srv_bad_handshake_client(port, done) }
+            let rejected: u64 = 0u64
+            let iterations: u64 = 0u64
+            while !srv_done_get(done) && iterations < 500u64 {
+                let evs: Vec<vein.ws.ServerEvent> = vein.ws.Server.poll(mut srv, 10u64)
+                for ev in move evs {
+                    match ev {
+                        .HandshakeRejected { error } => {
+                            if error is .BadVersion { rejected += 1u64 }
+                        },
+                        _ => {},
+                    }
+                }
+                iterations += 1u64
+            }
+            status_ok = client_task.join_ok()
+            assert rejected == 1u64
+        }
+        vein.ws.Server.close(srv)
+        assert status_ok
+        std.sync.Shared.release_mutex<u32>(move done)
+    }
+}
+
+fn srv_deflate_client(port: u16, done: std.sync.Shared<std.sync.Mutex<u32>>) -> bool needs { std.sys.Net } {
+    let fd_opt: Option<std.os.Fd> = srv_connect(port)
+    let .Some(fd) = fd_opt else { srv_done_set(done); return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let request: str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n"
+    let req_bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(request))
+    if !srv_send(fd, req_bytes.view_of()) { srv_done_set(done); return false }
+    let head_opt = srv_read_head(fd)
+    let .Some((head, inbox)) = head_opt else { srv_done_set(done); return false }
+    if !head.contains("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover") {
+        srv_done_set(done)
+        return false
+    }
+    let text: str = "compress me compress me compress me compress me compress me"
+    let payload: Vec<u8> = std.bytes.of_str(text)
+    let comp: Vec<u8> = vein.ws.deflate_compress(payload.view_of())
+    let mask: [u8; 4] = srv_client_mask()
+    let wire: Vec<u8> = vein.ws.encode_frame(true, true, .Text, comp.view_of(), Option.Some(mask))
+    if !srv_send(fd, wire.view_of()) { srv_done_set(done); return false }
+    let reply_opt = srv_read_frame(fd, mut inbox)
+    let .Some(reply) = reply_opt else { srv_done_set(done); return false }
+    let ok: bool = reply.opcode == .Text && reply.rsv1
+    if !ok { srv_done_set(done); return false }
+    let dec_opt: Option<Vec<u8>> = vein.ws.deflate_decompress(reply.payload.view_of(), 4096u64)
+    let .Some(dec) = dec_opt else { srv_done_set(done); return false }
+    let reply_text: str = std.bytes.to_str(dec.view_of()) ?? ""
+    let expected: str = "echo:$text"
+    let matches: bool = reply_text == expected
+    srv_done_set(done)
+    matches
+}
+
+@timeout(ms: 5000)
+test "ws server: permessage-deflate negotiation and compressed echo" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let config: vein.ws.ServerConfig = vein.ws.ServerConfig {
+            handshake: vein.ws.HandshakeConfig { enabled_deflate: true },
+            connection: vein.ws.ConnectionConfig { ping_interval_ms: 0u64, deflate_min_size: 8u64 },
+        }
+        let bound = vein.ws.Server.bind_loopback(0u16, config)
+        let .Ok(srv) = bound else { assert false; return }
+        let port: u16 = vein.ws.Server.port(srv)
+        let done: std.sync.Shared<std.sync.Mutex<u32>> = std.sync.Shared.new_mutex<u32>(0u32)
+        let deflate_seen: bool = false
+        let client_ok: bool = false
+        scope {
+            let client_task = fork { srv_deflate_client(port, done) }
+            let connected: u64 = 0u64
+            let iterations: u64 = 0u64
+            while !srv_done_get(done) && iterations < 500u64 {
+                let evs: Vec<vein.ws.ServerEvent> = vein.ws.Server.poll(mut srv, 10u64)
+                for ev in move evs {
+                    match ev {
+                        .Connected { id, target: _, subprotocol: _, deflate } => {
+                            connected += 1u64
+                            deflate_seen = deflate
+                            let _ = id
+                        },
+                        .Conn { id, event } => match event {
+                            .Message { message } => {
+                                let txt: str = vein.ws.Message.text(message)
+                                let _ = vein.ws.Server.send_text(mut srv, id, "echo:$txt")
+                            },
+                            _ => {},
+                        },
+                        _ => {},
+                    }
+                }
+                iterations += 1u64
+            }
+            client_ok = client_task.join_ok()
+            assert connected == 1u64
+            assert deflate_seen
+        }
+        vein.ws.Server.close(srv)
+        assert client_ok
+        std.sync.Shared.release_mutex<u32>(move done)
+    }
+}

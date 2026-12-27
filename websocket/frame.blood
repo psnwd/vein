@@ -1,0 +1,505 @@
+/// RFC 6455 frame codec: opcodes, frame parsing/encoding, masking, fragmentation reassembly,
+/// strict UTF-8 validation, control frames and close payload validation.
+namespace vein.ws
+
+pub const OPCODE_CONTINUATION: u8 = 0x0u8
+pub const OPCODE_TEXT: u8 = 0x1u8
+pub const OPCODE_BINARY: u8 = 0x2u8
+pub const OPCODE_CLOSE: u8 = 0x8u8
+pub const OPCODE_PING: u8 = 0x9u8
+pub const OPCODE_PONG: u8 = 0xAu8
+
+pub const CLOSE_NORMAL: u16 = 1000u16
+pub const CLOSE_GOING_AWAY: u16 = 1001u16
+pub const CLOSE_PROTOCOL_ERROR: u16 = 1002u16
+pub const CLOSE_UNSUPPORTED_DATA: u16 = 1003u16
+pub const CLOSE_INVALID_PAYLOAD: u16 = 1007u16
+pub const CLOSE_POLICY_VIOLATION: u16 = 1008u16
+pub const CLOSE_TOO_BIG: u16 = 1009u16
+pub const CLOSE_INTERNAL_ERROR: u16 = 1011u16
+pub const CLOSE_NO_STATUS: u16 = 1005u16
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Opcode {
+    Continuation,
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+@derive(Copy, std.Eq)
+pub enum ProtocolError {
+    ReservedBits,
+    UnknownOpcode,
+    ControlFrameFragmented,
+    ControlFrameTooLong,
+    MaskMismatch,
+    NonMinimalLength,
+    LengthOverflow,
+    PayloadTooLarge,
+    InvalidUtf8,
+    InvalidClosePayload,
+    InvalidCloseCode,
+    UnexpectedContinuation,
+    InvalidFragment,
+    MaxMessageSize,
+    InvalidCompressedData,
+}
+
+impl std.Show for ProtocolError {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .ReservedBits => s.push("reserved bits set"),
+            .UnknownOpcode => s.push("unknown opcode"),
+            .ControlFrameFragmented => s.push("fragmented control frame"),
+            .ControlFrameTooLong => s.push("control frame too long"),
+            .MaskMismatch => s.push("mask bit mismatch"),
+            .NonMinimalLength => s.push("non-minimal payload length"),
+            .LengthOverflow => s.push("payload length overflow"),
+            .PayloadTooLarge => s.push("payload too large"),
+            .InvalidUtf8 => s.push("invalid UTF-8"),
+            .InvalidClosePayload => s.push("invalid close payload"),
+            .InvalidCloseCode => s.push("invalid close code"),
+            .UnexpectedContinuation => s.push("unexpected continuation frame"),
+            .InvalidFragment => s.push("invalid fragmented message"),
+            .MaxMessageSize => s.push("message too large"),
+            .InvalidCompressedData => s.push("invalid compressed payload"),
+        }
+    }
+}
+
+pub fn opcode_to_u8(op: Opcode) -> u8 {
+    match op {
+        .Continuation => OPCODE_CONTINUATION,
+        .Text => OPCODE_TEXT,
+        .Binary => OPCODE_BINARY,
+        .Close => OPCODE_CLOSE,
+        .Ping => OPCODE_PING,
+        .Pong => OPCODE_PONG,
+    }
+}
+
+pub fn opcode_from_u8(raw: u8) -> Option<Opcode> {
+    match raw {
+        OPCODE_CONTINUATION => .Some(.Continuation),
+        OPCODE_TEXT => .Some(.Text),
+        OPCODE_BINARY => .Some(.Binary),
+        OPCODE_CLOSE => .Some(.Close),
+        OPCODE_PING => .Some(.Ping),
+        OPCODE_PONG => .Some(.Pong),
+        _ => .None,
+    }
+}
+
+pub fn opcode_is_control(op: Opcode) -> bool {
+    match op {
+        .Close | .Ping | .Pong => true,
+        _ => false,
+    }
+}
+
+fn opcode_is_data(op: Opcode) -> bool {
+    match op {
+        .Continuation | .Text | .Binary => true,
+        _ => false,
+    }
+}
+
+/// A single WebSocket frame. `payload` is unmasked after parsing.
+@derive(std.Eq, std.Show)
+pub struct Frame {
+    pub fin: bool = true,
+    pub rsv1: bool = false,
+    pub rsv2: bool = false,
+    pub rsv3: bool = false,
+    pub opcode: Opcode = .Text,
+    pub masked: bool = false,
+    pub mask: [u8; 4] = [0u8; 4],
+    pub payload: Vec<u8> = [],
+}
+
+/// Result of parsing one frame from a byte buffer.
+@derive(std.Eq, std.Show)
+pub enum FrameParse {
+    Complete { frame: Frame, consumed: u64 },
+    Incomplete,
+    Error { error: ProtocolError },
+}
+
+/// Valid close status code on the wire (RFC 6455 section 7.4 plus IANA 1012-1014).
+pub fn close_code_valid(code: u16) -> bool {
+    if code >= 3000u16 && code <= 4999u16 { return true }
+    if code >= 1000u16 && code <= 1003u16 { return true }
+    if code >= 1007u16 && code <= 1014u16 { return true }
+    false
+}
+
+fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push_byte((v >> 8u16).to_u8())
+    out.push_byte((v & 0xFFu16).to_u8())
+}
+
+fn read_u16_be(data: [u8], at: u64) -> u16 {
+    (data[at].to_u16() << 8u16) | data[at + 1u64].to_u16()
+}
+
+/// Encodes one frame into `out` (normal client/server masking rules are the caller's choice;
+/// server frames pass `.None`, client frames pass `.Some(key)`).
+pub fn encode_frame_into(
+    mut out: Vec<u8>,
+    fin: bool,
+    rsv1: bool,
+    opcode: Opcode,
+    payload: [u8],
+    mask_key: Option<[u8; 4]>,
+) {
+    let b0: u8 = (if fin { 0x80u8 } else { 0x00u8 })
+        | (if rsv1 { 0x40u8 } else { 0x00u8 })
+        | opcode_to_u8(opcode)
+    out.push_byte(b0)
+    let masked: bool = match mask_key {
+        .Some(_) => true,
+        .None => false,
+    }
+    let n: u64 = payload.len
+    let mask_bit: u8 = if masked { 0x80u8 } else { 0x00u8 }
+    if n < 126u64 {
+        out.push_byte(mask_bit | n.to_u8())
+    } else if n <= 65_535u64 {
+        out.push_byte(mask_bit | 126u8)
+        push_u16_be(mut out, n.to_u16())
+    } else {
+        out.push_byte(mask_bit | 127u8)
+        let shift: u64 = 56u64
+        while true {
+            out.push_byte(((n >> shift) & 0xFFu64).to_u8())
+            if shift == 0u64 { break }
+            shift -= 8u64
+        }
+    }
+    let mask: [u8; 4] = match mask_key {
+        .Some(k) => k,
+        .None => [0u8; 4],
+    }
+    if masked {
+        for b in mask {
+            out.push_byte(b)
+        }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = payload[i]
+        if masked {
+            out.push_byte(b ^ mask[i % 4u64])
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+/// Encodes one frame into a fresh byte vector.
+pub fn encode_frame(fin: bool, rsv1: bool, opcode: Opcode, payload: [u8], mask_key: Option<[u8; 4]>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    encode_frame_into(mut out, fin, rsv1, opcode, payload, mask_key)
+    out
+}
+
+/// Parses one frame from the start of `rx`.
+///
+/// `expect_masked` enforces the RFC role rule (client frames are masked, server frames are not),
+/// `max_payload` rejects oversized frames when non-zero, and `allow_rsv1` permits RSV1 on data
+/// frames (permessage-deflate); RSV1 on control frames and RSV2/RSV3 are always rejected.
+pub fn parse_frame(rx: [u8], expect_masked: bool, max_payload: u64, allow_rsv1: bool) -> FrameParse {
+    if rx.len < 2u64 { return FrameParse.Incomplete }
+    let b0: u8 = rx[0u64]
+    let b1: u8 = rx[1u64]
+    let fin: bool = (b0 & 0x80u8) != 0u8
+    let rsv1: bool = (b0 & 0x40u8) != 0u8
+    let rsv2: bool = (b0 & 0x20u8) != 0u8
+    let rsv3: bool = (b0 & 0x10u8) != 0u8
+    if rsv2 || rsv3 { return FrameParse.Error { error: .ReservedBits } }
+    let op_opt: Option<Opcode> = opcode_from_u8(b0 & 0x0Fu8)
+    let .Some(opcode) = op_opt else { return FrameParse.Error { error: .UnknownOpcode } }
+    let control: bool = opcode_is_control(opcode)
+    if rsv1 && (!allow_rsv1 || control) { return FrameParse.Error { error: .ReservedBits } }
+    if control && !fin { return FrameParse.Error { error: .ControlFrameFragmented } }
+    let masked: bool = (b1 & 0x80u8) != 0u8
+    if masked != expect_masked { return FrameParse.Error { error: .MaskMismatch } }
+    let len7: u8 = b1 & 0x7Fu8
+    if control && len7 >= 126u8 { return FrameParse.Error { error: .ControlFrameTooLong } }
+    let off: u64 = 2u64
+    let plen: u64 = len7.to_u64()
+    if len7 == 126u8 {
+        if rx.len < 4u64 { return FrameParse.Incomplete }
+        let v: u64 = read_u16_be(rx, 2u64).to_u64()
+        if v < 126u64 { return FrameParse.Error { error: .NonMinimalLength } }
+        plen = v
+        off = 4u64
+    } else if len7 == 127u8 {
+        if rx.len < 10u64 { return FrameParse.Incomplete }
+        if (rx[2u64] & 0x80u8) != 0u8 { return FrameParse.Error { error: .LengthOverflow } }
+        let v: u64 = 0u64
+        let i: u64 = 0u64
+        while i < 8u64 {
+            v = (v << 8u64) | rx[2u64 + i].to_u64()
+            i += 1u64
+        }
+        if v < 65_536u64 { return FrameParse.Error { error: .NonMinimalLength } }
+        plen = v
+        off = 10u64
+    }
+    if control && plen > 125u64 { return FrameParse.Error { error: .ControlFrameTooLong } }
+    if max_payload > 0u64 && plen > max_payload { return FrameParse.Error { error: .PayloadTooLarge } }
+    let mask_len: u64 = if masked { 4u64 } else { 0u64 }
+    let header_end: u64 = off + mask_len
+    if rx.len < header_end { return FrameParse.Incomplete }
+    let available: u64 = rx.len - header_end
+    if plen > available { return FrameParse.Incomplete }
+    let mask: [u8; 4] = [0u8; 4]
+    if masked {
+        mask = [rx[off], rx[off + 1u64], rx[off + 2u64], rx[off + 3u64]]
+    }
+    let payload: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < plen {
+        let raw: u8 = rx[header_end + i]
+        if masked {
+            payload.push_byte(raw ^ mask[i % 4u64])
+        } else {
+            payload.push_byte(raw)
+        }
+        i += 1u64
+    }
+    // Unfragmented text frames must be valid UTF-8; fragmented text is validated after reassembly.
+    if opcode is .Text && fin && !rsv1 {
+        match try std.bytes.to_str(payload.view_of()) {
+            .Ok(_) => {},
+            .Err(_) => return FrameParse.Error { error: .InvalidUtf8 },
+        }
+    }
+    if opcode is .Close {
+        if plen == 1u64 { return FrameParse.Error { error: .InvalidClosePayload } }
+        if plen >= 2u64 {
+            let code: u16 = (payload[0u64].to_u16() << 8u16) | payload[1u64].to_u16()
+            if !close_code_valid(code) { return FrameParse.Error { error: .InvalidCloseCode } }
+            match try std.bytes.to_str(payload.view_range(2u64, plen)) {
+                .Ok(_) => {},
+                .Err(_) => return FrameParse.Error { error: .InvalidUtf8 },
+            }
+        }
+    }
+    let consumed: u64 = header_end + plen
+    FrameParse.Complete {
+        frame: Frame {
+            fin,
+            rsv1,
+            rsv2: false,
+            rsv3: false,
+            opcode,
+            masked,
+            mask,
+            payload,
+        },
+        consumed,
+    }
+}
+
+/// Incremental frame parser over a retained receive buffer.
+pub struct FrameParser {
+    buffer: std.bytes.Bytes,
+    expect_masked: bool,
+    allow_rsv1: bool,
+    max_payload: u64,
+}
+
+pub fn FrameParser.new(expect_masked: bool, allow_rsv1: bool, max_payload: u64) -> FrameParser {
+    FrameParser {
+        buffer: std.bytes.Bytes.new(),
+        expect_masked,
+        allow_rsv1,
+        max_payload,
+    }
+}
+
+/// Appends received socket bytes to the parser buffer.
+pub fn FrameParser.feed(mut p: FrameParser, data: [u8]) {
+    p.buffer.push_bytes(data)
+}
+
+/// Number of buffered bytes not yet consumed as a frame.
+pub fn FrameParser.buffered(p: FrameParser) -> u64 {
+    p.buffer.len()
+}
+
+/// Returns the next complete frame, `Incomplete` when more bytes are needed, or a protocol error.
+/// `allow_rsv1` may be toggled after an extension is negotiated.
+pub fn FrameParser.set_allow_rsv1(mut p: FrameParser, allow: bool) {
+    p.allow_rsv1 = allow
+}
+
+pub fn FrameParser.set_max_payload(mut p: FrameParser, max_payload: u64) {
+    p.max_payload = max_payload
+}
+
+pub fn FrameParser.next_frame(mut p: FrameParser) -> FrameParse {
+    let res: FrameParse = parse_frame(p.buffer.view_of(), p.expect_masked, p.max_payload, p.allow_rsv1)
+    match res {
+        .Complete { frame, consumed } => {
+            p.buffer.consume(consumed)
+            FrameParse.Complete { frame, consumed }
+        },
+        other => other,
+    }
+}
+
+/// Close frame payload for a status code and reason (without the 2-byte code when `.None`).
+pub fn close_payload(code: Option<u16>, reason: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match code {
+        .Some(c) => {
+            out.push_byte((c >> 8u16).to_u8())
+            out.push_byte((c & 0xFFu16).to_u8())
+        },
+        .None => {},
+    }
+    if reason.len() > 0u64 {
+        out.push_bytes(std.bytes.of_str(reason))
+    }
+    out
+}
+
+/// Encoded close frame (server-side, unmasked).
+pub fn encode_close_frame(code: Option<u16>, reason: str) -> Vec<u8> {
+    let payload: Vec<u8> = close_payload(code, reason)
+    encode_frame(true, false, .Close, payload.view_of(), Option.None)
+}
+
+/// Encoded ping/pong frame (server-side, unmasked).
+pub fn encode_control_frame(opcode: Opcode, payload: [u8]) -> Vec<u8> {
+    encode_frame(true, false, opcode, payload, Option.None)
+}
+
+/// Completed data message decoded by [[MessageAssembler]] (for text, `payload` is validated UTF-8).
+@derive(std.Eq, std.Show)
+pub struct Message {
+    pub opcode: Opcode,
+    pub payload: Vec<u8>,
+}
+
+pub fn Message.text(m: Message) -> str {
+    std.bytes.to_str(m.payload.view_of()) ?? ""
+}
+
+/// Events produced by [[MessageAssembler.push]].
+@derive(std.Eq, std.Show)
+pub enum AssemblyEvent {
+    /// More frames are required to complete the current fragmented message.
+    NeedMore,
+    Message { message: Message },
+    Ping { payload: Vec<u8> },
+    Pong { payload: Vec<u8> },
+    Close { code: u16, reason: str },
+    Error { error: ProtocolError },
+}
+
+/// Reassembles fragmented messages and handles interleaved control frames.
+pub struct MessageAssembler {
+    max_message: u64,
+    allow_deflate: bool,
+    active: bool,
+    frag_opcode: Opcode,
+    frag_compressed: bool,
+    frag: Vec<u8>,
+}
+
+pub fn MessageAssembler.new(max_message: u64, allow_deflate: bool) -> MessageAssembler {
+    MessageAssembler {
+        max_message,
+        allow_deflate,
+        active: false,
+        frag_opcode: .Text,
+        frag_compressed: false,
+        frag: Vec.new(),
+    }
+}
+
+/// Feeds one parsed frame through fragmentation/compression/UTF-8 validation.
+pub fn MessageAssembler.push(mut a: MessageAssembler, move frame: Frame) -> AssemblyEvent {
+    if opcode_is_control(frame.opcode) {
+        if frame.opcode is .Ping {
+            return AssemblyEvent.Ping { payload: move frame.payload }
+        }
+        if frame.opcode is .Pong {
+            return AssemblyEvent.Pong { payload: move frame.payload }
+        }
+        let n: u64 = frame.payload.len()
+        if n == 0u64 {
+            return AssemblyEvent.Close { code: CLOSE_NO_STATUS, reason: "" }
+        }
+        let code: u16 = (frame.payload[0u64].to_u16() << 8u16) | frame.payload[1u64].to_u16()
+        let reason: str = match try std.bytes.to_str(frame.payload.view_range(2u64, n)) {
+            .Ok(text) => text,
+            .Err(_) => return AssemblyEvent.Error { error: .InvalidUtf8 },
+        }
+        return AssemblyEvent.Close { code, reason }
+    }
+    if !opcode_is_data(frame.opcode) {
+        return AssemblyEvent.Error { error: .UnknownOpcode }
+    }
+    if frame.opcode is .Continuation {
+        if !a.active {
+            return AssemblyEvent.Error { error: .UnexpectedContinuation }
+        }
+        if a.max_message > 0u64 && (frame.payload.len() > a.max_message || a.frag.len() > a.max_message - frame.payload.len()) {
+            a.active = false
+            a.frag.clear()
+            return AssemblyEvent.Error { error: .MaxMessageSize }
+        }
+        a.frag.push_bytes(frame.payload.view_of())
+        if !frame.fin { return AssemblyEvent.NeedMore }
+        let op: Opcode = a.frag_opcode
+        let compressed: bool = a.frag_compressed
+        let payload: Vec<u8> = std.mem.replace<Vec<u8>>(mut a.frag, Vec.new())
+        a.active = false
+        a.frag_compressed = false
+        return finish_data(a, op, compressed, move payload)
+    }
+    if a.active {
+        return AssemblyEvent.Error { error: .InvalidFragment }
+    }
+    if frame.rsv1 && !a.allow_deflate {
+        return AssemblyEvent.Error { error: .ReservedBits }
+    }
+    if a.max_message > 0u64 && frame.payload.len() > a.max_message {
+        return AssemblyEvent.Error { error: .MaxMessageSize }
+    }
+    if frame.fin {
+        return finish_data(a, frame.opcode, frame.rsv1, move frame.payload)
+    }
+    a.active = true
+    a.frag_opcode = frame.opcode
+    a.frag_compressed = frame.rsv1
+    a.frag.clear()
+    a.frag.push_bytes(frame.payload.view_of())
+    // Fragmented messages are reported only when the final continuation frame arrives.
+    AssemblyEvent.NeedMore
+}
+
+fn finish_data(a: MessageAssembler, opcode: Opcode, compressed: bool, move payload: Vec<u8>) -> AssemblyEvent {
+    if compressed {
+        let cap: u64 = if a.max_message > 0u64 { a.max_message } else { 16_777_216u64 }
+        let dec_opt: Option<Vec<u8>> = deflate_decompress(payload.view_of(), cap)
+        let .Some(dec) = dec_opt else { return AssemblyEvent.Error { error: .InvalidCompressedData } }
+        payload = move dec
+    }
+    if opcode is .Text {
+        match try std.bytes.to_str(payload.view_of()) {
+            .Ok(_) => {},
+            .Err(_) => return AssemblyEvent.Error { error: .InvalidUtf8 },
+        }
+    }
+    AssemblyEvent.Message { message: Message { opcode, payload } }
+}

@@ -64,7 +64,8 @@ find things in the source. The short versions are:
     document generated from route metadata, `ApiDocsConfig`, custom paths, caching and security.
 13. [Streaming, SSE, WebSockets and proxying](guides/streaming.md): `VeinExchange`, chunked and lazily
     produced responses, SSE publish/subscribe with replay and heartbeats, WebSocket routes and
-    framing, reverse proxy piping, and Exchange route tests.
+    framing, reverse proxy piping, and Exchange route tests. The standalone-style engine core under
+    `vein.ws` is documented in [WebSocket engine](guides/websocket-engine.md).
 14. [Testing](guides/testing.md): in-memory helpers (`vein.get`, `request`, `post_json`, ...),
     Exchange helpers (`xget`, `xrequest`), and the live server testkit (`live_serve`,
     `live_serve_exchange`, `live_serve_h2`, raw HTTP, SSE and WebSocket clients).

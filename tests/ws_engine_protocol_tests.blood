@@ -1,0 +1,322 @@
+namespace vein.tests
+
+// RFC 6455 protocol core: frame codec/incremental parser, fragmentation, control frames,
+// UTF-8/close validation, permessage-deflate and opening handshake.
+
+test "ws protocol: encode and parse frames across 7/16/64-bit payload lengths" {
+    let sizes: Vec<u64> = [0u64, 1u64, 125u64, 126u64, 4096u64, 65_535u64, 65_536u64]
+    for size in sizes {
+        let payload: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < size {
+            payload.push_byte((i % 251u64).to_u8())
+            i += 1u64
+        }
+        let wire: Vec<u8> = vein.ws.encode_frame(true, false, .Binary, payload.view_of(), Option.None)
+        let parsed = vein.ws.parse_frame(wire.view_of(), false, 0u64, false)
+        match parsed {
+            .Complete { frame, consumed } => {
+                assert consumed == wire.len()
+                assert frame.fin
+                assert frame.opcode is .Binary
+                assert !frame.masked
+                assert frame.payload.len() == size
+                if size > 0u64 {
+                    assert frame.payload[0u64] == 0u8
+                    assert frame.payload[size - 1u64] == ((size - 1u64) % 251u64).to_u8()
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "ws protocol: masked client frames unmask and incremental parser consumes partial input" {
+    let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let wire: Vec<u8> = vein.ws.encode_frame(true, false, .Text, b"Hello", Option.Some(mask))
+    assert wire[0u64] == 0x81u8
+    assert wire[1u64] == 0x85u8
+    let parser: vein.ws.FrameParser = vein.ws.FrameParser.new(true, false, 1024u64)
+    vein.ws.FrameParser.feed(mut parser, wire.view_range(0u64, 2u64))
+    assert vein.ws.FrameParser.next_frame(mut parser) is .Incomplete
+    vein.ws.FrameParser.feed(mut parser, wire.view_range(2u64, wire.len()))
+    match vein.ws.FrameParser.next_frame(mut parser) {
+        .Complete { frame, consumed } => {
+            assert frame.masked
+            assert frame.opcode is .Text
+            assert consumed == wire.len()
+            assert (std.bytes.to_str(frame.payload.view_of()) ?? "") == "Hello"
+        },
+        _ => assert false,
+    }
+    assert vein.ws.FrameParser.buffered(parser) == 0u64
+}
+
+test "ws protocol: parser rejects invalid frames" {
+    // RSV2, unknown opcode, fragmented control, control too long, mask mismatch.
+    let rsv2: Vec<u8> = [0xA1u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
+    assert vein.ws.parse_frame(rsv2.view_of(), true, 0u64, true) is .Error { error: .ReservedBits }
+    let bad_op: Vec<u8> = [0x83u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
+    assert vein.ws.parse_frame(bad_op.view_of(), true, 0u64, false) is .Error { error: .UnknownOpcode }
+    let frag_ping: Vec<u8> = [0x09u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
+    assert vein.ws.parse_frame(frag_ping.view_of(), true, 0u64, false) is .Error { error: .ControlFrameFragmented }
+    let big_ping: Vec<u8> = [0x89u8, 0xFEu8, 0x00u8, 0x7Eu8]
+    assert vein.ws.parse_frame(big_ping.view_of(), true, 0u64, false) is .Error { error: .ControlFrameTooLong }
+    let unmasked: Vec<u8> = [0x81u8, 0x00u8]
+    assert vein.ws.parse_frame(unmasked.view_of(), true, 0u64, false) is .Error { error: .MaskMismatch }
+    let masked_server: Vec<u8> = [0x81u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
+    assert vein.ws.parse_frame(masked_server.view_of(), false, 0u64, false) is .Error { error: .MaskMismatch }
+    // Non-minimal lengths (126 encoding of 1, 127 encoding of 65535).
+    let nonmin16: Vec<u8> = [0x82u8, 126u8, 0u8, 1u8, 0x41u8]
+    assert vein.ws.parse_frame(nonmin16.view_of(), false, 0u64, false) is .Error { error: .NonMinimalLength }
+    let nonmin64: Vec<u8> = [0x82u8, 127u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0x41u8]
+    assert vein.ws.parse_frame(nonmin64.view_of(), false, 0u64, false) is .Error { error: .NonMinimalLength }
+    // 64-bit MSB set and payload over limit.
+    let msb: Vec<u8> = [0x82u8, 127u8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+    assert vein.ws.parse_frame(msb.view_of(), false, 0u64, false) is .Error { error: .LengthOverflow }
+    let too_big_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Binary, b"0123456789", Option.None)
+    assert vein.ws.parse_frame(too_big_wire.view_of(), false, 4u64, false) is .Error { error: .PayloadTooLarge }
+    // Invalid UTF-8 in an unfragmented text frame.
+    let bad_text: Vec<u8> = vein.ws.encode_frame(true, false, .Text, [0xFFu8, 0xFEu8], Option.None)
+    assert vein.ws.parse_frame(bad_text.view_of(), false, 0u64, false) is .Error { error: .InvalidUtf8 }
+    // Invalid close payloads: 1-byte payload, forbidden 1005 code, bad reason UTF-8.
+    let one_byte: Vec<u8> = vein.ws.encode_frame(true, false, .Close, [0x03u8], Option.None)
+    assert vein.ws.parse_frame(one_byte.view_of(), false, 0u64, false) is .Error { error: .InvalidClosePayload }
+    let forbidden_close: Vec<u8> = vein.ws.encode_close_frame(Option.Some(1005u16), "")
+    assert vein.ws.parse_frame(forbidden_close.view_of(), false, 0u64, false) is .Error { error: .InvalidCloseCode }
+    let bad_reason: Vec<u8> = vein.ws.encode_frame(true, false, .Close, [0x03u8, 0xE8u8, 0xFFu8], Option.None)
+    assert vein.ws.parse_frame(bad_reason.view_of(), false, 0u64, false) is .Error { error: .InvalidUtf8 }
+    // RSV1 requires extension permission and never applies to control frames.
+    let rsv1_text: Vec<u8> = vein.ws.encode_frame(true, true, .Text, b"x", Option.None)
+    assert vein.ws.parse_frame(rsv1_text.view_of(), false, 0u64, false) is .Error { error: .ReservedBits }
+    assert vein.ws.parse_frame(rsv1_text.view_of(), false, 0u64, true) is .Complete { .. }
+    let rsv1_ping: Vec<u8> = vein.ws.encode_frame(true, true, .Ping, b"x", Option.None)
+    assert vein.ws.parse_frame(rsv1_ping.view_of(), false, 0u64, true) is .Error { error: .ReservedBits }
+}
+
+test "ws protocol: message assembler handles fragmentation, interleaved control frames and errors" {
+    let asm: vein.ws.MessageAssembler = vein.ws.MessageAssembler.new(1024u64, false)
+    let f1: vein.ws.Frame = vein.ws.Frame { fin: false, opcode: .Text, payload: b"Hel" }
+    assert vein.ws.MessageAssembler.push(mut asm, move f1) is .NeedMore
+    let ping: vein.ws.Frame = vein.ws.Frame { fin: true, opcode: .Ping, payload: b"p" }
+    match vein.ws.MessageAssembler.push(mut asm, move ping) {
+        .Ping { payload } => assert (std.bytes.to_str(payload.view_of()) ?? "") == "p",
+        _ => assert false,
+    }
+    let f2: vein.ws.Frame = vein.ws.Frame { fin: true, opcode: .Continuation, payload: b"lo" }
+    match vein.ws.MessageAssembler.push(mut asm, move f2) {
+        .Message { message } => {
+            assert message.opcode is .Text
+            assert vein.ws.Message.text(message) == "Hello"
+        },
+        _ => assert false,
+    }
+
+    // A new data frame mid-fragment and a stray continuation are protocol errors.
+    let open: vein.ws.Frame = vein.ws.Frame { fin: false, opcode: .Binary, payload: b"a" }
+    assert vein.ws.MessageAssembler.push(mut asm, move open) is .NeedMore
+    let bad_new: vein.ws.Frame = vein.ws.Frame { fin: true, opcode: .Text, payload: b"b" }
+    assert vein.ws.MessageAssembler.push(mut asm, move bad_new) is .Error { error: .InvalidFragment }
+    let asm2: vein.ws.MessageAssembler = vein.ws.MessageAssembler.new(1024u64, false)
+    let stray: vein.ws.Frame = vein.ws.Frame { fin: true, opcode: .Continuation, payload: b"x" }
+    assert vein.ws.MessageAssembler.push(mut asm2, move stray) is .Error { error: .UnexpectedContinuation }
+
+    // Max message size applies across fragments.
+    let asm3: vein.ws.MessageAssembler = vein.ws.MessageAssembler.new(4u64, false)
+    let big1: vein.ws.Frame = vein.ws.Frame { fin: false, opcode: .Binary, payload: b"abc" }
+    assert vein.ws.MessageAssembler.push(mut asm3, move big1) is .NeedMore
+    let big2: vein.ws.Frame = vein.ws.Frame { fin: true, opcode: .Continuation, payload: b"de" }
+    assert vein.ws.MessageAssembler.push(mut asm3, move big2) is .Error { error: .MaxMessageSize }
+
+    // Close frames decode to status/reason (empty payload = 1005).
+    let empty_close: vein.ws.Frame = vein.ws.Frame { fin: true, opcode: .Close, payload: [] }
+    match vein.ws.MessageAssembler.push(mut asm, move empty_close) {
+        .Close { code, reason } => {
+            assert code == 1005u16
+            assert reason == ""
+        },
+        _ => assert false,
+    }
+    let close: vein.ws.Frame = vein.ws.Frame { fin: true, opcode: .Close, payload: [0x03u8, 0xE9u8, 0x62u8, 0x79u8, 0x65u8] }
+    match vein.ws.MessageAssembler.push(mut asm, move close) {
+        .Close { code, reason } => {
+            assert code == 1001u16
+            assert reason == "bye"
+        },
+        _ => assert false,
+    }
+}
+
+test "ws protocol: permessage-deflate negotiation, compression and decompression" {
+    assert vein.ws.offers_deflate("permessage-deflate") == true
+    assert vein.ws.offers_deflate("x-other, permessage-deflate; client_max_window_bits") == true
+    assert vein.ws.offers_deflate("permessage-deflate; server_max_window_bits=10") == false
+    assert vein.ws.offers_deflate("x-webkit-deflate-frame") == false
+    let neg_disabled = vein.ws.negotiate_deflate(false, "permessage-deflate")
+    assert neg_disabled.0 == false
+    let neg_enabled = vein.ws.negotiate_deflate(true, "permessage-deflate")
+    assert neg_enabled.0 == true
+    assert neg_enabled.1 == vein.ws.DEFLATE_RESPONSE
+    let neg_none = vein.ws.negotiate_deflate(true, "")
+    assert neg_none.0 == false
+
+    let data: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 500u64 {
+        let a: u8 = 'a'
+        data.push_byte(a + (i % 26u64).to_u8())
+        i += 1u64
+    }
+    let wire: Vec<u8> = vein.ws.encode_data_message(.Text, data.view_of(), true, 16u64)
+    assert (wire[0u64] & 0x40u8) != 0u8 // RSV1 set: compressed
+    match vein.ws.parse_frame(wire.view_of(), false, 0u64, true) {
+        .Complete { frame, .. } => {
+            assert frame.rsv1
+            assert frame.opcode is .Text
+            let asm: vein.ws.MessageAssembler = vein.ws.MessageAssembler.new(4096u64, true)
+            match vein.ws.MessageAssembler.push(mut asm, move frame) {
+                .Message { message } => {
+                    assert message.payload == data
+                    assert vein.ws.Message.text(message) == (std.bytes.to_str(data.view_of()) ?? "")
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    // Small messages stay uncompressed when min_size is not met.
+    let small: Vec<u8> = vein.ws.encode_data_message(.Text, b"hi", true, 16u64)
+    let parsed_small = vein.ws.parse_frame(small.view_of(), false, 0u64, true)
+    match parsed_small {
+        .Complete { frame, .. } => assert !frame.rsv1,
+        _ => assert false,
+    }
+    // Sync-flushed zlib payloads (zlib style trailing 00 00 ff ff removed) decompress too.
+    let sync_payload: Vec<u8> = [0xF2u8, 0x48u8, 0xCDu8, 0xC9u8, 0xC9u8, 0x07u8, 0x00u8] // raw deflate sync-flush of Hello without the 00 00 ff ff tail
+    let dec_opt: Option<Vec<u8>> = vein.ws.deflate_decompress(sync_payload.view_of(), 64u64)
+    let .Some(dec) = dec_opt else { assert false; return }
+    assert (std.bytes.to_str(dec.view_of()) ?? "") == "Hello"
+    // Invalid compressed data is reported as an assembly error, not a trap.
+    let bad_frame: vein.ws.Frame = vein.ws.Frame { fin: true, rsv1: true, opcode: .Binary, payload: [0xFFu8, 0xFFu8, 0xFFu8] }
+    let asm_bad: vein.ws.MessageAssembler = vein.ws.MessageAssembler.new(1024u64, true)
+    assert vein.ws.MessageAssembler.push(mut asm_bad, move bad_frame) is .Error { error: .InvalidCompressedData }
+    let asm_no_ext: vein.ws.MessageAssembler = vein.ws.MessageAssembler.new(1024u64, false)
+    let rsv1_frame: vein.ws.Frame = vein.ws.Frame { fin: true, rsv1: true, opcode: .Binary, payload: b"x" }
+    assert vein.ws.MessageAssembler.push(mut asm_no_ext, move rsv1_frame) is .Error { error: .ReservedBits }
+}
+
+test "ws protocol: opening handshake accept key, validation, negotiation and errors" {
+    // RFC 6455 section 1.3 example.
+    assert vein.ws.websocket_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let req: vein.ws.UpgradeRequest = vein.ws.UpgradeRequest {
+        method: "GET",
+        target: "/chat",
+        version: "HTTP/1.1",
+        headers: [
+            ("Host", "server.example.com"),
+            ("Upgrade", "websocket"),
+            ("Connection", "keep-alive, Upgrade"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Protocol", "chat, superchat"),
+            ("Origin", "https://example.test"),
+            ("Sec-WebSocket-Extensions", "permessage-deflate; client_max_window_bits"),
+        ],
+    }
+    let cfg: vein.ws.HandshakeConfig = vein.ws.HandshakeConfig {
+        enabled_deflate: true,
+        subprotocols: ["superchat", "other"],
+        allowed_origins: ["https://example.test"],
+    }
+    let result = vein.ws.validate_upgrade(req, cfg)
+    let .Ok(ok) = result else { assert false; return }
+    assert ok.accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert ok.subprotocol == "superchat"
+    assert ok.deflate == true
+    let response: str = vein.ws.build_upgrade_response(ok)
+    assert response.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+    assert response.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+    assert response.contains("Sec-WebSocket-Protocol: superchat\r\n")
+    assert response.contains("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n")
+    assert response.ends_with("\r\n\r\n")
+
+    // Error cases.
+    let base: vein.ws.UpgradeRequest = vein.ws.UpgradeRequest {
+        method: "GET",
+        target: "/",
+        version: "HTTP/1.1",
+        headers: [
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("Sec-WebSocket-Version", "13"),
+        ],
+    }
+    let get_header = base.header("Sec-WebSocket-Version")
+    assert get_header == .Some("13")
+    let no_upgrade: vein.ws.UpgradeRequest = vein.ws.UpgradeRequest {
+        method: "GET",
+        target: "/",
+        version: "HTTP/1.1",
+        headers: [
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("Sec-WebSocket-Version", "13"),
+        ],
+    }
+    assert vein.ws.validate_upgrade(no_upgrade, vein.ws.HandshakeConfig.default()) is .Err(.BadUpgrade)
+    let bad_version: vein.ws.UpgradeRequest = vein.ws.UpgradeRequest {
+        method: "GET",
+        target: "/",
+        version: "HTTP/1.1",
+        headers: [
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("Sec-WebSocket-Version", "8"),
+        ],
+    }
+    assert vein.ws.validate_upgrade(bad_version, vein.ws.HandshakeConfig.default()) is .Err(.BadVersion)
+    assert vein.ws.handshake_error_response(.BadVersion).contains("426 Upgrade Required")
+    assert vein.ws.handshake_error_response(.BadVersion).contains("Sec-WebSocket-Version: 13")
+    assert vein.ws.handshake_error_response(.BadOrigin).starts_with("HTTP/1.1 403 Forbidden")
+    let no_key: vein.ws.UpgradeRequest = vein.ws.UpgradeRequest {
+        method: "GET",
+        target: "/",
+        version: "HTTP/1.1",
+        headers: [("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Version", "13")],
+    }
+    assert vein.ws.validate_upgrade(no_key, vein.ws.HandshakeConfig.default()) is .Err(.BadKey)
+    let short_key: vein.ws.UpgradeRequest = vein.ws.UpgradeRequest {
+        method: "GET",
+        target: "/",
+        version: "HTTP/1.1",
+        headers: [
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Key", "c2hvcnQ="),
+            ("Sec-WebSocket-Version", "13"),
+        ],
+    }
+    assert vein.ws.validate_upgrade(short_key, vein.ws.HandshakeConfig.default()) is .Err(.BadKey)
+
+    // Raw head parsing (incremental/incomplete and trailing frames).
+    let wire_text: str = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\nEXTRA"
+    let data: Vec<u8> = []
+    data.push_bytes(wire_text)
+    let partial = vein.ws.parse_upgrade_head(data.view_range(0u64, 20u64))
+    assert partial is .Incomplete
+    let full = vein.ws.parse_upgrade_head(data.view_of())
+    match full {
+        .Complete { request, consumed } => {
+            assert request.target == "/ws"
+            assert consumed == data.len() - 5u64
+            let accepted = vein.ws.accept_upgrade(data.view_of(), vein.ws.HandshakeConfig.default())
+            let .Ok(tuple) = accepted else { assert false; return }
+            assert tuple.0.accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+            assert tuple.2 == consumed
+        },
+        _ => assert false,
+    }
+}

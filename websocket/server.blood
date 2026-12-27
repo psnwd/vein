@@ -1,0 +1,498 @@
+/// Standalone poll-reactor WebSocket server adapter over `std.sys.Net` / `std.sys.Poll`.
+/// It owns the listening socket, handshake parsing, per-socket read/write readiness and a Hub;
+/// application code drives it with `Server.poll` and sends/broadcasts through the server or a
+/// shared `Hub` handle.
+namespace vein.ws
+
+pub const SERVER_LOOPBACK: u32 = 2_130_706_433u32
+pub const SERVER_ANY: u32 = 0u32
+
+@derive(std.Eq, std.Show)
+pub struct ServerConfig {
+    pub handshake: HandshakeConfig = HandshakeConfig {},
+    pub connection: ConnectionConfig = ConnectionConfig {},
+    pub max_connections: u64 = 10_000u64,
+    pub max_reads_per_turn: u64 = 16u64,
+}
+
+pub fn ServerConfig.default() -> ServerConfig {
+    ServerConfig {}
+}
+
+@derive(std.Eq, std.Show)
+pub enum ServerEvent {
+    Connected { id: u64, target: str, subprotocol: str, deflate: bool },
+    HandshakeRejected { error: HandshakeError },
+    Conn { id: u64, event: ConnEvent },
+    Disconnected { id: u64, reason: CloseReason },
+}
+
+struct ServerConn {
+    key: u64,
+    fd_raw: i32,
+    hub_id: u64 = 0u64,
+    handshaken: bool = false,
+    handshake_buf: Vec<u8> = [],
+    pending_tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    want_write: bool = false,
+    close_after_flush: bool = false,
+}
+
+/// Listening WebSocket server. Linear: consume with `Server.close(server)`.
+pub struct Server {
+    listener_raw: i32,
+    port: u16,
+    poller: std.sys.Poller,
+    hub: Hub,
+    connections: Map<u64, ServerConn>,
+    next_key: u64,
+    config: ServerConfig,
+}
+
+fn server_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn server_close_raw(move raw: i32) needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn server_listen_socket(listener_raw: i32) -> std.os.Fd {
+    std.os.from_raw(listener_raw)
+}
+
+pub fn Server.bind(addr_bits: u32, port: u16, config: ServerConfig) -> Result<Server, std.sys.IoError> needs { std.sys.Net, std.sys.Poll } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr_bits), port)
+    let listen_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(addr, std.sys.ListenOptions {})
+    let lfd: std.os.Fd = match listen_res {
+        .Ok(fd) => fd,
+        .Err(err) => return Result.Err(err),
+    }
+    let bound_port: u16 = match try std.sys.Net.local_port(lfd) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move lfd)
+            return Result.Err(err)
+        },
+    }
+    match try std.sys.Net.set_nonblocking(lfd, true) {
+        .Ok(_) => {},
+        .Err(err) => {
+            std.sys.Net.close_quiet(move lfd)
+            return Result.Err(err)
+        },
+    }
+    let raw: i32 = std.os.into_raw(move lfd)
+    let poll_open: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poller: std.sys.Poller = match poll_open {
+        .Ok(p) => p,
+        .Err(err) => {
+            server_close_raw(move raw)
+            return Result.Err(err)
+        },
+    }
+    match try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable)) {
+        .Ok(_) => {},
+        .Err(err) => {
+            match try std.sys.Poll.close(mut poller) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            server_close_raw(move raw)
+            return Result.Err(err)
+        },
+    }
+    let srv: Server = Server {
+        listener_raw: raw,
+        port: bound_port,
+        poller,
+        hub: Hub.new(),
+        connections: Map.new(),
+        next_key: 1u64,
+        config: config.clone(),
+    }
+    Result.Ok(move srv)
+}
+
+pub fn Server.bind_loopback(port: u16, config: ServerConfig) -> Result<Server, std.sys.IoError> needs { std.sys.Net, std.sys.Poll } {
+    Server.bind(SERVER_LOOPBACK, port, config)
+}
+
+pub fn Server.port(s: Server) -> u16 { s.port }
+
+/// Returns a shared Hub handle for broadcasting or metrics from other tasks/threads. Release it
+/// with `Hub.release(handle)` when done.
+pub fn Server.hub_handle(s: Server) -> Hub {
+    Hub.share(s.hub)
+}
+
+fn server_remove_conn(mut s: Server, key: u64) -> Option<ServerConn> {
+    s.connections.remove(key)
+}
+
+fn server_retire(mut s: Server, move sc: ServerConn) needs { std.sys.Net, std.sys.Poll } {
+    match try std.sys.Poll.deregister(mut s.poller, sc.fd_raw) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    if sc.hub_id > 0u64 {
+        let _ = Hub.remove(s.hub, sc.hub_id)
+    }
+    server_close_raw(sc.fd_raw)
+}
+
+fn server_interest(want_write: bool) -> std.sys.Interest {
+    if want_write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+}
+
+fn server_refresh_interest(mut s: Server, mut sc: ServerConn) needs { std.sys.Poll } {
+    let want: bool = sc.pending_tx.len() > 0u64
+    if want == sc.want_write { return }
+    match try std.sys.Poll.modify(mut s.poller, sc.fd_raw, std.sys.Token { raw: sc.key }, server_interest(want)) {
+        .Ok(_) => { sc.want_write = want },
+        .Err(_) => {},
+    }
+}
+
+/// Flushes pending handshake/close bytes and queued Hub outbound frames. Returns false when
+/// the socket failed or the connection finished flushing a close/rejection and should retire.
+fn server_flush_conn(mut s: Server, mut sc: ServerConn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let rounds: u64 = 0u64
+    while rounds < 32u64 {
+        rounds += 1u64
+        if sc.pending_tx.len() == 0u64 && sc.hub_id > 0u64 {
+            let batch: Vec<u8> = Hub.next_outbound(s.hub, sc.hub_id, 0u64)
+            if batch.len() > 0u64 { sc.pending_tx.push_bytes(batch.view_of()) }
+        }
+        if sc.pending_tx.len() == 0u64 { break }
+        let fd: std.os.Fd = std.os.from_raw(sc.fd_raw)
+        let send_res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, sc.pending_tx, 0u64)
+        let _ = std.os.into_raw(move fd)
+        match send_res {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                if n >= sc.pending_tx.len() {
+                    sc.pending_tx.clear()
+                } else {
+                    sc.pending_tx.consume(n)
+                }
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock { break }
+                return false
+            },
+        }
+    }
+    server_refresh_interest(mut s, mut sc)
+    if sc.close_after_flush && sc.pending_tx.len() == 0u64 { return false }
+    true
+}
+
+fn server_reject_handshake(mut sc: ServerConn, error: HandshakeError, mut events: Vec<ServerEvent>) {
+    let resp: str = handshake_error_response(error)
+    sc.pending_tx.push_bytes(std.bytes.of_str(resp).view_of())
+    sc.close_after_flush = true
+    events.push(ServerEvent.HandshakeRejected { error })
+}
+
+fn server_accept(mut s: Server, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    let _ = now_ms
+    loop {
+        let fd: std.os.Fd = server_listen_socket(s.listener_raw)
+        let accept_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(fd)
+        let _ = std.os.into_raw(move fd)
+        match accept_res {
+            .Ok(client_fd) => {
+                if s.connections.len() >= s.config.max_connections {
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                match try std.sys.Net.set_nonblocking(client_fd, true) {
+                    .Ok(_) => {},
+                    .Err(_) => {
+                        std.sys.Net.close_quiet(move client_fd)
+                        continue
+                    },
+                }
+                let key: u64 = s.next_key
+                s.next_key += 1u64
+                let raw: i32 = std.os.into_raw(move client_fd)
+                let sc: ServerConn = ServerConn {
+                    key,
+                    fd_raw: raw,
+                    hub_id: 0u64,
+                    handshaken: false,
+                    handshake_buf: [],
+                    pending_tx: std.bytes.Bytes.new(),
+                    want_write: false,
+                    close_after_flush: false,
+                }
+                match try std.sys.Poll.register(mut s.poller, raw, std.sys.Token { raw: key }, std.sys.Interest.of(.Readable)) {
+                    .Ok(_) => { s.connections.insert(key, move sc) },
+                    .Err(_) => { server_close_raw(move raw) },
+                }
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock { break }
+                break
+            },
+        }
+    }
+}
+
+fn server_handshake_step(mut s: Server, mut sc: ServerConn, now_ms: u64, mut events: Vec<ServerEvent>) -> bool {
+    let parsed: UpgradeParse = parse_upgrade_head(sc.handshake_buf.view_of())
+    match parsed {
+        .Incomplete => {
+            if sc.handshake_buf.len() >= MAX_HANDSHAKE_HEAD {
+                server_reject_handshake(mut sc, .HeaderTooLarge, mut events)
+            }
+            true
+        },
+        .Error { error } => {
+            server_reject_handshake(mut sc, error, mut events)
+            true
+        },
+        .Complete { request, consumed } => {
+            let validated = validate_upgrade(request, s.config.handshake)
+            let result: HandshakeResult = match validated {
+                .Ok(r) => r,
+                .Err(error) => {
+                    server_reject_handshake(mut sc, error, mut events)
+                    return true
+                },
+            }
+            let response: str = build_upgrade_response(result)
+            sc.pending_tx.push_bytes(std.bytes.of_str(response).view_of())
+            let ccfg: ConnectionConfig = s.config.connection.clone()
+            ccfg.deflate = result.deflate
+            let id: u64 = Hub.open(s.hub, ccfg, now_ms)
+            sc.hub_id = id
+            sc.handshaken = true
+            events.push(ServerEvent.Connected {
+                id,
+                target: request.target.clone(),
+                subprotocol: result.subprotocol,
+                deflate: result.deflate,
+            })
+            let total: u64 = sc.handshake_buf.len()
+            if consumed < total {
+                let rest: Vec<u8> = []
+                rest.push_bytes(sc.handshake_buf.view_range(consumed, total))
+                let hub_evs: Vec<ConnEvent> = Hub.feed(s.hub, id, rest.view_of(), now_ms)
+                for ev in move hub_evs {
+                    if ev is .Closed { sc.close_after_flush = true }
+                    events.push(ServerEvent.Conn { id, event: move ev })
+                }
+            }
+            sc.handshake_buf.clear()
+            true
+        },
+    }
+}
+
+fn server_read_conn(mut s: Server, mut sc: ServerConn, now_ms: u64, mut events: Vec<ServerEvent>) -> bool needs { std.sys.Net } {
+    let reads: u64 = 0u64
+    while reads < s.config.max_reads_per_turn {
+        let mut_borrow = reads
+        let _ = mut_borrow
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+        let fd: std.os.Fd = std.os.from_raw(sc.fd_raw)
+        let recv_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, 65_536u64)
+        let _ = std.os.into_raw(move fd)
+        match recv_res {
+            .Ok(0) => {
+                if sc.hub_id > 0u64 && Hub.has_connection(s.hub, sc.hub_id) {
+                    let _ = Hub.remove(s.hub, sc.hub_id)
+                    events.push(ServerEvent.Disconnected { id: sc.hub_id, reason: .TransportError })
+                }
+                return false
+            },
+            .Ok(n) => {
+                if sc.handshaken {
+                    let hub_evs: Vec<ConnEvent> = Hub.feed(s.hub, sc.hub_id, chunk.view_range(0u64, n), now_ms)
+                    for ev in move hub_evs {
+                        if ev is .Closed { sc.close_after_flush = true }
+                        events.push(ServerEvent.Conn { id: sc.hub_id, event: move ev })
+                    }
+                } else {
+                    sc.handshake_buf.push_bytes(chunk.view_range(0u64, n))
+                    let keep: bool = server_handshake_step(mut s, mut sc, now_ms, mut events)
+                    if !keep { return false }
+                    if sc.handshaken {
+                        // handshake_step fed any trailing bytes; continue reading frames normally.
+                    }
+                }
+                reads = reads + 1u64
+                if reads >= s.config.max_reads_per_turn { break }
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock { break }
+                if sc.hub_id > 0u64 && Hub.has_connection(s.hub, sc.hub_id) {
+                    let _ = Hub.remove(s.hub, sc.hub_id)
+                    events.push(ServerEvent.Disconnected { id: sc.hub_id, reason: .TransportError })
+                }
+                return false
+            },
+        }
+    }
+    true
+}
+
+priv fn server_handle_conn_event(
+    mut s: Server,
+    key: u64,
+    readable: bool,
+    writable: bool,
+    hangup: bool,
+    error: bool,
+    now_ms: u64,
+    mut events: Vec<ServerEvent>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let _ = writable
+    let sc_opt: Option<ServerConn> = s.connections.remove(key)
+    let .Some(sc) = sc_opt else { return }
+    if error {
+        if sc.handshaken && sc.hub_id > 0u64 && Hub.has_connection(s.hub, sc.hub_id) {
+            let _ = Hub.remove(s.hub, sc.hub_id)
+            events.push(ServerEvent.Disconnected { id: sc.hub_id, reason: .TransportError })
+        }
+        server_retire(mut s, move sc)
+        return
+    }
+    let keep: bool = if readable || hangup {
+        server_read_conn(mut s, mut sc, now_ms, mut events)
+    } else {
+        true
+    }
+    if !keep {
+        if !sc.close_after_flush {
+            server_retire(mut s, move sc)
+            return
+        }
+        // If still handshaking or a rejection is pending, flush the response/close before
+        // retiring; for a live connection with a queued close frame, flush it too.
+    }
+    let flushed: bool = server_flush_conn(mut s, mut sc)
+    if flushed && !sc.close_after_flush {
+        s.connections.insert(key, move sc)
+    } else if flushed && sc.close_after_flush {
+        server_retire(mut s, move sc)
+    } else {
+        server_retire(mut s, move sc)
+    }
+}
+
+fn server_flush_one(mut s: Server, key: u64) needs { std.sys.Net, std.sys.Poll } {
+    let sc_opt: Option<ServerConn> = s.connections.remove(key)
+    let .Some(sc) = sc_opt else { return }
+    let alive: bool = server_flush_conn(mut s, mut sc)
+    if alive {
+        s.connections.insert(key, move sc)
+    } else {
+        server_retire(mut s, move sc)
+    }
+}
+
+fn server_mark_closed_by_hub(mut s: Server, hub_id: u64) {
+    let keys: Vec<u64> = s.connections.keys()
+    for key in keys {
+        let sc_opt: Option<ServerConn> = s.connections.remove(key)
+        let .Some(sc) = sc_opt else { continue }
+        if sc.hub_id == hub_id { sc.close_after_flush = true }
+        s.connections.insert(key, move sc)
+    }
+}
+
+/// Waits up to `timeout_ms` for socket events, accepts connections/handshakes, feeds frames to
+/// the hub, runs heartbeat/deadline ticks and flushes outbound bytes. Returns server events.
+pub fn Server.poll(mut s: Server, timeout_ms: u64) -> Vec<ServerEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let events: Vec<ServerEvent> = []
+    let now_ms: u64 = server_now_ms()
+    let poll_events: Vec<std.sys.PollEvent> = []
+    match try std.sys.Poll.wait(mut s.poller, mut poll_events, Option.Some(timeout_ms * 1_000_000u64)) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    for i in 0..poll_events.len() {
+        let ev: std.sys.PollEvent = poll_events[i]
+        let key: u64 = ev.token.raw
+        if key == 0u64 {
+            server_accept(mut s, now_ms)
+        } else {
+            server_handle_conn_event(mut s, key, ev.readable, ev.writable, ev.hangup, ev.error, now_ms, mut events)
+        }
+    }
+    let ticked: Vec<(u64, ConnEvent)> = Hub.tick_all(s.hub, now_ms)
+    for pair in move ticked {
+        let (id, cev) = pair
+        if cev is .Closed {
+            server_mark_closed_by_hub(mut s, id)
+        }
+        events.push(ServerEvent.Conn { id, event: move cev })
+    }
+    let keys: Vec<u64> = s.connections.keys()
+    for key in keys {
+        server_flush_one(mut s, key)
+    }
+    events
+}
+
+pub fn Server.send_text(mut s: Server, id: u64, text: str) -> EnqueueOutcome needs { std.sys.Clock } {
+    Hub.send_text(s.hub, id, text, server_now_ms())
+}
+
+pub fn Server.send_binary(mut s: Server, id: u64, data: [u8]) -> EnqueueOutcome needs { std.sys.Clock } {
+    Hub.send_binary(s.hub, id, data, server_now_ms())
+}
+
+pub fn Server.send_prepared(mut s: Server, id: u64, prepared: PreparedMessage) -> EnqueueOutcome needs { std.sys.Clock } {
+    Hub.send_prepared(s.hub, id, prepared, server_now_ms())
+}
+
+pub fn Server.broadcast_text(mut s: Server, text: str) -> BroadcastReport needs { std.sys.Clock } {
+    Hub.broadcast_text(s.hub, text, server_now_ms())
+}
+
+pub fn Server.broadcast_text_room(mut s: Server, room: str, text: str) -> BroadcastReport needs { std.sys.Clock } {
+    Hub.broadcast_text_room(s.hub, room, text, server_now_ms())
+}
+
+pub fn Server.close_connection(mut s: Server, id: u64, code: u16, reason: str) -> bool needs { std.sys.Clock } {
+    Hub.close_connection(s.hub, id, code, reason, server_now_ms())
+}
+
+pub fn Server.join_room(mut s: Server, id: u64, room: str) -> bool {
+    Hub.join_room(s.hub, id, room)
+}
+
+pub fn Server.leave_room(mut s: Server, id: u64, room: str) -> bool {
+    Hub.leave_room(s.hub, id, room)
+}
+
+/// Closes every connection, the listener and the poller, and releases the server's hub handle.
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let keys: Vec<u64> = s.connections.keys()
+    let conns: Map<u64, ServerConn> = s.connections
+    let mut_conns = conns
+    for key in keys {
+        match mut_conns.remove(key) {
+            .Some(sc) => {
+                if sc.hub_id > 0u64 { let _ = Hub.remove(s.hub, sc.hub_id) }
+                server_close_raw(sc.fd_raw)
+            },
+            .None => {},
+        }
+    }
+    match try std.sys.Poll.deregister(mut s.poller, s.listener_raw) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    match try std.sys.Poll.close(mut s.poller) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    server_close_raw(s.listener_raw)
+    Hub.release(s.hub)
+}

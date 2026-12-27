@@ -1,0 +1,289 @@
+/// RFC 6455 opening handshake: HTTP/1.1 upgrade parsing, key/accept validation, subprotocols,
+/// origin checks, permessage-deflate negotiation and 101/error response generation.
+namespace vein.ws
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+pub const MAX_HANDSHAKE_HEAD: u64 = 16_384u64
+
+@derive(Copy, std.Eq)
+pub enum HandshakeError {
+    BadRequest,
+    BadUpgrade,
+    BadConnection,
+    BadVersion,
+    BadKey,
+    BadOrigin,
+    HeaderTooLarge,
+}
+
+impl std.Show for HandshakeError {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .BadRequest => s.push("bad request"),
+            .BadUpgrade => s.push("missing or invalid Upgrade: websocket"),
+            .BadConnection => s.push("missing or invalid Connection: Upgrade"),
+            .BadVersion => s.push("unsupported Sec-WebSocket-Version"),
+            .BadKey => s.push("missing or invalid Sec-WebSocket-Key"),
+            .BadOrigin => s.push("origin not allowed"),
+            .HeaderTooLarge => s.push("handshake headers too large"),
+        }
+    }
+}
+
+/// Parsed HTTP/1.1 upgrade request head.
+@derive(std.Eq, std.Show)
+pub struct UpgradeRequest {
+    pub method: str = "",
+    pub target: str = "",
+    pub version: str = "",
+    /// Header names (as received) and trimmed values.
+    pub headers: Vec<(str, str)> = [],
+}
+
+pub fn UpgradeRequest.header(req: UpgradeRequest, name: str) -> Option<str> {
+    for pair in req.headers {
+        if pair.0.eq_ignore_ascii_case(name) { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+pub fn UpgradeRequest.has_token(req: UpgradeRequest, name: str, token: str) -> bool {
+    match req.header(name) {
+        .Some(value) => header_has_token(value, token),
+        .None => false,
+    }
+}
+
+pub fn header_has_token(value: str, token: str) -> bool {
+    for part in value.split(",") {
+        let t: str = part.trim().clone()
+        if t.eq_ignore_ascii_case(token) { return true }
+    }
+    false
+}
+
+/// Finds the byte offset of the CRLF CRLF header terminator, or `None`.
+pub fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len < 4u64 { return .None }
+    let limit: u64 = data.len - 3u64
+    let i: u64 = 0u64
+    while i < limit {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@derive(std.Eq, std.Show)
+pub enum UpgradeParse {
+    Complete { request: UpgradeRequest, consumed: u64 },
+    Incomplete,
+    Error { error: HandshakeError },
+}
+
+/// Parses an HTTP upgrade head from a growing receive buffer. `consumed` includes the trailing
+/// CRLF CRLF; any bytes after it remain for the WebSocket frame parser.
+pub fn parse_upgrade_head(data: [u8]) -> UpgradeParse {
+    let end_opt: Option<u64> = find_header_end(data)
+    let .Some(end) = end_opt else {
+        if data.len >= MAX_HANDSHAKE_HEAD { return UpgradeParse.Error { error: .HeaderTooLarge } }
+        return UpgradeParse.Incomplete
+    }
+    if end > MAX_HANDSHAKE_HEAD { return UpgradeParse.Error { error: .HeaderTooLarge } }
+    let head_opt: Option<str> = try {
+        .Some(std.bytes.to_str(data[0u64..end])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(head) = head_opt else { return UpgradeParse.Error { error: .BadRequest } }
+    match parse_http_head(head) {
+        .Ok(request) => UpgradeParse.Complete { request, consumed: end + 4u64 },
+        .Err(error) => UpgradeParse.Error { error },
+    }
+}
+
+/// Parses header text (without the terminating CRLF CRLF).
+pub fn parse_http_head(head: str) -> Result<UpgradeRequest, HandshakeError> {
+    let lines: Vec<str> = head.split("\r\n")
+    if lines.len() == 0u64 { return Result.Err(.BadRequest) }
+    let first: str = lines[0u64].trim().clone()
+    let parts: Vec<str> = first.split(" ")
+    if parts.len() < 3u64 { return Result.Err(.BadRequest) }
+    let method: str = parts[0u64].clone()
+    let target: str = parts[1u64].clone()
+    let version: str = parts[parts.len() - 1u64].clone()
+    if method.len() == 0u64 || target.len() == 0u64 { return Result.Err(.BadRequest) }
+    let headers: Vec<(str, str)> = []
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        if line.len() == 0u64 {
+            i += 1u64
+            continue
+        }
+        let colon_opt: Option<u64> = try {
+            .Some(line.find(":")?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(colon) = colon_opt else { return Result.Err(.BadRequest) }
+        let name: str = line[0u64..colon].trim().clone()
+        if name.len() == 0u64 { return Result.Err(.BadRequest) }
+        let value: str = line[colon + 1u64..].trim().clone()
+        headers.push((name, value))
+        i += 1u64
+    }
+    Result.Ok(UpgradeRequest { method, target, version, headers })
+}
+
+/// Negotiated handshake details for one accepted connection.
+@derive(std.Eq, std.Show)
+pub struct HandshakeResult {
+    pub accept: str = "",
+    pub subprotocol: str = "",
+    pub deflate: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct HandshakeConfig {
+    /// Offer and accept `permessage-deflate` when the client offers a compatible variant.
+    pub enabled_deflate: bool = false,
+    /// Supported `Sec-WebSocket-Protocol` values; the first client-offered match is selected.
+    pub subprotocols: Vec<str> = [],
+    /// Allowed `Origin` values. Empty allows any origin; `"*"` allows any present origin.
+    pub allowed_origins: Vec<str> = [],
+}
+
+pub fn HandshakeConfig.default() -> HandshakeConfig {
+    HandshakeConfig {}
+}
+
+/// Computes `Sec-WebSocket-Accept` = base64(SHA-1(key + RFC 6455 GUID)).
+pub fn websocket_accept(key: str) -> str {
+    let material: str = key.trim().clone()
+    material.push(WS_GUID)
+    let sum: [u8; 20] = std.crypto.sha1(std.bytes.of_str(material).view_of())
+    std.enc.base64_str(sum, std.enc.Base64.Standard)
+}
+
+fn key_valid(key: str) -> bool {
+    let trimmed: str = key.trim().clone()
+    if trimmed.len() == 0u64 { return false }
+    let decoded: Result<Vec<u8>, std.Malformed> = try {
+        Result.Ok(std.enc.base64_decode_vec(std.bytes.of_str(trimmed), std.enc.Base64.Standard)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match decoded {
+        .Ok(bytes) => bytes.len() == 16u64,
+        .Err(_) => false,
+    }
+}
+
+fn origin_allowed(origin: Option<str>, allowed: Vec<str>) -> bool {
+    if allowed.len() == 0u64 { return true }
+    let .Some(value) = origin else { return false }
+    for entry in allowed {
+        if entry == "*" || entry.eq_ignore_ascii_case(value) { return true }
+    }
+    false
+}
+
+fn choose_subprotocol(req: UpgradeRequest, supported: Vec<str>) -> str {
+    if supported.len() == 0u64 { return "" }
+    let offered_opt: Option<str> = req.header("Sec-WebSocket-Protocol")
+    let .Some(offered) = offered_opt else { return "" }
+    for part in offered.split(",") {
+        let candidate: str = part.trim().clone()
+        if candidate.len() == 0u64 { continue }
+        for sup in supported {
+            if candidate == sup { return candidate }
+        }
+    }
+    ""
+}
+
+/// Validates an upgrade request against `config` and negotiates subprotocol/extensions.
+pub fn validate_upgrade(req: UpgradeRequest, config: HandshakeConfig) -> Result<HandshakeResult, HandshakeError> {
+    if req.method != "GET" { return Result.Err(.BadRequest) }
+    if !req.version.eq_ignore_ascii_case("HTTP/1.1") { return Result.Err(.BadRequest) }
+    if !req.has_token("Upgrade", "websocket") { return Result.Err(.BadUpgrade) }
+    if !req.has_token("Connection", "upgrade") { return Result.Err(.BadConnection) }
+    match req.header("Sec-WebSocket-Version") {
+        .Some(v) => if v.trim() != "13" { return Result.Err(.BadVersion) },
+        .None => return Result.Err(.BadVersion),
+    }
+    let key_opt: Option<str> = req.header("Sec-WebSocket-Key")
+    let .Some(key) = key_opt else { return Result.Err(.BadKey) }
+    if !key_valid(key) { return Result.Err(.BadKey) }
+    if !origin_allowed(req.header("Origin"), config.allowed_origins) {
+        return Result.Err(.BadOrigin)
+    }
+    let deflate: bool = if config.enabled_deflate {
+        match req.header("Sec-WebSocket-Extensions") {
+            .Some(ext) => negotiate_deflate(true, ext).0,
+            .None => false,
+        }
+    } else {
+        false
+    }
+    Result.Ok(HandshakeResult {
+        accept: websocket_accept(key),
+        subprotocol: choose_subprotocol(req, config.subprotocols),
+        deflate,
+    })
+}
+
+/// Builds the HTTP/1.1 101 Switching Protocols response.
+pub fn build_upgrade_response(result: HandshakeResult) -> str {
+    let out: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    out.push("Sec-WebSocket-Accept: ")
+    out.push(result.accept)
+    out.push("\r\n")
+    if result.subprotocol.len() > 0u64 {
+        out.push("Sec-WebSocket-Protocol: ")
+        out.push(result.subprotocol)
+        out.push("\r\n")
+    }
+    if result.deflate {
+        out.push("Sec-WebSocket-Extensions: ")
+        out.push(DEFLATE_RESPONSE)
+        out.push("\r\n")
+    }
+    out.push("\r\n")
+    out
+}
+
+/// Builds an HTTP error response (400, 403 or 426 with Sec-WebSocket-Version: 13).
+pub fn handshake_error_response(error: HandshakeError) -> str {
+    let status: str = match error {
+        .BadOrigin => "403 Forbidden",
+        .BadVersion => "426 Upgrade Required",
+        _ => "400 Bad Request",
+    }
+    let out: str = "HTTP/1.1 "
+    out.push(status)
+    out.push("\r\nConnection: close\r\nContent-Length: 0\r\n")
+    if error is .BadVersion { out.push("Sec-WebSocket-Version: 13\r\n") }
+    out.push("\r\n")
+    out
+}
+
+/// Convenience: parses a complete handshake head, validates it and returns
+/// `(result, 101 response)` or an HTTP error response.
+pub fn accept_upgrade(
+    data: [u8],
+    config: HandshakeConfig,
+) -> Result<(HandshakeResult, str, u64), HandshakeError> {
+    let parsed: UpgradeParse = parse_upgrade_head(data)
+    match parsed {
+        .Complete { request, consumed } => match validate_upgrade(request, config) {
+            .Ok(result) => Result.Ok((result, build_upgrade_response(result), consumed)),
+            .Err(error) => Result.Err(error),
+        },
+        .Incomplete => Result.Err(.BadRequest),
+        .Error { error } => Result.Err(error),
+    }
+}

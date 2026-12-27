@@ -1,0 +1,68 @@
+/// RFC 7692 `permessage-deflate` support (no context takeover in either direction).
+namespace vein.ws
+
+/// Extension response header accepted by this engine.
+pub const DEFLATE_RESPONSE: str = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+
+/// Whether `Sec-WebSocket-Extensions` offers a permessage-deflate variant we support. Offers
+/// constraining `server_max_window_bits` are declined (we answer with the default 15-bit window).
+pub fn offers_deflate(header: str) -> bool {
+    for part in header.split(",") {
+        let lower: str = std.text.ascii_lower_str(part.trim().clone())
+        if lower == "permessage-deflate" { return true }
+        if lower.starts_with("permessage-deflate;") && !lower.contains("server_max_window_bits") {
+            return true
+        }
+    }
+    false
+}
+
+/// Negotiation result: `(enabled, response_header_value)`.
+pub fn negotiate_deflate(enabled: bool, offered: str) -> (bool, str) {
+    if enabled && offers_deflate(offered) {
+        return (true, DEFLATE_RESPONSE.clone())
+    }
+    (false, "")
+}
+
+/// Compresses one message as a complete raw DEFLATE stream (no context takeover).
+pub fn deflate_compress(data: [u8]) -> Vec<u8> {
+    std.compress.deflate.deflate(data)
+}
+
+fn inflate_raw(data: [u8], max_out: u64) -> Option<Vec<u8>> {
+    let res: Option<Vec<u8>> = try {
+        .Some(std.compress.deflate.inflate_raw(data, max_out)?)
+    } catch {
+        std.compress.deflate.Error.Malformed => .None,
+        std.compress.deflate.Error.Truncated => .None,
+        std.compress.deflate.Error.OutputTooLarge => .None,
+        std.compress.deflate.Error.ChecksumMismatch => .None,
+        std.compress.deflate.Error.BlockLimit => .None,
+        std.compress.deflate.Error.UnsupportedDictionary => .None,
+    }
+    res
+}
+
+/// Decompresses one permessage-deflate payload under a hard output cap. Accepts both complete
+/// raw streams (what this engine emits) and zlib sync-flushed payloads (append the RFC 7692 tail).
+pub fn deflate_decompress(payload: [u8], max_out: u64) -> Option<Vec<u8>> {
+    let first: Option<Vec<u8>> = inflate_raw(payload, max_out)
+    if first is .Some(_) { return first }
+    let patched: Vec<u8> = []
+    patched.push_bytes(payload)
+    patched.push_bytes(b"\x00\x00\xff\xff\x01\x00\x00\xff\xff")
+    inflate_raw(patched.view_of(), max_out)
+}
+
+/// Encodes one complete data message, compressing only when compression is negotiated, the
+/// payload reaches `min_size`, and the compressed bytes are actually smaller.
+pub fn encode_data_message(opcode: Opcode, data: [u8], deflate: bool, min_size: u64) -> Vec<u8> {
+    if deflate && data.len > 0u64 && data.len >= min_size {
+        let comp: Vec<u8> = deflate_compress(data)
+        if comp.len() < data.len {
+            return encode_frame(true, true, opcode, comp.view_of(), Option.None)
+        }
+    }
+    encode_frame(true, false, opcode, data, Option.None)
+}

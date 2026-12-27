@@ -10,7 +10,8 @@
 ///
 /// Layout: `core/` (`Engine`, `Context`, routing patterns), `middleware/`, `binding/`
 /// (multipart), `render/` (formats and templates), `server/` (`VeinApp` / `VeinExchange`
-/// layers and test clients), `websocket/` (handler API and non-blocking driver), `tests/`,
+/// layers and test clients), `websocket/` (handler API, non-blocking driver and the pure
+/// `vein.ws` engine core: frame codec, handshake, queue, connection runtime, hub and server), `tests/`,
 /// and `examples/` (a separate workspace package).
 Package {
     name: "vein"
