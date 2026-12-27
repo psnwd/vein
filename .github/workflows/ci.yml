@@ -24,9 +24,9 @@ jobs:
         with:
           fetch-depth: 0
       - name: Set up Blood
-        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.23
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.24
         with:
-          version: "0.0.23"
+          version: "0.0.24"
       - name: Fetch locked packages
         run: blood pkg fetch
       - run: blood check
@@ -65,9 +65,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Set up Blood
-        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.23
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.24
         with:
-          version: "0.0.23"
+          version: "0.0.24"
       - name: Add Vein to a fresh package and check it
         run: |
           set -euo pipefail

@@ -1,5 +1,5 @@
 /// Protobuf wire-format request binding (`application/x-protobuf`): schema-less decoding into
-/// [[ProtoMessage]] field records plus typed accessors and a JSON projection (Blood 0.0.23 has
+/// [[ProtoMessage]] field records plus typed accessors and a JSON projection (Blood 0.0.24 has
 /// no runtime proto descriptors, so a generated-codec API is replaced by wire-level accessors).
 namespace vein
 

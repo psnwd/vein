@@ -39,6 +39,14 @@ version heading before tagging a release.
 - **Testing**: live testkit binary and multipart requests plus `vein.live_client` with cookie
   jar and redirect following.
 
+### Changed
+
+- Updated Blood dependencies and toolchain to 0.0.24: OpenTelemetry trace contexts now use
+  `otel.TraceContext` / `std.log.SpanContext`, and removed `http.FetchError.Downgrade` and
+  `TooManyRedirects` matches.
+- Renamed `bench/benchmarks.blood` to `bench/benchmarks_tests.blood` so fetched Git packages
+  skip benchmarks without workspace-relative batch paths.
+
 ## [0.1.0] - 2026-12-26
 
 First public pre-alpha snapshot of Vein, an HTTP framework for Blood built on

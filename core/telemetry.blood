@@ -182,7 +182,7 @@ priv fn configure_tracing(mut e: Engine, service_name: str) {
 
 /// Starts a server span for this request when tracing is enabled, using the wall-clock start time
 /// sampled by the layer. Returns `None` when no tracer was configured.
-pub fn Context.trace_start(c: Context, name: str, kind: otel.SpanKind, parent: otel.SpanContext) -> Option<otel.Span> {
+pub fn Context.trace_start(c: Context, name: str, kind: otel.SpanKind, parent: Option<otel.TraceContext>) -> Option<otel.Span> {
     let start_ns: u64 = c.now_unix_ns
     std.sync.Shared.with_mutex<TelemetryState, Option<otel.Span>>(c.telemetry, |mut st: TelemetryState| -> Option<otel.Span> {
         let tracer_opt: Option<otel.Tracer> = st.tracer.take()
@@ -204,7 +204,7 @@ pub fn Context.trace_finish(mut c: Context, move span: otel.Span, status: u16) {
     }
     let finished: Option<otel.SpanData> = span.finish(end_ns)
     let .Some(data) = finished else { return }
-    let traceparent: str = otel.format_traceparent(data.context)
+    let traceparent: str = data.context.span.to_traceparent()
     c.header_set("traceparent", traceparent)
     std.sync.Shared.with_mutex<TelemetryState, ()>(c.telemetry, |mut st: TelemetryState| -> () {
         let batch_opt: Option<otel.BatchProcessor> = st.batch.take()

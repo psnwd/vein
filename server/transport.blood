@@ -337,9 +337,7 @@ priv fn h2_read_next(mut sock: http.H2Socket, deadline: u64) -> H2Read needs { s
         http.FetchError.Timeout { .. } => H2Read.Idle,
         http.FetchError.BadUrl { .. }
             | http.FetchError.Insecure { .. }
-            | http.FetchError.Downgrade { .. }
             | http.FetchError.BadRedirect { .. }
-            | http.FetchError.TooManyRedirects { .. }
             | http.FetchError.NoAddress { .. }
             | http.FetchError.BadAddress { .. }
             | http.FetchError.UnsupportedAddress { .. }
@@ -378,9 +376,7 @@ priv fn h2_pump_conn(mut sock: http.H2Socket, poll_deadline: u64) -> H2Pump need
                     } catch {
                         http.FetchError.BadUrl { .. }
                             | http.FetchError.Insecure { .. }
-                            | http.FetchError.Downgrade { .. }
                             | http.FetchError.BadRedirect { .. }
-                            | http.FetchError.TooManyRedirects { .. }
                             | http.FetchError.NoAddress { .. }
                             | http.FetchError.BadAddress { .. }
                             | http.FetchError.UnsupportedAddress { .. }

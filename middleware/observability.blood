@@ -73,9 +73,9 @@ pub fn Engine.tracing(mut e: Engine, service_name: str) {
 
 /// Tracing middleware; see `Engine.tracing`.
 pub fn tracing_guard(mut c: Context) {
-    let parent: otel.SpanContext = match c.header("traceparent") {
-        .Some(tp) => otel.extract_trace_context_from_str(tp, c.get_header("tracestate")) ?? otel.SpanContext.invalid(),
-        .None => otel.SpanContext.invalid(),
+    let parent: Option<otel.TraceContext> = match c.header("traceparent") {
+        .Some(tp) => otel.extract_trace_context_from_str(tp, c.get_header("tracestate")),
+        .None => .None,
     }
     let pattern: str = c.route_pattern()
     let route_label: str = if pattern.len() > 0u64 { pattern } else { c.full_path() }

@@ -58,9 +58,7 @@ priv fn tr_wait(mut sock: http.H2Socket, id: u32, deadline: u64) -> Option<http.
             http.H2Error { .. } => .None,
             http.FetchError.BadUrl { .. }
             | http.FetchError.Insecure { .. }
-            | http.FetchError.Downgrade { .. }
             | http.FetchError.BadRedirect { .. }
-            | http.FetchError.TooManyRedirects { .. }
             | http.FetchError.NoAddress { .. }
             | http.FetchError.BadAddress { .. }
             | http.FetchError.UnsupportedAddress { .. }
@@ -113,9 +111,7 @@ priv fn tr_client_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, st
     }
     let flushed: bool = try { sock.flush(deadline)?; true } catch { http.FetchError.BadUrl { .. }
             | http.FetchError.Insecure { .. }
-            | http.FetchError.Downgrade { .. }
             | http.FetchError.BadRedirect { .. }
-            | http.FetchError.TooManyRedirects { .. }
             | http.FetchError.NoAddress { .. }
             | http.FetchError.BadAddress { .. }
             | http.FetchError.UnsupportedAddress { .. }
@@ -150,9 +146,7 @@ priv fn tr_client_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, st
     }
     let flushed2: bool = try { sock.flush(deadline)?; true } catch { http.FetchError.BadUrl { .. }
             | http.FetchError.Insecure { .. }
-            | http.FetchError.Downgrade { .. }
             | http.FetchError.BadRedirect { .. }
-            | http.FetchError.TooManyRedirects { .. }
             | http.FetchError.NoAddress { .. }
             | http.FetchError.BadAddress { .. }
             | http.FetchError.UnsupportedAddress { .. }
@@ -190,9 +184,7 @@ priv fn tr_client_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, st
     }
     let flushed3: bool = try { sock.flush(deadline)?; true } catch { http.FetchError.BadUrl { .. }
             | http.FetchError.Insecure { .. }
-            | http.FetchError.Downgrade { .. }
             | http.FetchError.BadRedirect { .. }
-            | http.FetchError.TooManyRedirects { .. }
             | http.FetchError.NoAddress { .. }
             | http.FetchError.BadAddress { .. }
             | http.FetchError.UnsupportedAddress { .. }
@@ -231,9 +223,7 @@ priv fn tr_flush(mut sock: http.H2Socket, deadline: u64) -> bool needs { std.sys
     } catch {
         http.FetchError.BadUrl { .. }
             | http.FetchError.Insecure { .. }
-            | http.FetchError.Downgrade { .. }
             | http.FetchError.BadRedirect { .. }
-            | http.FetchError.TooManyRedirects { .. }
             | http.FetchError.NoAddress { .. }
             | http.FetchError.BadAddress { .. }
             | http.FetchError.UnsupportedAddress { .. }
@@ -467,9 +457,7 @@ priv fn tr_tls_client_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll
     }
     let flushed: bool = try { sock.flush(deadline)?; true } catch { http.FetchError.BadUrl { .. }
             | http.FetchError.Insecure { .. }
-            | http.FetchError.Downgrade { .. }
             | http.FetchError.BadRedirect { .. }
-            | http.FetchError.TooManyRedirects { .. }
             | http.FetchError.NoAddress { .. }
             | http.FetchError.BadAddress { .. }
             | http.FetchError.UnsupportedAddress { .. }
