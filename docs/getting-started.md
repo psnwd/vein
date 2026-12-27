@@ -99,23 +99,23 @@ vein/
 
 Vein is a Blood package fetched from Git. There is no central registry; a dependency names a
 Git tag, branch or commit in `package.blood`, and `package.lock` pins the resolved commit and
-content hash. Until tagged releases are published, track `main`:
+content hash. Install the current release tag:
 
 ```sh
-blood pkg add github:psnwd/vein --branch main
+blood pkg add github:psnwd/vein@v0.1.100
 blood pkg lock
 ```
 
-When a release tag exists, use `blood pkg add github:psnwd/vein@vX.Y.Z` instead. `blood pkg add`
-prints the `Dep` and `Grant` lines Vein's own dependencies need. The same standalone manifest
-can be written by hand:
+To track unreleased changes instead, use `blood pkg add github:psnwd/vein --branch main`.
+`blood pkg add` prints the `Dep` and `Grant` lines Vein's own dependencies need. The same
+standalone manifest can be written by hand:
 
 ```blood
 Package {
     name: "my_app"
     deps: [
         Dep { name: "vein",
-              source: .Git { url: "https://github.com/psnwd/vein.git", branch: "main" },
+              source: .Git { url: "https://github.com/psnwd/vein.git", tag: "v0.1.100" },
               caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     grants: [

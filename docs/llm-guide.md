@@ -56,23 +56,23 @@ Things worth knowing before you write code:
 
 ## Adding Vein to a project
 
-`vein` is a Blood package fetched from Git. Until tagged releases are published, add `main`:
+`vein` is a Blood package fetched from Git. Install the current release tag:
 
 ```sh
-blood pkg add github:psnwd/vein --branch main
+blood pkg add github:psnwd/vein@v0.1.100
 blood pkg lock
 ```
 
-For a tagged release use `blood pkg add github:psnwd/vein@vX.Y.Z`. The manifest it writes (or
-the equivalent by hand) looks like this; put `grants` in `workspace.blood` when the project has
-a workspace:
+To track unreleased `main` instead, use `blood pkg add github:psnwd/vein --branch main`. The
+manifest it writes (or the equivalent by hand) looks like this; put `grants` in
+`workspace.blood` when the project has a workspace:
 
 ```blood
 Package {
     name: "my_app"
     deps: [
         Dep { name: "vein",
-              source: .Git { url: "https://github.com/psnwd/vein.git", branch: "main" },
+              source: .Git { url: "https://github.com/psnwd/vein.git", tag: "v0.1.100" },
               caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     grants: [

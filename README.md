@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.24" src="https://img.shields.io/badge/Blood-0.0.24-e6194b?style=flat-square"></a>
-  <a href="#tests"><img alt="234 tests passing" src="https://img.shields.io/badge/tests-234%20passing-2ea043?style=flat-square"></a>
+  <a href="#tests"><img alt="244 tests passing" src="https://img.shields.io/badge/tests-244%20passing-2ea043?style=flat-square"></a>
   <a href="docs/README.md"><img alt="Docs" src="https://img.shields.io/badge/docs-read%20the%20guides-1f6feb?style=flat-square"></a>
   <a href="docs/llm-guide.md"><img alt="LLM guide" src="https://img.shields.io/badge/LLM-guide-8250df?style=flat-square"></a>
 </p>
@@ -36,24 +36,23 @@ and adds one dependency to your package.
 ## Quick start
 
 **1. Add Vein to your package.** Blood has no central registry: packages are fetched from Git
-and pinned in `package.lock`. Until tagged releases are published, track `main`:
+and pinned in `package.lock`. Install the current release tag:
 
 ```sh
-blood pkg add github:psnwd/vein --branch main
+blood pkg add github:psnwd/vein@v0.1.100
 blood pkg lock
 ```
 
-A tagged release will use the same form with a version tag, for example
-`blood pkg add github:psnwd/vein@vX.Y.Z`. `blood pkg add` prints the `Dep` and `Grant` lines
-below; the same manifest can be written by hand (see
-[Getting started](docs/getting-started.md)):
+To track unreleased changes instead, use `blood pkg add github:psnwd/vein --branch main`.
+`blood pkg add` prints the `Dep` and `Grant` lines below; the same manifest can be written by
+hand (see [Getting started](docs/getting-started.md)):
 
 ```blood
 Package {
     name: "my_app"
     deps: [
         Dep { name: "vein",
-              source: .Git { url: "https://github.com/psnwd/vein.git", branch: "main" },
+              source: .Git { url: "https://github.com/psnwd/vein.git", tag: "v0.1.100" },
               caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     grants: [
@@ -92,7 +91,7 @@ pub fn main() -> u8 {
 
 ```sh
 blood run vein.examples.hello.main      # serves /ping on :8080 (PORT overrides)
-blood test                             # 234 framework and example tests
+blood test                             # 244 framework and example tests
 ```
 
 ## A taste of the API
@@ -143,7 +142,7 @@ fn routes() -> vein.Engine {
 | **Responses** | JSON (pretty, ASCII, secure, JSONP), text, HTML, raw data, XML/YAML/TOML/CSV/MessagePack/protobuf/BSON renderers, NDJSON, redirects, files and attachments. Signed, encrypted and key-ring cookies, flash messages, server-side sessions, and templates with layouts, partials, filters (built-in plus `date` and custom `e.template_filter` functions), `with` scopes, local macros, loops, conditionals and disk reload. |
 | **State and lifecycle** | Shared JSON store, typed `Engine.manage` / `Context.managed` values, typed request extensions, `on_startup` / `on_shutdown` hooks, named fairings (`on_request`, `on_response`, `on_catcher`), startup sentinels, TOML config files with profiles and `VEIN_*` environment overlays, plus status and default error catchers. |
 | **Middleware** | Access and structured logs (sampling and field redaction), Basic and multi-account auth, API keys, JWT, CORS, gzip / deflate / zstd response compression, request decompression, body limits, timeouts, keyed and fixed/sliding-window rate limits, CSRF, trusted proxies and real IP, request IDs, secure header policy (HSTS, CSP with `{nonce}`, Permissions-Policy, COOP/COEP/CORP), flash messages, ETag, Last-Modified and Cache-Control policies, response cache, host allowlist, maintenance mode, Prometheus metrics and OpenTelemetry tracing. Write your own as a plain `fn(mut Context)`. |
-| **Serving and transports** | Graceful drain through `Shutdown`, signals and tick hooks, with `ServerConfig` for connection limits and timeouts. TLS 1.3 over HTTP/1.1 (`run_tls*`), Unix sockets (`run_unix*`), cleartext HTTP/2 (`run_h2`) and TLS ALPN `h2` (`run_h2_tls`), multi-listener serving with `Engine.share`, OpenAPI 3 export from route metadata (tags, security schemes, query/header parameters, request/response schemas, servers), plus reverse proxy piping. |
+| **Serving and transports** | Graceful drain through `Shutdown`, signals and tick hooks, with `ServerConfig` for connection limits and timeouts. Worker routes offloaded to OS worker threads via `Engine.*_worker` and `run_exchange_workers*` with an application `http.WorkerHandler` (`WorkerPoolConfig`, bounded `503` + `Retry-After` overload). TLS 1.3 over HTTP/1.1 (`run_tls*`), Unix sockets (`run_unix*`), cleartext HTTP/2 (`run_h2`) and TLS ALPN `h2` (`run_h2_tls`), multi-listener serving with `Engine.share`, OpenAPI 3 export from route metadata (tags, security schemes, query/header parameters, request/response schemas, servers), plus reverse proxy piping. |
 | **Streaming** | Chunked responses, lazily produced streams (`stream_from` / `route_stream`), SSE with publish/subscribe, replay and heartbeats, and RFC 6455 WebSockets with permessage-deflate. |
 | **Testing** | In-memory `vein.get` / `post_json` / `request` calls run through the real router and pipeline. Exchange helpers (`xget`, `xrequest`) cover streaming routes, and the live testkit (`live_serve*`) spins up loopback servers with HTTP, binary/multipart requests, cookie-jar redirect clients, SSE and WebSocket clients. |
 
@@ -163,7 +162,7 @@ Full guides live in [`docs/`](docs/README.md):
 | [Cookies and sessions](docs/cookies-and-sessions.md) | Cookie attributes, signed, encrypted and ring cookies, sessions |
 | [Templates and renderers](docs/templates-and-renderers.md) | Layouts, partials, loops, structure formats, file templates |
 | [Middleware](docs/middleware.md) | Every built-in middleware and how to write your own |
-| [Serving and transports](docs/serving.md) | `run*`, `run_exchange*`, `ServerConfig`, shutdown, TLS, Unix sockets, HTTP/2 |
+| [Serving and transports](docs/serving.md) | `run*`, `run_exchange*`, worker routes (`run_exchange_workers*`), `ServerConfig`, shutdown, TLS, Unix sockets, HTTP/2 |
 | [Streaming, SSE and WebSockets](docs/streaming.md) | Chunked streams, SSE rooms and replay, WebSocket routes, proxying, Exchange testing |
 | [Testing](docs/testing.md) | In-memory clients, Exchange helpers, live server/SSE/WebSocket testkit |
 | [Cookbook](docs/cookbook.md) | Copy-paste recipes for common API tasks |
@@ -205,7 +204,7 @@ See [`examples/README.md`](examples/README.md) for curl walkthroughs and expecte
 
 ```sh
 blood check              # typecheck framework and examples
-blood test               # 234 framework, example and workspace tests
+blood test               # 244 framework, example and workspace tests
 blood lint               # style and lint advice
 blood bench -k context   # micro-benchmarks in bench/benchmarks.blood
 ```
