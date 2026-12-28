@@ -185,8 +185,10 @@ returning `vein.IdemClaim`: `Fresh` (marker written, run the handler), `Replayed
 written with `Idempotent-Replayed: true` and chain aborted) or `InFlight` (`409` with
 `Retry-After` written and chain aborted). Call `c.idempotency_save(key, status, json_body)` on
 success (it replaces the marker and clears pending), or `c.idempotency_release(key)` when the
-handler failed before doing any work. The marker expires after `pending_secs` (`0` uses 30 s) so
-a crashed handler does not lock the key forever; if the outcome is unknown (for example a payment
+handler failed before doing any work. The marker expires after `pending_secs` (`0` uses 300 s) so
+a crashed handler does not lock the key forever. Set it longer than the handler's longest
+timeout, because an expired claim lets a retry run the handler again. `release` only removes the
+claim made by the current request; if the outcome is unknown (for example a payment
 gateway timeout), do not release it, reconcile with the provider first. The read-only
 `c.idempotency_replay(key, ttl_secs)` helper remains for compatibility but is not safe for
 concurrent duplicates. Records live in the engine store under `v.idem.<key>`, so they share the
@@ -209,7 +211,7 @@ fn get_project(mut c: vein.Context) {
 fn create_order(mut c: vein.Context) {
     let key: Option<str> = c.idempotency_key()
     if key is .Some(k) {
-        let claim: vein.IdemClaim = c.idempotency_claim(k, 86_400u64, 30u64)
+        let claim: vein.IdemClaim = c.idempotency_claim(k, 86_400u64, 300u64)
         if claim is .Replayed { return }
         if claim is .InFlight { return }
     }

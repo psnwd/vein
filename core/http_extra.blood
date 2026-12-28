@@ -88,7 +88,13 @@ const IDEM_PREFIX: str = "v.idem."
 /// Store slot prefix for in-flight idempotency claims (raw Unix expiry seconds).
 const IDEM_PENDING_PREFIX: str = "v.idem.pending."
 /// Default in-flight claim lifetime when `pending_secs` is `0`.
-const IDEM_DEFAULT_PENDING_SECS: u64 = 30u64
+const IDEM_DEFAULT_PENDING_SECS: u64 = 300u64
+/// Store slot prefix for the token of the request that holds a pending claim.
+const IDEM_OWNER_PREFIX: str = "v.idem.owner."
+/// Store slot numbering claims.
+const IDEM_SEQ_SLOT: str = "v.idem.seq"
+/// `Context` key prefix under which a request remembers the claim it holds.
+const IDEM_TOKEN_KEY: str = "v.idem.token."
 
 /// Stored response for one `Idempotency-Key`.
 @derive(std.Json, std.Eq, std.Show)
@@ -112,7 +118,7 @@ pub enum IdemClaim {
 
 @derive(std.Eq, std.Show)
 priv enum IdemClaimState {
-    Fresh,
+    Fresh { token: str },
     Replayed(IdempotencyRecord),
     InFlight { retry_after: u64 },
 }
@@ -128,7 +134,7 @@ pub fn Context.idempotency_key(c: Context) -> Option<str> {
 /// under one store lock, so concurrent requests with the same key cannot both run the handler:
 ///
 /// - `Fresh`: no fresh saved record or pending marker exists. Writes a pending marker (expiring
-///   after `pending_secs`, or 30 seconds when `0`) and returns `Fresh`; run the handler, then call
+///   after `pending_secs`, or 300 seconds when `0`) and returns `Fresh`; run the handler, then call
 ///   `idempotency_save` on success. Call `idempotency_release` if the handler failed before doing
 ///   any work; if the outcome is unknown (for example a payment gateway timeout), leave the
 ///   marker alone and reconcile with the provider before retrying.
@@ -140,7 +146,7 @@ pub fn Context.idempotency_key(c: Context) -> Option<str> {
 /// Include the caller identity in `key` when keys are client-chosen. This coordinates one
 /// store/process only; multiple replicas need a shared database unique constraint for the claim.
 ///
-///     if c.idempotency_claim(k, 86_400u64, 30u64) is .Fresh {
+///     if c.idempotency_claim(k, 86_400u64, 300u64) is .Fresh {
 ///         // run the handler, then c.idempotency_save(k, status, body)
 ///     } else {
 ///         return
@@ -150,7 +156,10 @@ pub fn Context.idempotency_claim(mut c: Context, key: str, ttl_secs: u64, pendin
     let now: i64 = c.now_unix()
     let state: IdemClaimState = idem_claim_state(c, key, ttl_secs, pending_ttl, now)
     match state {
-        .Fresh => IdemClaim.Fresh,
+        .Fresh { token } => {
+            c.set("${IDEM_TOKEN_KEY}${key}", token)
+            IdemClaim.Fresh
+        },
         .Replayed(rec) => {
             c.header_set("Idempotent-Replayed", "true")
             c.json_text(rec.status, rec.body.clone())
@@ -168,12 +177,27 @@ pub fn Context.idempotency_claim(mut c: Context, key: str, ttl_secs: u64, pendin
     }
 }
 
-/// Removes a pending claim written by `idempotency_claim` when the handler failed before doing
-/// any work. Never removes a saved response. Do not call this when the outcome is unknown (a
-/// gateway timeout, a dropped connection after sending a charge, and so on); leave the pending
-/// marker to expire so a retry cannot duplicate a side effect.
+/// Removes the pending claim this request made with `idempotency_claim`, when the handler failed
+/// before doing any work. Does nothing if this request holds no claim, or if its claim expired and
+/// another request has claimed the key since. Never removes a saved response. Do not call this
+/// when the outcome is unknown (a gateway timeout, a dropped connection after sending a charge,
+/// and so on); leave the pending marker to expire so a retry cannot duplicate a side effect.
 pub fn Context.idempotency_release(mut c: Context, key: str) {
-    c.store_delete("${IDEM_PENDING_PREFIX}${key}")
+    let token: str = c.get("${IDEM_TOKEN_KEY}${key}") ?? ""
+    if token.len() == 0u64 { return }
+    let pending_slot: str = "${IDEM_PENDING_PREFIX}${key}"
+    let owner_slot: str = "${IDEM_OWNER_PREFIX}${key}"
+    std.sync.Shared.with_mutex<Store, ()>(c.store, |mut s: Store| -> () {
+        let owner: str = match s.slots.get_view(owner_slot.clone()) {
+            .Some(v) => v.to_owned(),
+            .None => "",
+        }
+        if owner == token {
+            let _ = s.slots.remove(pending_slot)
+            let _ = s.slots.remove(owner_slot)
+            s.dirty = true
+        }
+    })
 }
 
 priv fn idem_claim_state(c: Context, key: str, ttl_secs: u64, pending_secs: u64, now: i64) -> IdemClaimState {
@@ -224,7 +248,15 @@ priv fn idem_claim_state(c: Context, key: str, ttl_secs: u64, pending_secs: u64,
         marker.push_u64(expires_secs)
         s.slots.insert(pending_slot.clone(), marker)
         s.dirty = true
-        IdemClaimState.Fresh
+        let seq: u64 = match s.slots.get_view(IDEM_SEQ_SLOT) {
+            .Some(v) => std.num.parse_u64(v.to_owned()) ?? 0u64,
+            .None => 0u64,
+        }
+        let token: str = ""
+        token.push_u64(seq + 1u64)
+        s.slots.insert(IDEM_SEQ_SLOT.clone(), token.clone())
+        s.slots.insert("${IDEM_OWNER_PREFIX}${key}", token.clone())
+        IdemClaimState.Fresh { token }
     })
 }
 
@@ -251,15 +283,28 @@ pub fn Context.idempotency_replay(mut c: Context, key: str, ttl_secs: u64) -> bo
 }
 
 /// Stores `(status, body)` under `key` for later replays (`body` is the JSON text that was
-/// returned). Also clears any pending marker written by `idempotency_claim`.
+/// returned) and clears this request's pending claim. If this request claimed the key and another
+/// request already saved a response (the claim had expired), the first saved response is kept.
 pub fn Context.idempotency_save(mut c: Context, key: str, status: u16, body: str) {
+    let token: str = c.get("${IDEM_TOKEN_KEY}${key}") ?? ""
     let record: IdempotencyRecord = IdempotencyRecord { status, body: body.clone(), created_at: c.now_unix() }
     let text: str = std.json.encode(record)
     let completed_slot: str = "${IDEM_PREFIX}${key}"
     let pending_slot: str = "${IDEM_PENDING_PREFIX}${key}"
+    let owner_slot: str = "${IDEM_OWNER_PREFIX}${key}"
     std.sync.Shared.with_mutex<Store, ()>(c.store, |mut s: Store| -> () {
-        s.slots.insert(completed_slot.clone(), text.clone())
-        let _ = s.slots.remove(pending_slot)
+        let saved: bool = s.slots.get_view(completed_slot.clone()) is .Some(_)
+        if token.len() == 0u64 || !saved {
+            s.slots.insert(completed_slot.clone(), text.clone())
+        }
+        let owner: str = match s.slots.get_view(owner_slot.clone()) {
+            .Some(v) => v.to_owned(),
+            .None => "",
+        }
+        if token.len() > 0u64 && owner == token {
+            let _ = s.slots.remove(pending_slot)
+            let _ = s.slots.remove(owner_slot)
+        }
         s.dirty = true
     })
 }

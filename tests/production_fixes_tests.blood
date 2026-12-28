@@ -180,6 +180,24 @@ pub fn fx_idem_claim(mut c: vein.Context) {
     body.push_u64(n)
     body.push("}")
     if key_opt is .Some(k) {
+        if c.query_or("stolen", "") == "1" {
+            // Simulates this claim expiring and another request taking the key over.
+            c.store_set_raw("v.idem.owner.$k", "someone else")
+            c.idempotency_release(k)
+            c.json_text(500u16, "{\"error\":\"late failure\"}")
+            return
+        }
+        if c.query_or("late_save", "") == "1" {
+            // Simulates another request saving first after this claim expired and was retaken.
+            c.store_set<vein.IdempotencyRecord>("v.idem.$k", vein.IdempotencyRecord {
+                status: 201u16,
+                body: "{\"winner\":1}",
+                created_at: c.now_unix(),
+            })
+            c.idempotency_save(k, 201u16, body.clone())
+            c.json_text(200u16, "{\"late\":true}")
+            return
+        }
         if c.query_or("fail", "") == "1" {
             c.idempotency_release(k)
             c.json_text(500u16, "{\"error\":\"failed\"}")
@@ -502,12 +520,26 @@ test "production fixes: ETag, If-Match, idempotency and json_text helpers" {
         assert unknown_retry.status == 409
         assert unknown_retry.text() == "{\"error\":\"idempotency key in progress\"}"
 
+        // A late release from a request that lost its claim must not free the new holder's claim.
+        let stolen = vein.request("POST", "/idem-claim?stolen=1", headers: "Idempotency-Key: claim-stolen", body: "{}")
+        assert stolen.status == 500
+        let still_held = vein.request("POST", "/idem-claim", headers: "Idempotency-Key: claim-stolen", body: "{}")
+        assert still_held.status == 409
+
         let seeded = vein.post_json("/idem-seed-old", "{}")
         assert seeded.status == 200
         let after_expiry = vein.request("POST", "/idem-claim", headers: "Idempotency-Key: seed-old", body: "{}")
         assert after_expiry.status == 201
-        assert after_expiry.text() == "{\"n\":6}"
+        assert after_expiry.text() == "{\"n\":7}"
         assert after_expiry.header("Idempotent-Replayed") is .None
+
+        // A late save from a request whose claim was retaken keeps the already-saved response.
+        let late = vein.request("POST", "/idem-claim?late_save=1", headers: "Idempotency-Key: claim-late", body: "{}")
+        assert late.status == 200
+        let late_replay = vein.request("POST", "/idem-claim", headers: "Idempotency-Key: claim-late", body: "{}")
+        assert late_replay.status == 201
+        assert late_replay.text() == "{\"winner\":1}"
+        assert late_replay.header("Idempotent-Replayed") == .Some("true")
     }
 }
 
