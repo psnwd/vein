@@ -1,0 +1,298 @@
+/// API versioning helpers and OpenAPI contract checks.
+///
+/// Version metadata is snapshotted into each route's config at registration time, so call
+/// `Engine.version_headers` and `Engine.require_api_version` before registering routes, and use
+/// `Engine.group_versioned` or `Engine.api_version` for routes that carry a version.
+namespace vein
+
+/// Internal config key holding the API version snapshotted on a route.
+pub const API_VERSION_CONFIG: str = "vein.api.version";
+/// Internal config key holding the response header name used for API version headers.
+pub const API_VERSION_HEADER_CONFIG: str = "vein.api.version_header";
+/// Internal route config key marking a deprecated operation.
+pub const API_DEPRECATED_CONFIG: str = "vein.route.deprecated";
+/// Internal route config key holding an RFC 8594 `Sunset` value.
+pub const API_SUNSET_CONFIG: str = "vein.route.sunset";
+/// Internal route config key holding a successor documentation or endpoint URL.
+pub const API_REPLACEMENT_CONFIG: str = "vein.route.replacement";
+/// Internal config key enabling required API-version request checks.
+pub const API_REQUIRE_VERSION_CONFIG: str = "vein.api.require_version";
+/// Internal config key holding the JSON array of accepted API versions.
+pub const API_ALLOWED_VERSIONS_CONFIG: str = "vein.api.allowed_versions";
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct VersionError {
+    pub error: str,
+}
+
+/// Sets the API version for routes registered after this call.
+pub fn Engine.api_version(mut e: Engine, version: str) {
+    e.set_config(API_VERSION_CONFIG, version)
+}
+
+/// Registers a path-prefixed group whose routes carry `version`. Restores the previous
+/// version when the group finishes.
+///
+///     e.group_versioned("/v1", "1.0", |mut g| {
+///         g.get_named("list_users_v1", "/users", list_users)
+///     })
+pub fn Engine.group_versioned(mut e: Engine, prefix: str, version: str, f: (mut Engine) -> ()) {
+    let prev: Option<str> = e.config(API_VERSION_CONFIG)
+    e.set_config(API_VERSION_CONFIG, version)
+    e.group(prefix, f)
+    match prev {
+        .Some(v) => e.set_config(API_VERSION_CONFIG, v),
+        .None => { let _ = e.cfg.remove(API_VERSION_CONFIG.clone()); },
+    }
+}
+
+/// Adds middleware that writes version and deprecation response headers for later routes:
+/// `X-API-Version` (configurable), `Deprecation: true`, `Sunset` and a `Link` with
+/// `rel="successor-version"` when route metadata sets them.
+pub fn Engine.version_headers(mut e: Engine, header_name: str = "X-API-Version") {
+    e.set_config(API_VERSION_HEADER_CONFIG, header_name)
+    e.use(version_guard)
+}
+
+/// Version/deprecation response-header middleware; added by `Engine.version_headers`.
+pub fn version_guard(mut c: Context) {
+    let header_name: str = c.config(API_VERSION_HEADER_CONFIG) ?? "X-API-Version"
+    match c.config(API_VERSION_CONFIG) {
+        .Some(v) => if v.len() > 0u64 { c.header_set(header_name, v) },
+        .None => {},
+    }
+    match c.config(API_DEPRECATED_CONFIG) {
+        .Some(v) => if v == "true" {
+            c.header_set("Deprecation", "true")
+            let sunset: str = c.config(API_SUNSET_CONFIG) ?? ""
+            if sunset.len() > 0u64 { c.header_set("Sunset", sunset) }
+            let replacement: str = c.config(API_REPLACEMENT_CONFIG) ?? ""
+            if replacement.len() > 0u64 {
+                c.header_set("Link", "<${replacement}>; rel=\"successor-version\"")
+            }
+        },
+        .None => {},
+    }
+    c.next()
+}
+
+/// Adds middleware for routes registered afterwards that validates the request version header
+/// against `versions`. Missing headers are rejected when `required` is true. Rejections answer
+/// `400` with `{"error":"..."}`. Call before registering the protected routes.
+pub fn Engine.require_api_version(mut e: Engine, versions: [str], header_name: str = "X-API-Version", required: bool = true) {
+    let list: Vec<str> = []
+    for v in versions { list.push(v.clone()) }
+    e.set_config(API_ALLOWED_VERSIONS_CONFIG, std.json.encode(list))
+    e.set_config(API_VERSION_HEADER_CONFIG, header_name)
+    e.set_config(API_REQUIRE_VERSION_CONFIG, if required { "true" } else { "false" })
+    e.use(version_check_guard)
+}
+
+/// API-version request validation middleware; added by `Engine.require_api_version`.
+pub fn version_check_guard(mut c: Context) {
+    let header_name: str = c.config(API_VERSION_HEADER_CONFIG) ?? "X-API-Version"
+    let required: bool = (c.config(API_REQUIRE_VERSION_CONFIG) ?? "false") == "true"
+    let raw: Option<str> = c.header(header_name)
+    if raw is .None {
+        if required {
+            c.abort_with_json(400u16, VersionError { error: "API version header is required" })
+            return
+        }
+        c.next()
+        return
+    }
+    let version: str = raw ?? ""
+    let allowed: Vec<str> = match try std.json.decode<Vec<str>>(c.config(API_ALLOWED_VERSIONS_CONFIG) ?? "[]") {
+        .Ok(list) => list,
+        .Err(_) => [],
+    }
+    let ok: bool = for item in allowed { if item == version { break true } } else { false }
+    if !ok {
+        c.abort_with_json(400u16, VersionError { error: "unsupported API version: $version" })
+        return
+    }
+    c.next()
+}
+
+/// Marks routes named `name` as deprecated. Optional `sunset` (RFC 8594 value) and
+/// `replacement` (successor URL) are emitted by `Engine.version_headers` and OpenAPI.
+pub fn Engine.route_deprecated(mut e: Engine, name: str, sunset: str = "", replacement: str = "") {
+    for i in 0..e.route_table.len() {
+        if e.route_table[i].name != name { continue }
+        e.route_table[i].config.insert(API_DEPRECATED_CONFIG.clone(), "true")
+        if sunset.len() > 0u64 {
+            e.route_table[i].config.insert(API_SUNSET_CONFIG.clone(), sunset.clone())
+        } else {
+            let _ = e.route_table[i].config.remove(API_SUNSET_CONFIG.clone())
+        }
+        if replacement.len() > 0u64 {
+            e.route_table[i].config.insert(API_REPLACEMENT_CONFIG.clone(), replacement.clone())
+        } else {
+            let _ = e.route_table[i].config.remove(API_REPLACEMENT_CONFIG.clone())
+        }
+    }
+}
+
+/// Sets the API version metadata on routes named `name` after registration.
+pub fn Engine.route_api_version(mut e: Engine, name: str, version: str) {
+    for i in 0..e.route_table.len() {
+        if e.route_table[i].name == name {
+            e.route_table[i].config.insert(API_VERSION_CONFIG.clone(), version.clone())
+        }
+    }
+}
+
+/// Stable wire contract of one route used by `Engine.check_contract`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct RouteContract {
+    pub method: str = "",
+    pub path: str = "",
+    pub api_version: str = "",
+    pub request_schema: str = "",
+    pub response_schema: str = "",
+    pub query_params: Vec<str> = [],
+    pub header_params: Vec<str> = [],
+    pub security: Vec<str> = [],
+    pub deprecated: bool = false,
+}
+
+/// Snapshot of every route's wire contract.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ContractSnapshot {
+    pub routes: Vec<RouteContract> = [],
+}
+
+/// Result of comparing the current route table with a `ContractSnapshot` baseline.
+@derive(std.Eq, std.Show)
+pub struct ContractCheck {
+    pub compatible: bool = true,
+    pub changes: Vec<str> = [],
+}
+
+priv fn vc_param_sig(p: OpenApiParam) -> str {
+    let required: str = if p.required { "required" } else { "optional" }
+    "${p.name}:${p.ty}:$required"
+}
+
+priv fn vc_sort_strings(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items { out.push(item.clone()) }
+    if out.len() > 1u64 {
+        for i in 1u64..out.len() {
+            let cur: str = out[i].clone()
+            let j: u64 = i
+            while j > 0u64 && std.text.cmp(cur, out[j - 1u64]) == Ordering.Less {
+                out[j] = out[j - 1u64].clone()
+                j -= 1u64
+            }
+            out[j] = cur
+        }
+    }
+    out
+}
+
+priv fn vc_contains(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+/// Captures the current route table's wire contract as a deterministic JSON snapshot.
+/// Store this in version control and compare it in tests with `Engine.check_contract`.
+pub fn Engine.contract_snapshot(e: Engine) -> str {
+    let routes: Vec<RouteContract> = []
+    for r in e.route_list() {
+        let query: Vec<str> = []
+        for p in r.query_params { query.push(vc_param_sig(p)) }
+        let header: Vec<str> = []
+        for p in r.header_params { header.push(vc_param_sig(p)) }
+        routes.push(RouteContract {
+            method: r.method.clone(),
+            path: r.path.clone(),
+            api_version: r.api_version.clone(),
+            request_schema: r.request_schema.clone(),
+            response_schema: r.response_schema.clone(),
+            query_params: vc_sort_strings(query),
+            header_params: vc_sort_strings(header),
+            security: vc_sort_strings(r.security),
+            deprecated: r.deprecated,
+        })
+    }
+    std.json.encode(ContractSnapshot { routes })
+}
+
+/// Compares the current route table with a snapshot from `Engine.contract_snapshot`. Flags
+/// removed routes and breaking changes to request/response schemas, security requirements and
+/// parameters; adding routes and optional parameters is compatible.
+pub fn Engine.check_contract(e: Engine, baseline_json: str) -> ContractCheck {
+    let baseline: ContractSnapshot = match try std.json.decode<ContractSnapshot>(baseline_json.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return ContractCheck {
+            compatible: false,
+            changes: ["baseline is not a valid contract snapshot"],
+        },
+    }
+    let current_routes: Vec<RouteContract> = []
+    for r in e.route_list() {
+        let query: Vec<str> = []
+        for p in r.query_params { query.push(vc_param_sig(p)) }
+        let header: Vec<str> = []
+        for p in r.header_params { header.push(vc_param_sig(p)) }
+        current_routes.push(RouteContract {
+            method: r.method.clone(),
+            path: r.path.clone(),
+            api_version: r.api_version.clone(),
+            request_schema: r.request_schema.clone(),
+            response_schema: r.response_schema.clone(),
+            query_params: vc_sort_strings(query),
+            header_params: vc_sort_strings(header),
+            security: vc_sort_strings(r.security),
+            deprecated: r.deprecated,
+        })
+    }
+    let changes: Vec<str> = []
+    for b in baseline.routes {
+        let found: Option<RouteContract> = .None
+        for c in current_routes {
+            if c.method == b.method && c.path == b.path {
+                found = .Some(c.clone())
+                break
+            }
+        }
+        let .Some(cur) = found else {
+            changes.push("removed: ${b.method} ${b.path}")
+            continue
+        }
+        if cur.request_schema != b.request_schema {
+            changes.push("request schema changed: ${b.method} ${b.path} (${b.request_schema} -> ${cur.request_schema})")
+        }
+        if cur.response_schema != b.response_schema {
+            changes.push("response schema changed: ${b.method} ${b.path} (${b.response_schema} -> ${cur.response_schema})")
+        }
+        if cur.security != b.security {
+            changes.push("security changed: ${b.method} ${b.path} (${std.json.encode(b.security)} -> ${std.json.encode(cur.security)})")
+        }
+        for sig in b.query_params {
+            if !vc_contains(cur.query_params, sig) {
+                changes.push("query parameter removed or changed: ${b.method} ${b.path} $sig")
+            }
+        }
+        for sig in cur.query_params {
+            if sig.ends_with(":required") && !vc_contains(b.query_params, sig) {
+                changes.push("required query parameter added: ${b.method} ${b.path} $sig")
+            }
+        }
+        for sig in b.header_params {
+            if !vc_contains(cur.header_params, sig) {
+                changes.push("header parameter removed or changed: ${b.method} ${b.path} $sig")
+            }
+        }
+        for sig in cur.header_params {
+            if sig.ends_with(":required") && !vc_contains(b.header_params, sig) {
+                changes.push("required header parameter added: ${b.method} ${b.path} $sig")
+            }
+        }
+    }
+    ContractCheck { compatible: changes.len() == 0u64, changes }
+}

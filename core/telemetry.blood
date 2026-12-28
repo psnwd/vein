@@ -15,6 +15,8 @@ pub struct TelemetryState {
     priv limiters: Map<str, ratelimit.Limiter>,
     /// Fixed/sliding-window rate-limit counters, keyed by limit config + client.
     priv windows: Map<str, RateWindowState>,
+    /// Optional shareable backend used by `Engine.rate_limit_shared`.
+    priv shared_limits: Option<RateLimitBackend> = Option.None,
     /// Monotonic request counter used for deterministic structured-logger sampling.
     priv access_log_seq: u64,
 }
@@ -199,10 +201,70 @@ priv fn configure_tracing(mut e: Engine, service_name: str) {
     })
 }
 
-/// Starts a server span for this request when tracing is enabled, using the wall-clock start time
-/// sampled by the layer. Returns `None` when no tracer was configured.
+/// Current wall-clock time in Unix nanoseconds, derived from the request-start wall time plus
+/// the elapsed monotonic time since the context was created. This works in middleware and
+/// handlers without requiring `std.sys.Clock` and gives spans a real duration.
+pub fn Context.wall_now_unix_ns(c: Context) -> u64 {
+    let now_perf: u64 = std.perf.now_ns()
+    let elapsed: u64 = if now_perf >= c.start_perf_ns { now_perf - c.start_perf_ns } else { 0u64 }
+    c.now_unix_ns.saturating_add(elapsed)
+}
+
+/// Sets the active W3C trace context propagated from/to this request.
+pub fn Context.set_trace_context(mut c: Context, traceparent: str, tracestate: str) {
+    c.trace_traceparent = traceparent.clone()
+    c.trace_tracestate = tracestate.clone()
+}
+
+/// Clears the active W3C trace context on this request.
+pub fn Context.clear_trace_context(mut c: Context) {
+    c.trace_traceparent = ""
+    c.trace_tracestate = ""
+}
+
+/// Active W3C `traceparent` value for this request, or `None`.
+pub fn Context.traceparent(c: Context) -> Option<str> {
+    if c.trace_traceparent.len() > 0u64 { .Some(c.trace_traceparent.clone()) } else { .None }
+}
+
+/// Active W3C `tracestate` value for this request, or `None` when empty.
+pub fn Context.tracestate(c: Context) -> Option<str> {
+    if c.trace_tracestate.len() > 0u64 { .Some(c.trace_tracestate.clone()) } else { .None }
+}
+
+/// Parses the active W3C trace context on this request.
+pub fn Context.trace_context(c: Context) -> Option<otel.TraceContext> {
+    match c.traceparent() {
+        .Some(tp) => otel.extract_trace_context_from_str(tp, c.trace_tracestate),
+        .None => .None,
+    }
+}
+
+/// W3C trace propagation headers to attach to an outbound request:
+/// `[("traceparent", value)]`, plus `[("tracestate", value)]` when non-empty.
+pub fn Context.trace_headers(c: Context) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if c.trace_traceparent.len() > 0u64 {
+        out.push((otel.HEADER_TRACEPARENT.clone(), c.trace_traceparent.clone()))
+        if c.trace_tracestate.len() > 0u64 {
+            out.push((otel.HEADER_TRACESTATE.clone(), c.trace_tracestate.clone()))
+        }
+    }
+    out
+}
+
+/// Injects the active W3C trace context into outbound `http.ClientHeaders` when present.
+pub fn Context.inject_trace_context(c: Context, mut headers: http.ClientHeaders) fails { otel.Error } {
+    match c.trace_context() {
+        .Some(ctx) => otel.inject_trace_context(ctx, mut headers)?,
+        .None => {},
+    }
+}
+
+/// Starts a server span for this request when tracing is enabled, using the current wall-clock
+/// time. Returns `None` when no tracer was configured.
 pub fn Context.trace_start(c: Context, name: str, kind: otel.SpanKind, parent: Option<otel.TraceContext>) -> Option<otel.Span> {
-    let start_ns: u64 = c.now_unix_ns
+    let start_ns: u64 = c.wall_now_unix_ns()
     std.sync.Shared.with_mutex<TelemetryState, Option<otel.Span>>(c.telemetry, |mut st: TelemetryState| -> Option<otel.Span> {
         let tracer_opt: Option<otel.Tracer> = st.tracer.take()
         let .Some(tr) = tracer_opt else { return .None }
@@ -212,10 +274,15 @@ pub fn Context.trace_start(c: Context, name: str, kind: otel.SpanKind, parent: O
     })
 }
 
+/// Starts a child span under this request's active trace context when tracing is enabled.
+pub fn Context.trace_start_child(c: Context, name: str, kind: otel.SpanKind) -> Option<otel.Span> {
+    c.trace_start(name, kind, c.trace_context())
+}
+
 /// Ends `span`, sets its status from the HTTP response code, queues it into the batch, and
 /// writes the W3C `traceparent` response header for the finished span.
 pub fn Context.trace_finish(mut c: Context, move span: otel.Span, status: u16) {
-    let end_ns: u64 = c.now_unix_ns
+    let end_ns: u64 = c.wall_now_unix_ns()
     if status >= 500u16 {
         span.set_status(.Error, "server error")
     } else {
@@ -225,6 +292,24 @@ pub fn Context.trace_finish(mut c: Context, move span: otel.Span, status: u16) {
     let .Some(data) = finished else { return }
     let traceparent: str = data.context.span.to_traceparent()
     c.header_set("traceparent", traceparent)
+    std.sync.Shared.with_mutex<TelemetryState, ()>(c.telemetry, |mut st: TelemetryState| -> () {
+        let batch_opt: Option<otel.BatchProcessor> = st.batch.take()
+        let .Some(bp) = batch_opt else { return }
+        let _ = bp.on_end(move data)
+        st.batch = .Some(move bp)
+    })
+}
+
+/// Ends a child span without replacing the response `traceparent` header.
+pub fn Context.trace_finish_child(mut c: Context, move span: otel.Span, status: u16) {
+    let end_ns: u64 = c.wall_now_unix_ns()
+    if status >= 500u16 {
+        span.set_status(.Error, "server error")
+    } else {
+        span.set_status(.Ok, "")
+    }
+    let finished: Option<otel.SpanData> = span.finish(end_ns)
+    let .Some(data) = finished else { return }
     std.sync.Shared.with_mutex<TelemetryState, ()>(c.telemetry, |mut st: TelemetryState| -> () {
         let batch_opt: Option<otel.BatchProcessor> = st.batch.take()
         let .Some(bp) = batch_opt else { return }
@@ -244,6 +329,37 @@ pub fn Context.take_spans(c: Context) -> Vec<otel.SpanData> {
     take_spans_from(c.telemetry)
 }
 
+/// Returns the current span batch accounting without draining spans.
+pub fn Engine.span_batch_stats(e: Engine) -> Option<otel.BatchStats> {
+    std.sync.Shared.with_mutex<TelemetryState, Option<otel.BatchStats>>(e.telemetry, |mut st: TelemetryState| -> Option<otel.BatchStats> {
+        match st.batch {
+            .Some(bp) => .Some(bp.stats()),
+            .None => .None,
+        }
+    })
+}
+
+/// Flushes the engine's buffered OTel spans to an OTLP/HTTP endpoint using `exporter`.
+/// Spans stay buffered on export failure so a later retry can resend them.
+///
+///     let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig.from_env()?)
+///     let stats = vein.Engine.flush_otlp(move e, move exporter)?
+pub fn Engine.flush_otlp(mut e: Engine, mut exporter: otel.OtlpHttpExporter) -> Result<otel.BatchStats, otel.Error> needs { http.Client, std.sys.Clock } {
+    let batch_opt: Option<otel.BatchProcessor> = std.sync.Shared.with_mutex<TelemetryState, Option<otel.BatchProcessor>>(e.telemetry, |mut st: TelemetryState| -> Option<otel.BatchProcessor> {
+        std.mem.replace(mut st.batch, Option.None)
+    })
+    match move batch_opt {
+        .None => .Ok(otel.BatchStats {}),
+        .Some(bp) => {
+            let result: Result<otel.BatchStats, otel.Error> = try { exporter.flush_all(mut bp)? }
+            std.sync.Shared.with_mutex<TelemetryState, ()>(e.telemetry, |mut st: TelemetryState| -> () {
+                st.batch = .Some(move bp)
+            })
+            result
+        },
+    }
+}
+
 priv fn take_spans_from(shared: view std.sync.Shared<std.sync.Mutex<TelemetryState>>) -> Vec<otel.SpanData> {
     std.sync.Shared.with_mutex<TelemetryState, Vec<otel.SpanData>>(shared, |mut st: TelemetryState| -> Vec<otel.SpanData> {
         let batch_opt: Option<otel.BatchProcessor> = st.batch.take()
@@ -257,7 +373,7 @@ priv fn take_spans_from(shared: view std.sync.Shared<std.sync.Mutex<TelemetrySta
 /// Releases the shared telemetry state and closes every registered metric handle.
 priv fn drop_telemetry(move shared: std.sync.Shared<std.sync.Mutex<TelemetryState>>) {
     std.sync.Shared.release_mutex_with<TelemetryState>(move shared, |move st: TelemetryState| -> () {
-        let TelemetryState { registry, requests, duration, .. } = move st
+        let TelemetryState { registry, requests, duration, shared_limits, .. } = move st
         match move duration {
             .Some(v) => v.close(),
             .None => (),
@@ -268,6 +384,10 @@ priv fn drop_telemetry(move shared: std.sync.Shared<std.sync.Mutex<TelemetryStat
         }
         match move registry {
             .Some(v) => v.close(),
+            .None => (),
+        }
+        match move shared_limits {
+            .Some(v) => RateLimitBackend.release(move v),
             .None => (),
         }
     })

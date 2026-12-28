@@ -85,6 +85,12 @@ pub fn tracing_guard(mut c: Context) {
         c.next()
         return
     }
+    let active_traceparent: str = span.context.span.to_traceparent()
+    let active_tracestate: str = span.context.trace_state.to_header()
+    c.set_trace_context(active_traceparent, active_tracestate)
+    if active_tracestate.len() > 0u64 {
+        c.header_set("tracestate", active_tracestate)
+    }
     span.set_str("http.request.method", c.method_name())
     span.set_str("url.path", c.full_path())
     span.set_str("http.route", route_label)

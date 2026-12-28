@@ -1,0 +1,311 @@
+namespace vein.tests
+
+// API contracts, OpenAPI 3.1, API versioning, contract checks, OpenTelemetry helpers,
+// reliability primitives and the shared distributed rate limiter.
+
+pub fn roadmap_handler(mut c: vein.Context) {
+    c.string(200u16, "ok")
+}
+
+pub fn roadmap_trace_handler(mut c: vein.Context) {
+    let tp: str = c.traceparent() ?? ""
+    let header_count: u64 = c.trace_headers().len()
+    let has_context: bool = c.trace_context() is .Some(_)
+    let .Some(child) = c.trace_start_child("roadmap-child", .Internal) else {
+        c.string(500u16, "no child span")
+        return
+    }
+    child.set_str("roadmap.child", "yes")
+    c.trace_finish_child(move child, 200u16)
+    let start: u64 = std.perf.now_ns()
+    while std.perf.now_ns() - start < 200_000u64 {}
+    c.string(200u16, "${tp}|${header_count}|${has_context}")
+}
+
+pub fn roadmap_spans(mut c: vein.Context) {
+    let spans = c.take_spans()
+    let out: str = "count=${spans.len()}"
+    for s in spans {
+        out.push("|${s.name}:${s.duration_ns()}")
+    }
+    c.string(200u16, out)
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct RoadmapBody {
+    @vein.Validate(required, min_len: 1) pub name: str,
+}
+
+test "roadmap: OpenAPI 3.1 output, dialect and typed schema helpers" {
+    let e = vein.new()
+    e.post_named("roadmap_create", "/items", roadmap_handler)
+    e.route_request_schema_of<RoadmapBody>("roadmap_create", "RoadmapBody")
+    e.route_response_schema_of<RoadmapBody>("roadmap_create", "RoadmapBody")
+    let info_opt = e.route_info("roadmap_create")
+    assert info_opt is .Some(_)
+    let .Some(info) = e.route_info("roadmap_create") else {
+        assert false
+        return
+    }
+    assert info.request_schema == "RoadmapBody"
+    assert info.response_schema == "RoadmapBody"
+
+    let doc30: str = e.openapi()
+    assert doc30.contains("\"openapi\":\"3.0.3\"")
+    assert !doc30.contains("jsonSchemaDialect")
+    let doc31: str = e.openapi_31_with("Roadmap API", "2.0.0")
+    assert doc31.contains("\"openapi\":\"3.1.0\"")
+    assert doc31.contains("\"jsonSchemaDialect\":\"https://json-schema.org/draft/2020-12/schema\"")
+    assert doc31.contains("\"RoadmapBody\"")
+    assert doc31.contains("\"#/components/schemas/RoadmapBody\"")
+    assert doc31.contains("\"version\":\"2.0.0\"")
+
+    e.api_docs_with(vein.ApiDocsConfig {
+        enabled: true,
+        openapi_version: "3.1.0",
+        api_title: "Roadmap API",
+        version: "2.0.0",
+    })
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let spec = vein.get("/openapi.json")
+        assert spec.status == 200u16
+        let text: str = spec.text()
+        assert text.contains("\"openapi\":\"3.1.0\"")
+        assert text.contains("\"jsonSchemaDialect\"")
+    }
+}
+
+test "roadmap: version groups, deprecation headers and request version checks" {
+    let e = vein.new()
+    e.version_headers()
+    e.group_versioned("/v1", "1.0", |mut g| {
+        g.get_named("roadmap_v1_ping", "/ping", roadmap_handler)
+    })
+    e.route_deprecated("roadmap_v1_ping", "Wed, 31 Dec 2026 23:59:59 GMT", "https://docs.bloodvein.xyz/v2/ping")
+    let spec: str = e.openapi_31()
+    assert spec.contains("\"deprecated\":true")
+    assert spec.contains("\"x-vein-api-version\":\"1.0\"")
+    assert spec.contains("\"x-vein-sunset\":\"Wed, 31 Dec 2026 23:59:59 GMT\"")
+    assert spec.contains("\"x-vein-replacement\":\"https://docs.bloodvein.xyz/v2/ping\"")
+
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/v1/ping")
+        assert r.status == 200u16
+        assert r.header("X-API-Version") == .Some("1.0")
+        assert r.header("Deprecation") == .Some("true")
+        assert r.header("Sunset") == .Some("Wed, 31 Dec 2026 23:59:59 GMT")
+        assert r.header("Link") == .Some("<https://docs.bloodvein.xyz/v2/ping>; rel=\"successor-version\"")
+    }
+
+    let guarded = vein.new()
+    guarded.require_api_version(["v1", "v2"])
+    guarded.get("/ping", roadmap_handler)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move guarded) } {
+        let missing = vein.get("/ping")
+        assert missing.status == 400u16
+        let bad = vein.request("GET", "/ping", headers: "X-API-Version: v9")
+        assert bad.status == 400u16
+        let ok = vein.request("GET", "/ping", headers: "X-API-Version: v2")
+        assert ok.status == 200u16
+    }
+}
+
+test "roadmap: contract snapshots detect breaking changes" {
+    let base = vein.new()
+    base.get_named("roadmap_list", "/items", roadmap_handler)
+    base.route_request_schema("roadmap_list", "Item")
+    base.route_response_schema("roadmap_list", "Item")
+    base.route_query_param("roadmap_list", vein.OpenApiParam { name: "limit", ty: "integer" })
+    base.route_header_param("roadmap_list", vein.OpenApiParam { name: "X-Tenant", ty: "string", required: true })
+    let baseline: str = base.contract_snapshot()
+    base.close()
+
+    let same = vein.new()
+    same.get_named("roadmap_list", "/items", roadmap_handler)
+    same.route_request_schema("roadmap_list", "Item")
+    same.route_response_schema("roadmap_list", "Item")
+    same.route_query_param("roadmap_list", vein.OpenApiParam { name: "limit", ty: "integer" })
+    same.route_header_param("roadmap_list", vein.OpenApiParam { name: "X-Tenant", ty: "string", required: true })
+    let ok = same.check_contract(baseline)
+    assert ok.compatible
+    assert ok.changes.len() == 0u64
+    same.close()
+
+    let broken = vein.new()
+    broken.get_named("roadmap_list", "/items", roadmap_handler)
+    broken.route_request_schema("roadmap_list", "ItemV2")
+    broken.route_response_schema("roadmap_list", "ItemV2")
+    let bad = broken.check_contract(baseline)
+    assert !bad.compatible
+    let joined: str = std.text.join(bad.changes, " | ")
+    assert joined.contains("request schema changed")
+    assert joined.contains("response schema changed")
+    assert joined.contains("query parameter removed or changed")
+    broken.close()
+
+    let added = vein.new()
+    added.get_named("roadmap_list", "/items", roadmap_handler)
+    added.route_request_schema("roadmap_list", "Item")
+    added.route_response_schema("roadmap_list", "Item")
+    added.route_query_param("roadmap_list", vein.OpenApiParam { name: "limit", ty: "integer" })
+    added.route_query_param("roadmap_list", vein.OpenApiParam { name: "offset", ty: "integer" })
+    added.route_header_param("roadmap_list", vein.OpenApiParam { name: "X-Tenant", ty: "string", required: true })
+    added.get("/health", roadmap_handler)
+    let add_check = added.check_contract(baseline)
+    assert add_check.compatible
+    added.close()
+
+    let required_added = vein.new()
+    required_added.get_named("roadmap_list", "/items", roadmap_handler)
+    required_added.route_request_schema("roadmap_list", "Item")
+    required_added.route_response_schema("roadmap_list", "Item")
+    required_added.route_query_param("roadmap_list", vein.OpenApiParam { name: "limit", ty: "integer" })
+    required_added.route_header_param("roadmap_list", vein.OpenApiParam { name: "X-Tenant", ty: "string", required: true })
+    required_added.route_header_param("roadmap_list", vein.OpenApiParam { name: "X-Debug", ty: "boolean", required: true })
+    let req_check = required_added.check_contract(baseline)
+    assert !req_check.compatible
+    let req_joined: str = std.text.join(req_check.changes, " | ")
+    assert req_joined.contains("required header parameter added")
+    required_added.close()
+
+    let empty = vein.new()
+    let missing = empty.check_contract(baseline)
+    assert !missing.compatible
+    assert missing.changes[0u64].contains("removed")
+    empty.close()
+}
+
+test "roadmap: tracing captures durations, child spans and outbound propagation" {
+    let e = vein.new()
+    e.tracing("roadmap-svc")
+    e.get("/trace", roadmap_trace_handler)
+    e.get("/spans", roadmap_spans)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request(
+            "GET", "/trace",
+            headers: "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\ntracestate: vendor=abc",
+        )
+        assert r.status == 200u16
+        let body: str = r.text()
+        assert body.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-")
+        assert body.ends_with("|2|true")
+        let tp: str = r.header("traceparent") ?? ""
+        assert tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-")
+        assert r.header("tracestate") == .Some("vendor=abc")
+        let spans = vein.get("/spans")
+        let text: str = spans.text()
+        assert text.starts_with("count=2|")
+        assert text.contains("|roadmap-child:")
+        assert text.contains("|GET /trace:")
+        assert !text.contains(":0")
+    }
+}
+
+test "roadmap: retry policy and circuit breaker state machine" {
+    let policy = vein.RetryPolicy.default()
+    assert policy.delay_ms(0u64) == 0u64
+    assert policy.delay_ms(1u64) == 100u64
+    assert policy.delay_ms(2u64) == 200u64
+    assert policy.delay_ms(3u64) == 400u64
+    assert policy.delay_ms(5u64) == 1600u64
+    assert policy.delay_ms(8u64) == 2000u64
+    assert policy.should_retry(1u64, .None)
+    assert policy.should_retry(2u64, .Some(503u16))
+    assert !policy.should_retry(3u64, .Some(503u16))
+    assert !policy.should_retry(1u64, .Some(400u16))
+    assert vein.RetryPolicy.is_retryable_status(429u16)
+    assert !vein.RetryPolicy.is_retryable_status(404u16)
+
+    let jittered = vein.RetryPolicy { max_attempts: 4u64, base_delay_ms: 100u64, max_delay_ms: 350u64, jitter_ms: 25u64 }
+    let d1: u64 = jittered.delay_ms(3u64, 42u64)
+    let d2: u64 = jittered.delay_ms(3u64, 42u64)
+    assert d1 == d2
+    assert d1 <= 350u64
+    assert d1 >= 100u64
+
+    let cb = vein.CircuitBreaker.new(vein.CircuitBreakerConfig {
+        failure_threshold: 2u64,
+        success_threshold: 2u64,
+        open_ms: 1000u64,
+        half_open_max_calls: 1u64,
+    })
+    let cb2 = vein.CircuitBreaker.share(cb)
+    assert cb.current_state() is .Closed
+    assert cb.allow(0u64)
+    cb2.record_failure(100u64)
+    assert cb.current_state() is .Closed
+    cb.record_failure(101u64)
+    assert cb.current_state() is .Open
+    assert !cb.allow(500u64)
+    assert cb.open_remaining_ms(500u64) == 601u64
+    assert cb.allow(1101u64)
+    assert cb.current_state() is .HalfOpen
+    assert !cb.allow(1102u64)
+    cb.record_success()
+    assert cb.current_state() is .HalfOpen
+    assert cb.allow(1103u64)
+    cb2.record_success()
+    assert cb.current_state() is .Closed
+    assert cb.allow(1200u64)
+    vein.CircuitBreaker.release(move cb2)
+    vein.CircuitBreaker.release(move cb)
+}
+
+test "roadmap: shared rate limit backend spans engines and snapshots" {
+    let backend = vein.RateLimitBackend.new()
+    let shared = vein.RateLimitBackend.share(backend)
+
+    let e1 = vein.new()
+    e1.set_rate_limit_backend(move backend)
+    e1.rate_limit_shared(2u64, 60u64, "global")
+    e1.get("/ping", roadmap_handler)
+    let e2 = vein.new()
+    e2.set_rate_limit_backend(move shared)
+    e2.rate_limit_shared(2u64, 60u64, "global")
+    e2.get("/ping", roadmap_handler)
+
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e1) } {
+        assert vein.get("/ping").status == 200u16
+        assert vein.get("/ping").status == 200u16
+        let blocked = vein.get("/ping")
+        assert blocked.status == 429u16
+        assert blocked.header("Retry-After") is .Some(_)
+    }
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e2) } {
+        assert vein.get("/ping").status == 429u16
+    }
+
+    let b1 = vein.RateLimitBackend.new()
+    let first = b1.check("key", 2u64, 60u64, 1000u64)
+    assert first.allowed && first.remaining == 1u64
+    assert b1.check("key", 2u64, 60u64, 1000u64).allowed
+    let denied = b1.check("key", 2u64, 60u64, 1000u64)
+    assert !denied.allowed
+    assert denied.retry_after_ms == 60_000u64
+    let snap: str = b1.snapshot()
+    let b2 = vein.RateLimitBackend.new()
+    assert b2.merge(snap) == 1u64
+    assert !b2.check("key", 2u64, 60u64, 1000u64).allowed
+    assert b2.check("key", 2u64, 60u64, 61_000u64).allowed
+    vein.RateLimitBackend.release(move b2)
+    vein.RateLimitBackend.release(move b1)
+}
+
+test "roadmap: WebSocket namespaces isolate rooms and topics" {
+    let hub = vein.ws.Hub.new()
+    let id = vein.ws.Hub.open(hub, vein.ws.ConnectionConfig {}, 0u64)
+    assert vein.ws.Hub.join_room_ns(hub, id, "tenant-a", "lobby")
+    assert vein.ws.Hub.join_room_ns(hub, id, "tenant-b", "lobby")
+    assert vein.ws.Hub.room_members_ns(hub, "tenant-a", "lobby").len() == 1u64
+    assert vein.ws.Hub.room_members_ns(hub, "tenant-b", "lobby").len() == 1u64
+    assert vein.ws.Hub.subscribe_ns(hub, id, "tenant-a", "news")
+    assert vein.ws.Hub.topic_subscribers_ns(hub, "tenant-a", "news").len() == 1u64
+    assert vein.ws.Hub.topic_subscribers_ns(hub, "tenant-b", "news").len() == 0u64
+    let report = vein.ws.Hub.publish_text_ns(hub, "tenant-a", "news", "hello", 1u64)
+    assert report.subscribers == 1u64
+    assert vein.ws.Hub.leave_room_ns(hub, id, "tenant-a", "lobby")
+    assert vein.ws.Hub.room_members_ns(hub, "tenant-a", "lobby").len() == 0u64
+    assert vein.ws.Hub.room_members_ns(hub, "tenant-b", "lobby").len() == 1u64
+    let _ = vein.ws.Hub.remove(hub, id)
+    vein.ws.Hub.release(hub)
+}

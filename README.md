@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.25" src="https://img.shields.io/badge/Blood-0.0.25-e6194b?style=flat-square"></a>
-  <a href="#tests"><img alt="319 tests passing" src="https://img.shields.io/badge/tests-319%20passing-2ea043?style=flat-square"></a>
+  <a href="#tests"><img alt="326 tests passing" src="https://img.shields.io/badge/tests-326%20passing-2ea043?style=flat-square"></a>
   <a href="https://docs.bloodvein.xyz/"><img alt="Docs site" src="https://img.shields.io/badge/docs-docs.bloodvein.xyz-1f6feb?style=flat-square"></a>
   <a href="docs/README.md"><img alt="Local guides" src="https://img.shields.io/badge/guides-read%20the%20docs-1f6feb?style=flat-square"></a>
   <a href="docs/reference/llm-guide.md"><img alt="LLM guide" src="https://img.shields.io/badge/LLM-guide-8250df?style=flat-square"></a>
@@ -106,7 +106,7 @@ pub fn main() -> u8 {
 blood run my_app.main                   # your server on :8080 (PORT overrides)
 curl http://127.0.0.1:8080/ping         # {"message":"pong"}
 
-blood test                              # in this repo: 319 framework and example tests
+blood test                              # in this repo: 326 framework and example tests
 ```
 
 ## The API at a glance
@@ -196,7 +196,7 @@ One namespace, one dependency, and a direct request path. The main pieces:
     <td width="33%" valign="top" align="center">
       <img src="assets/readme/icon-serving.svg" width="56" alt="">
       <h3>Serving and transports</h3>
-      <p>Multi-threaded shards and worker routes, graceful drain, cron and job queues, TLS 1.3, HTTP/2, Unix sockets, OpenAPI export and a built-in API reference page.</p>
+      <p>Multi-threaded shards and worker routes, graceful drain, cron and job queues, TLS 1.3, HTTP/2, Unix sockets, OpenAPI 3.0/3.1 export, API versioning and contract checks, a built-in API reference page, reliability helpers and a shared rate-limit backend.</p>
       <p><a href="docs/guides/serving.md">Serving</a> · <a href="docs/guides/api-reference.md">API reference</a></p>
     </td>
     <td width="33%" valign="top" align="center">
@@ -304,7 +304,7 @@ See [`examples/README.md`](examples/README.md) for curl walkthroughs and expecte
 
 ```sh
 blood check              # typecheck framework and examples
-blood test               # 319 framework, example and workspace tests
+blood test               # 326 framework, example and workspace tests
 blood lint               # style and lint advice
 blood bench -k context   # micro-benchmarks in bench/benchmarks.blood
 ```

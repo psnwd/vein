@@ -1,0 +1,76 @@
+/// Namespace helpers for `Hub` rooms, topics and presence rooms.
+///
+/// Hub keys are flat strings. These helpers compose `"<namespace>/<name>"` consistently so
+/// tenants or features can share one Hub without touching each other's rooms or topics.
+namespace vein.ws
+
+/// Builds a namespaced Hub key. Namespace and name are trimmed only at the edges; the separator
+/// is `/`.
+pub fn namespaced_key(space: str, name: str) -> str {
+    "${space}/${name}"
+}
+
+/// Joins connection `id` to room `room` inside `namespace`.
+pub fn Hub.join_room_ns(hub: Hub, id: u64, space: str, room: str) -> bool {
+    Hub.join_room(hub, id, namespaced_key(space, room))
+}
+
+/// Removes connection `id` from room `room` inside `namespace`.
+pub fn Hub.leave_room_ns(hub: Hub, id: u64, space: str, room: str) -> bool {
+    Hub.leave_room(hub, id, namespaced_key(space, room))
+}
+
+/// Members of room `room` inside `namespace`.
+pub fn Hub.room_members_ns(hub: Hub, space: str, room: str) -> Vec<u64> {
+    Hub.room_members(hub, namespaced_key(space, room))
+}
+
+/// Broadcasts `text` to room `room` inside `namespace`.
+pub fn Hub.broadcast_text_room_ns(hub: Hub, space: str, room: str, text: str, now_ms: u64) -> BroadcastReport {
+    Hub.broadcast_text_room(hub, namespaced_key(space, room), text, now_ms)
+}
+
+/// Subscribes connection `id` to topic `topic` inside `namespace`.
+pub fn Hub.subscribe_ns(hub: Hub, id: u64, space: str, topic: str) -> bool {
+    Hub.subscribe(hub, id, namespaced_key(space, topic))
+}
+
+/// Unsubscribes connection `id` from topic `topic` inside `namespace`.
+pub fn Hub.unsubscribe_ns(hub: Hub, id: u64, space: str, topic: str) -> bool {
+    Hub.unsubscribe(hub, id, namespaced_key(space, topic))
+}
+
+/// Subscribers of topic `topic` inside `namespace`.
+pub fn Hub.topic_subscribers_ns(hub: Hub, space: str, topic: str) -> Vec<u64> {
+    Hub.topic_subscribers(hub, namespaced_key(space, topic))
+}
+
+/// Publishes `text` to topic `topic` inside `namespace`.
+pub fn Hub.publish_text_ns(hub: Hub, space: str, topic: str, text: str, now_ms: u64) -> PublishReport {
+    Hub.publish_text(hub, namespaced_key(space, topic), text, now_ms)
+}
+
+/// Publishes binary `data` to topic `topic` inside `namespace`.
+pub fn Hub.publish_binary_ns(hub: Hub, space: str, topic: str, data: [u8], now_ms: u64) -> PublishReport {
+    Hub.publish_binary(hub, namespaced_key(space, topic), data, now_ms)
+}
+
+/// Joins presence room `room` inside `namespace`.
+pub fn Hub.presence_join_ns(hub: Hub, id: u64, space: str, room: str, user: str, status: str) -> bool {
+    Hub.presence_join(hub, id, namespaced_key(space, room), user, status)
+}
+
+/// Updates presence metadata for connection `id` in room `room` inside `namespace`.
+pub fn Hub.presence_update_ns(hub: Hub, id: u64, space: str, room: str, status: str) -> bool {
+    Hub.presence_update(hub, id, namespaced_key(space, room), status)
+}
+
+/// Leaves presence room `room` inside `namespace`.
+pub fn Hub.presence_leave_ns(hub: Hub, id: u64, space: str, room: str) -> bool {
+    Hub.presence_leave(hub, id, namespaced_key(space, room))
+}
+
+/// Members of presence room `room` inside `namespace`.
+pub fn Hub.presence_members_ns(hub: Hub, space: str, room: str) -> Vec<PresenceMember> {
+    Hub.presence_members(hub, namespaced_key(space, room))
+}

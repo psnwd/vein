@@ -11,6 +11,37 @@ version heading before tagging a release.
 
 ## [Unreleased]
 
+### Added
+
+- **OpenAPI 3.1 export**: `Engine.openapi_31` / `Engine.openapi_31_with` emit
+  `"openapi":"3.1.0"` with `jsonSchemaDialect` set to JSON Schema 2020-12; existing
+  `Engine.openapi*` stay on 3.0.3. `ApiDocsConfig.openapi_version` selects the version for the
+  built-in API reference page. `Engine.route_request_schema_of<T>` and
+  `Engine.route_response_schema_of<T>` register a validated struct and attach it to a route in
+  one call.
+- **API versioning helpers**: `Engine.api_version`, `Engine.group_versioned`,
+  `Engine.version_headers`, `Engine.require_api_version`, `Engine.route_deprecated` and
+  `Engine.route_api_version`; OpenAPI operations carry `deprecated`, `x-vein-api-version`,
+  `x-vein-sunset` and `x-vein-replacement`.
+- **Contract checks**: `Engine.contract_snapshot` captures routes, schemas, parameters, security
+  and deprecation as JSON; `Engine.check_contract` flags removed routes and breaking changes.
+- **Reliability primitives**: `vein.RetryPolicy` (exponential backoff, retryable statuses,
+  deterministic jitter) and shared `vein.CircuitBreaker` handles with closed/open/half-open
+  transitions and probe limits.
+- **Distributed rate limiting**: shareable `vein.RateLimitBackend` handles, snapshot/merge
+  synchronization across processes, and `Engine.rate_limit_shared` fixed-window middleware.
+- **WebSocket namespaces**: `vein.ws.namespaced_key` and `Hub.*_ns` room/topic/presence helpers.
+- **OpenTelemetry helpers**: `Context.traceparent`, `tracestate`, `trace_context`, `trace_headers`,
+  `Context.inject_trace_context`, `Context.trace_start_child` / `trace_finish_child`,
+  `Engine.span_batch_stats` and `Engine.flush_otlp`.
+
+### Fixed
+
+- OpenTelemetry request and child spans now use the real elapsed time since the request started
+  for their start and end timestamps instead of reusing the request-start wall time.
+- The tracing middleware now preserves `tracestate` on responses and exposes the active trace
+  context to handlers and outbound requests.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

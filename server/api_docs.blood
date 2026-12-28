@@ -24,6 +24,8 @@ pub struct ApiDocsConfig {
     pub api_title: str = "Vein API",
     /// OpenAPI `info.version`. Default `"1.0.0"`.
     pub version: str = "1.0.0",
+    /// OpenAPI specification version: `"3.0.3"` (default) or `"3.1.0"` / `"3.1"`.
+    pub openapi_version: str = "3.0.3",
     /// Optional intro text under the page heading.
     pub description: str = "",
     /// `Cache-Control` max-age for the HTML and OpenAPI routes; `0` sends `no-store`.
@@ -69,7 +71,11 @@ pub fn Engine.api_docs_with(mut e: Engine, config: ApiDocsConfig) {
     }
     let base: str = if docs_path == "/" { "" } else { docs_path.clone() }
     let api_title: str = if config.api_title.len() > 0u64 { config.api_title.clone() } else { config.title.clone() }
-    let openapi_doc: str = e.openapi_with(api_title, config.version)
+    let openapi_doc: str = if config.openapi_version == "3.1" || config.openapi_version == "3.1.0" {
+        e.openapi_31_with(api_title, config.version)
+    } else {
+        e.openapi_with(api_title, config.version)
+    }
     let html: str = api_docs_html(config, mut_spec_path, base)
     let cache: str = api_docs_cache_header(config.cache_seconds)
     e.set_config("vein.api_docs.enabled", "true")

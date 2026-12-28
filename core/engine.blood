@@ -112,6 +112,14 @@ pub struct RouteInfo {
     pub query_params: Vec<OpenApiParam> = [],
     /// Documented header parameters.
     pub header_params: Vec<OpenApiParam> = [],
+    /// API version metadata snapshotted at route registration (`Engine.api_version`).
+    pub api_version: str = "",
+    /// Whether the route was marked deprecated with `Engine.route_deprecated`.
+    pub deprecated: bool = false,
+    /// Optional RFC 8594 `Sunset` value for deprecated routes.
+    pub sunset: str = "",
+    /// Optional successor URL for deprecated routes.
+    pub replacement: str = "",
     /// Whether this route is offloaded to the Exchange worker lane.
     pub worker: bool = false,
 }
@@ -904,6 +912,10 @@ pub fn Engine.route_list(e: Engine) -> Vec<RouteInfo> {
             security: r.security.clone(),
             query_params: r.query_params.clone(),
             header_params: r.header_params.clone(),
+            api_version: route_cfg(r, "vein.api.version"),
+            deprecated: route_cfg(r, "vein.route.deprecated") == "true",
+            sunset: route_cfg(r, "vein.route.sunset"),
+            replacement: route_cfg(r, "vein.route.replacement"),
         })
     }
     out

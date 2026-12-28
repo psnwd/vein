@@ -364,6 +364,17 @@ priv fn route_info_of(r: Route) -> RouteInfo {
         security: r.security.clone(),
         query_params: r.query_params.clone(),
         header_params: r.header_params.clone(),
+        api_version: route_cfg(r, "vein.api.version"),
+        deprecated: route_cfg(r, "vein.route.deprecated") == "true",
+        sunset: route_cfg(r, "vein.route.sunset"),
+        replacement: route_cfg(r, "vein.route.replacement"),
+    }
+}
+
+priv fn route_cfg(r: Route, key: str) -> str {
+    match r.config.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => "",
     }
 }
 

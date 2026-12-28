@@ -290,6 +290,12 @@ pub fn rate_limit_guard(mut c: Context) {
                                     },
                                 }
                             }
+                        } else if kind == "shared_window" {
+                            let result: (bool, u64) = shared_rate_limit_check(c, a, b, scope)
+                            if !result.0 {
+                                rate_limit_reject(mut c, result.1)
+                                return
+                            }
                         } else {
                             let result: (bool, u64) = rate_limit_window_check(c, kind, a, b, scope, slot)
                             if !result.0 {

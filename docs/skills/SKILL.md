@@ -61,9 +61,19 @@ the working knowledge needed to write or change Vein code without reading every 
   `default`, `join`, `length`, `reverse`, `date`), custom `e.template_filter` functions,
   `{{#with expr}}`, and local macros (`{{#macro name}}...{{/macro}}`, `{{@name key=value}}`).
 - Live testing: `live_request_bytes`, `live_post_bytes`, `live_post_multipart`, and
-  `vein.live_client(srv)` (cookie jar and redirect following). `e.openapi()` exports OpenAPI 3
-  from route metadata (tags, security, query/header params, request/response schemas, servers,
-  security schemes) plus `e.schema<T>("Name")` JSON Schemas.
+  `vein.live_client(srv)` (cookie jar and redirect following). `e.openapi()` exports OpenAPI
+  3.0.3 and `e.openapi_31()` exports OpenAPI 3.1.0 from route metadata (tags, security,
+  query/header params, request/response schemas, servers, security schemes) plus
+  `e.schema<T>("Name")` JSON Schemas; `route_request_schema_of<T>` / `route_response_schema_of<T>`
+  register and attach schemas in one call.
+- API contracts and versioning: `group_versioned`, `api_version`, `version_headers`,
+  `require_api_version`, `route_deprecated`, `contract_snapshot` and `check_contract`.
+- Reliability: `RetryPolicy` exponential backoff and shared `CircuitBreaker` handles; shareable
+  fixed-window limits via `RateLimitBackend` + `Engine.rate_limit_shared`; WebSocket namespace
+  helpers `Hub.*_ns`.
+- OpenTelemetry: `c.traceparent()` / `tracestate()` / `trace_headers()` /
+  `inject_trace_context(...)`, child spans with `trace_start_child` / `trace_finish_child`, and
+  `Engine.flush_otlp(exporter)` for OTLP/HTTP export.
 - Type arguments attach directly: `c.extract<E>()`, `c.extract_body<E>()`, `c.extension<T>(key)`.
 - `Engine.share(e)` returns a second linear `Engine` over the same state for another listener.
   Named fairings use `e.attach_fairing(vein.Fairing.new("name").with_request(h)...)`, and

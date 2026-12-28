@@ -157,13 +157,19 @@ bodies before handlers and binding read them. Other built-ins: `etag` / `etag_wi
 `last_modified` with `c.set_last_modified`, `cache_control` / `cache_policy` and
 `response_cache` for response caching, `rate_limit_with` for API-key / user / session / route /
 header buckets, `rate_limit_fixed` / `rate_limit_sliding` for window-based limits,
+`rate_limit_shared` with `RateLimitBackend` for shareable fixed windows,
 `allowed_hosts` for Host allowlists, `maintenance` / `maintenance_with` for 503 mode, and
 `structured_logger_with` for sampling and field redaction (`user`, `client_ip`, `user_agent`,
 `path`, `request_id`). `e.auto_options()` adds automatic `OPTIONS` + `Allow` replies;
-`e.openapi()` and `e.schema<T>("Name")` export OpenAPI 3 / JSON Schema, and
-`route_tags` / `route_security` / `route_query_param` / `route_header_param` /
-`route_request_schema` / `route_response_schema` / `openapi_security` / `openapi_server` /
-`openapi_tag` document named routes. Security policy CSP values replace `{nonce}` with
+`e.openapi()` / `e.openapi_31()` and `e.schema<T>("Name")` export OpenAPI 3.0.3 or 3.1.0 /
+JSON Schema, and `route_tags` / `route_security` / `route_query_param` / `route_header_param` /
+`route_request_schema` / `route_response_schema` / `route_request_schema_of<T>` /
+`route_response_schema_of<T>` / `openapi_security` / `openapi_server` / `openapi_tag` document
+named routes. API versioning uses `api_version`, `group_versioned`, `version_headers`,
+`require_api_version`, `route_deprecated`, `route_api_version`; `contract_snapshot` and
+`check_contract` diff route contracts. Tracing adds `Context.trace_headers` /
+`inject_trace_context` / `trace_start_child`, `Engine.flush_otlp`, and reliability helpers are
+`RetryPolicy` and `CircuitBreaker`. Security policy CSP values replace `{nonce}` with
 `c.csp_nonce()`; typed config reads use `c.config_u64`, `config_i64`, `config_f64` and
 `config_bool`. Validation errors carry optional `code` / `expected` / `rule` metadata when the
 struct uses `@vein.Validate(detailed)`, and `vein.ValidationMessages` localizes messages

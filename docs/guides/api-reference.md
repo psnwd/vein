@@ -62,8 +62,14 @@ e.api_docs_with(vein.ApiDocsConfig {
 | `title` | `"API reference"` | Page heading and browser title |
 | `api_title` | `"Vein API"` | OpenAPI `info.title`; when empty, `title` is used |
 | `version` | `"1.0.0"` | OpenAPI `info.version` |
+| `openapi_version` | `"3.0.3"` | OpenAPI spec version; use `"3.1.0"` for OpenAPI 3.1 |
 | `description` | `""` | Optional intro text under the heading |
 | `cache_seconds` | `0` | `Cache-Control: public, max-age=<n>` for HTML and JSON; `0` uses `no-store` |
+
+Set `openapi_version: "3.1.0"` in `ApiDocsConfig` to serve an OpenAPI 3.1.0 document from the
+same metadata (`"3.0.3"` remains the default). `Engine.openapi_31()` / `Engine.openapi_31_with`
+are available for direct export, and `Engine.route_request_schema_of<T>` /
+`Engine.route_response_schema_of<T>` register a schema and attach it to a route in one call.
 
 `Engine.api_docs_enabled(e)` reports whether the reference routes were enabled on the engine.
 Use `Engine.api_docs(path)` when you want the defaults; it enables the reference explicitly.

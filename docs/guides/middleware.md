@@ -111,6 +111,15 @@
   same key sources, share the telemetry table, use the same `429` `Retry-After` response and
   are capped at 4096 buckets. Limiter settings are part of route config, so register routes
   before changing the limiter.
+- `Engine.set_rate_limit_backend(move backend)` + `e.rate_limit_shared(max_requests, window_secs,
+  key_source = "ip")`: shared fixed-window limiter backed by `vein.RateLimitBackend`. Share a
+  handle with `RateLimitBackend.share` across engines in one process, or synchronize counters
+  across processes with `RateLimitBackend.snapshot()` / `RateLimitBackend.merge(json)` from a
+  background task. If no backend is attached the limiter fails open. Snapshot merging is
+  best-effort; strict global limits need one writer or frequent sync.
+- `e.version_headers()`, `e.require_api_version([...])`, `e.group_versioned(...)` and
+  `e.route_deprecated(...)`: API version/deprecation headers and request-version validation; see
+  [Serving](serving.md#api-versioning-and-contract-checks).
 - `e.allowed_hosts(["example.com", "*.example.org"])`: rejects requests whose `Host` header does
   not match an exact host, `*.suffix` wildcard or `"*"` with `421` `{"error":"untrusted host"}`
   (port ignored, patterns ASCII-lowercased). Helpers: `vein.host_without_port`,
@@ -183,9 +192,14 @@
   without the scrape route; `e.metrics_text()` and `c.metrics_scrape()` expose the text directly.
 - `e.tracing("service-name")`: OpenTelemetry server spans via `pkg/otel`: extracts W3C
   `traceparent`/`tracestate`, starts a `.Server` span `"METHOD route"` with HTTP attributes, sets
-  `.Error` on `5xx` (else `.Ok`), writes the finished span's `traceparent` to the response, and
-  buffers spans in an in-memory `otel.BatchProcessor` (`Engine.take_spans` / `Context.take_spans`
-  drain them for tests or a custom OTLP exporter).
+  `.Error` on `5xx` (else `.Ok`), writes the finished span's `traceparent` (and `tracestate`) to
+  the response, and buffers spans in an in-memory `otel.BatchProcessor`. Handlers can read
+  `c.traceparent()`, `c.tracestate()`, `c.trace_context()`, `c.trace_headers()` and
+  `c.inject_trace_context(headers)`, or create child spans with `c.trace_start_child(...)` /
+  `c.trace_finish_child(...)`. `Engine.take_spans` / `Context.take_spans` drain spans,
+  `Engine.span_batch_stats()` reports batching counters, and
+  `Engine.flush_otlp(mut exporter)` exports buffered spans via `otel.OtlpHttpExporter` (returns
+  the batch stats and leaves spans buffered on failure).
 - `e.cors_with(CorsConfig { ... })`: full CORS policy: `allow_origins`, `allow_methods`
   (default `GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS`, or `["*"]`), `allow_headers` (default
   echoes `Access-Control-Request-Headers`, fallback `Content-Type, Authorization`; `["*"]` echoes),

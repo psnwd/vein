@@ -1,0 +1,203 @@
+/// Shareable fixed-window rate-limit backend and middleware for multi-instance deployments.
+///
+/// The same `RateLimitBackend` handle can be attached to several engines, or exported/merged
+/// from a background sync task through `RateLimitBackend.snapshot` / `RateLimitBackend.merge`
+/// to share counters across processes. Snapshot merging is best-effort (not an atomic quorum);
+/// use a single writer or merge frequently when strict global limits are required.
+namespace vein
+
+/// One fixed-window decision returned by `RateLimitBackend.check`.
+@derive(std.Eq, std.Show, Copy)
+pub struct RateLimitDecision {
+    pub allowed: bool = true,
+    pub remaining: u64 = 0u64,
+    pub retry_after_ms: u64 = 0u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SharedLimitRecord {
+    pub key: str = "",
+    pub window_start_ms: u64 = 0u64,
+    pub count: u64 = 0u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SharedLimitSnapshot {
+    pub entries: Vec<SharedLimitRecord> = [],
+}
+
+@derive(Copy)
+priv struct SharedLimitEntry {
+    window_start_ms: u64 = 0u64,
+    count: u64 = 0u64,
+}
+
+priv struct RateLimitBackendState {
+    entries: Map<str, SharedLimitEntry>,
+}
+
+/// Shareable fixed-window limiter backend. Create with `RateLimitBackend.new`, share handles
+/// with `RateLimitBackend.share`, and release every handle with `RateLimitBackend.release`.
+pub struct RateLimitBackend {
+    priv state: std.sync.Shared<std.sync.Mutex<RateLimitBackendState>>,
+}
+
+/// Creates an empty shareable limiter backend.
+pub fn RateLimitBackend.new() -> RateLimitBackend {
+    RateLimitBackend { state: std.sync.Shared.new_mutex<RateLimitBackendState>(RateLimitBackendState { entries: Map.new() }) }
+}
+
+/// Shares the same limiter state in another handle.
+pub fn RateLimitBackend.share(backend: RateLimitBackend) -> RateLimitBackend {
+    RateLimitBackend { state: std.sync.Shared.share<std.sync.Mutex<RateLimitBackendState>>(backend.state) }
+}
+
+/// Releases one backend handle.
+pub fn RateLimitBackend.release(move backend: RateLimitBackend) {
+    let RateLimitBackend { state } = move backend
+    std.sync.Shared.release_mutex<RateLimitBackendState>(move state)
+}
+
+/// Checks one fixed-window bucket at `now_ms` (Unix milliseconds) and consumes one request
+/// when allowed. `max_requests == 0` disables limiting.
+pub fn RateLimitBackend.check(backend: RateLimitBackend, key: str, max_requests: u64, window_secs: u64, now_ms: u64) -> RateLimitDecision {
+    if max_requests == 0u64 {
+        return RateLimitDecision { allowed: true, remaining: 0u64, retry_after_ms: 0u64 }
+    }
+    let safe_secs: u64 = if window_secs == 0u64 { 1u64 } else if window_secs > 1_000_000_000u64 { 1_000_000_000u64 } else { window_secs }
+    let window_ms: u64 = safe_secs.saturating_mul(1000u64)
+    std.sync.Shared.with_mutex<RateLimitBackendState, RateLimitDecision>(backend.state, |mut st: RateLimitBackendState| -> RateLimitDecision {
+        if st.entries.len() >= 4096u64 && !st.entries.contains(key) {
+            st.entries.clear()
+        }
+        let existing: Option<SharedLimitEntry> = st.entries.remove(key.clone())
+        let entry: SharedLimitEntry = match move existing {
+            .Some(v) => v,
+            .None => SharedLimitEntry {},
+        }
+        let expired: bool = entry.window_start_ms == 0u64 || now_ms < entry.window_start_ms || now_ms.saturating_sub(entry.window_start_ms) >= window_ms
+        let cur: SharedLimitEntry = if expired {
+            SharedLimitEntry { window_start_ms: now_ms, count: 0u64 }
+        } else {
+            entry
+        }
+        if cur.count >= max_requests {
+            let left_ms: u64 = window_ms.saturating_sub(now_ms.saturating_sub(cur.window_start_ms))
+            st.entries.insert(key.clone(), cur)
+            return RateLimitDecision { allowed: false, remaining: 0u64, retry_after_ms: if left_ms == 0u64 { 1u64 } else { left_ms } }
+        }
+        let next: SharedLimitEntry = SharedLimitEntry { window_start_ms: cur.window_start_ms, count: cur.count + 1u64 }
+        let rem: u64 = max_requests - next.count
+        st.entries.insert(key.clone(), next)
+        RateLimitDecision { allowed: true, remaining: rem, retry_after_ms: 0u64 }
+    })
+}
+
+/// Exports all bucket entries as deterministic JSON. Save or send this to another instance and
+/// apply it with `RateLimitBackend.merge`.
+pub fn RateLimitBackend.snapshot(backend: RateLimitBackend) -> str {
+    let records: Vec<SharedLimitRecord> = std.sync.Shared.with_mutex<RateLimitBackendState, Vec<SharedLimitRecord>>(backend.state, |mut st: RateLimitBackendState| -> Vec<SharedLimitRecord> {
+        let out: Vec<SharedLimitRecord> = []
+        for key in st.entries.keys_view() {
+            match st.entries.get_view(key) {
+                .Some(v) => out.push(SharedLimitRecord {
+                    key: key.clone(),
+                    window_start_ms: v.window_start_ms,
+                    count: v.count,
+                }),
+                .None => {},
+            }
+        }
+        if out.len() > 1u64 {
+            for i in 1u64..out.len() {
+                let cur: SharedLimitRecord = out[i].clone()
+                let j: u64 = i
+                while j > 0u64 && std.text.cmp(cur.key, out[j - 1u64].key) == Ordering.Less {
+                    out[j] = out[j - 1u64].clone()
+                    j -= 1u64
+                }
+                out[j] = cur
+            }
+        }
+        out
+    })
+    std.json.encode(SharedLimitSnapshot { entries: records })
+}
+
+/// Merges a snapshot from another instance into this backend. For each key, the newer window
+/// wins and within the same window the higher count wins. Returns the number of entries applied.
+pub fn RateLimitBackend.merge(backend: RateLimitBackend, snapshot_json: str) -> u64 {
+    let snap: SharedLimitSnapshot = match try std.json.decode<SharedLimitSnapshot>(snapshot_json.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return 0u64,
+    }
+    std.sync.Shared.with_mutex<RateLimitBackendState, u64>(backend.state, |mut st: RateLimitBackendState| -> u64 {
+        let applied: u64 = 0u64
+        for rec in snap.entries {
+            let existing: Option<SharedLimitEntry> = match st.entries.get_view(rec.key.clone()) {
+                .Some(v) => .Some(SharedLimitEntry { window_start_ms: v.window_start_ms, count: v.count }),
+                .None => .None,
+            }
+            let take: bool = match existing {
+                .None => true,
+                .Some(cur) => if rec.window_start_ms > cur.window_start_ms {
+                    true
+                } else if rec.window_start_ms == cur.window_start_ms {
+                    rec.count > cur.count
+                } else {
+                    false
+                },
+            }
+            if take {
+                st.entries.insert(rec.key.clone(), SharedLimitEntry { window_start_ms: rec.window_start_ms, count: rec.count })
+                applied += 1u64
+            }
+        }
+        applied
+    })
+}
+
+/// Removes all counters from the backend.
+pub fn RateLimitBackend.clear(backend: RateLimitBackend) {
+    std.sync.Shared.with_mutex<RateLimitBackendState, ()>(backend.state, |mut st: RateLimitBackendState| -> () {
+        st.entries.clear()
+    })
+}
+
+/// Attaches a shareable limiter backend to the engine for `Engine.rate_limit_shared`. Replacing
+/// an existing backend releases the old handle.
+pub fn Engine.set_rate_limit_backend(mut e: Engine, move backend: RateLimitBackend) {
+    let old: Option<RateLimitBackend> = std.sync.Shared.with_mutex<TelemetryState, Option<RateLimitBackend>>(e.telemetry, |mut st: TelemetryState| -> Option<RateLimitBackend> {
+        std.mem.replace(mut st.shared_limits, Option.Some(move backend))
+    })
+    match move old {
+        .Some(v) => RateLimitBackend.release(move v),
+        .None => {},
+    }
+}
+
+/// Adds a fixed-window limiter backed by the engine's shareable backend. Attach a backend with
+/// `Engine.set_rate_limit_backend` first; if none is attached the limiter fails open. The guard
+/// is registered like every other `Engine.rate_limit*` helper, so multiple shared limiter specs
+/// can be stacked.
+pub fn Engine.rate_limit_shared(mut e: Engine, max_requests: u64, window_secs: u64, key_source: str = "ip") {
+    rate_limit_register(mut e, "shared_window", max_requests, window_secs, key_source)
+}
+
+priv fn shared_rate_limit_check(c: Context, max_requests: u64, window_secs: u64, scope: str) -> (bool, u64) {
+    if max_requests == 0u64 { return (true, 0u64) }
+    let client: str = rate_limit_client_key(c, scope)
+    let bucket_key: str = "shared:$max_requests:$window_secs:$scope:$client"
+    let now_ms: u64 = c.now_unix_ms()
+    let decision: RateLimitDecision = std.sync.Shared.with_mutex<TelemetryState, RateLimitDecision>(c.telemetry, |mut st: TelemetryState| -> RateLimitDecision {
+        match st.shared_limits {
+            .Some(backend) => RateLimitBackend.check(backend, bucket_key.clone(), max_requests, window_secs, now_ms),
+            .None => RateLimitDecision { allowed: true, remaining: 0u64, retry_after_ms: 0u64 },
+        }
+    })
+    if decision.allowed {
+        (true, 0u64)
+    } else {
+        (false, decision.retry_after_ms.saturating_mul(1_000_000u64))
+    }
+}

@@ -1,0 +1,248 @@
+/// Reliability primitives for outbound calls and background work: retry policy backoff and a
+/// shared circuit breaker.
+///
+/// Handlers and middleware are synchronous and cannot declare host capabilities, so application
+/// code runs outbound requests in tick hooks, background jobs or worker code and records the
+/// outcome with these helpers.
+namespace vein
+
+/// Exponential retry policy for outbound requests or jobs. All delays are in milliseconds.
+@derive(std.Eq, std.Show, Copy)
+pub struct RetryPolicy {
+    /// Total attempts including the first call (default 3).
+    pub max_attempts: u64 = 3u64,
+    /// Delay after the first failed attempt, doubled for each later attempt.
+    pub base_delay_ms: u64 = 100u64,
+    /// Upper bound for a single delay, including jitter.
+    pub max_delay_ms: u64 = 2000u64,
+    /// Optional deterministic jitter range added to each delay (`0` disables jitter).
+    pub jitter_ms: u64 = 0u64,
+}
+
+/// Default retry policy: 3 attempts, 100 ms base delay, 2 s cap, no jitter.
+pub fn RetryPolicy.default() -> RetryPolicy {
+    RetryPolicy {}
+}
+
+/// Whether `status` is a retryable HTTP response status (`408`, `425`, `429`, `500`, `502`,
+/// `503`, `504`). Transport errors use `Option.None` with `should_retry` and are retryable.
+pub fn RetryPolicy.is_retryable_status(status: u16) -> bool {
+    status == 408u16 || status == 425u16 || status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+/// Whether another attempt should run after `attempt` attempts have already failed (1 means the
+/// first attempt failed). Pass `.None` for a transport/timeout error or `.Some(status)` for an
+/// HTTP response.
+pub fn RetryPolicy.should_retry(p: RetryPolicy, attempt: u64, status: Option<u16>) -> bool {
+    if attempt >= p.max_attempts { return false }
+    match status {
+        .Some(code) => RetryPolicy.is_retryable_status(code),
+        .None => true,
+    }
+}
+
+priv fn retry_mix(x: u64) -> u64 {
+    let v: u64 = x
+    v = v ^ (v >> 30u64)
+    v = v.saturating_mul(0xbf58_476d_1ce4_e5b9u64)
+    v = v ^ (v >> 27u64)
+    v = v.saturating_mul(0x94d0_49bb_1331_11ebu64)
+    v ^ (v >> 31u64)
+}
+
+/// Delay before the next attempt after `attempt` failed attempts (1-based). Uses exponential
+/// backoff `base_delay_ms * 2^(attempt-1)` capped at `max_delay_ms`; when `jitter_ms > 0`, adds
+/// deterministic jitter derived from `seed` and `attempt` without exceeding `max_delay_ms`.
+pub fn RetryPolicy.delay_ms(p: RetryPolicy, attempt: u64, seed: u64 = 0u64) -> u64 {
+    if attempt == 0u64 { return 0u64 }
+    let cap: u64 = p.max_delay_ms
+    let delay: u64 = if cap == 0u64 { 0u64 } else { p.base_delay_ms }
+    let steps: u64 = attempt - 1u64
+    let i: u64 = 0u64
+    while i < steps && delay < cap {
+        delay = delay.saturating_mul(2u64)
+        i += 1u64
+    }
+    let bounded: u64 = if cap > 0u64 && delay > cap { cap } else { delay }
+    if p.jitter_ms > 0u64 && cap > 0u64 {
+        let mixed: u64 = retry_mix(seed ^ attempt.saturating_mul(0x9e37_79b9_7f4a_7c15u64))
+        let jitter: u64 = mixed % (p.jitter_ms + 1u64)
+        let with_jitter: u64 = bounded.saturating_add(jitter)
+        if with_jitter > cap { cap } else { with_jitter }
+    } else {
+        bounded
+    }
+}
+
+/// State of a `CircuitBreaker`.
+@derive(std.Eq, std.Show, Copy)
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+/// Circuit-breaker thresholds. Thresholds are clamped to at least 1 at runtime.
+@derive(std.Eq, std.Show, Copy)
+pub struct CircuitBreakerConfig {
+    /// Consecutive failures in `Closed` state before opening.
+    pub failure_threshold: u64 = 5u64,
+    /// Successful probes in `HalfOpen` state needed to close again.
+    pub success_threshold: u64 = 2u64,
+    /// How long the circuit stays open before allowing a probe.
+    pub open_ms: u64 = 30_000u64,
+    /// Maximum concurrent probe calls allowed in `HalfOpen` state.
+    pub half_open_max_calls: u64 = 1u64,
+}
+
+priv struct CircuitBreakerState {
+    config: CircuitBreakerConfig,
+    state: CircuitState,
+    failures: u64,
+    successes: u64,
+    opened_at_ms: u64,
+    half_open_in_flight: u64,
+}
+
+/// Thread-safe shared circuit breaker handle. Create with `CircuitBreaker.new`, clone handles
+/// with `CircuitBreaker.share`, and release each handle with `CircuitBreaker.release`.
+pub struct CircuitBreaker {
+    priv state: std.sync.Shared<std.sync.Mutex<CircuitBreakerState>>,
+}
+
+/// Creates a closed circuit breaker with `config`.
+pub fn CircuitBreaker.new(config: CircuitBreakerConfig) -> CircuitBreaker {
+    CircuitBreaker {
+        state: std.sync.Shared.new_mutex<CircuitBreakerState>(CircuitBreakerState {
+            config,
+            state: .Closed,
+            failures: 0u64,
+            successes: 0u64,
+            opened_at_ms: 0u64,
+            half_open_in_flight: 0u64,
+        }),
+    }
+}
+
+/// Shares the circuit breaker state in another handle.
+pub fn CircuitBreaker.share(cb: CircuitBreaker) -> CircuitBreaker {
+    CircuitBreaker { state: std.sync.Shared.share<std.sync.Mutex<CircuitBreakerState>>(cb.state) }
+}
+
+/// Releases one shared handle.
+pub fn CircuitBreaker.release(move cb: CircuitBreaker) {
+    let CircuitBreaker { state } = move cb
+    std.sync.Shared.release_mutex<CircuitBreakerState>(move state)
+}
+
+/// Attempts to admit one call at `now_ms` (Unix milliseconds). Opens into `HalfOpen` after the
+/// configured cooldown and limits concurrent probes.
+pub fn CircuitBreaker.allow(cb: CircuitBreaker, now_ms: u64) -> bool {
+    std.sync.Shared.with_mutex<CircuitBreakerState, bool>(cb.state, |mut st: CircuitBreakerState| -> bool {
+        match st.state {
+            .Closed => true,
+            .Open => {
+                let open_ms: u64 = st.config.open_ms
+                if open_ms == 0u64 || now_ms.saturating_sub(st.opened_at_ms) >= open_ms {
+                    st.state = .HalfOpen
+                    st.successes = 0u64
+                    let max_probes: u64 = if st.config.half_open_max_calls == 0u64 { 1u64 } else { st.config.half_open_max_calls }
+                    st.half_open_in_flight = 1u64
+                    let _ = max_probes
+                    true
+                } else {
+                    false
+                }
+            },
+            .HalfOpen => {
+                let max_probes: u64 = if st.config.half_open_max_calls == 0u64 { 1u64 } else { st.config.half_open_max_calls }
+                if st.half_open_in_flight < max_probes {
+                    st.half_open_in_flight += 1u64
+                    true
+                } else {
+                    false
+                }
+            },
+        }
+    })
+}
+
+/// Records a successful admitted call and closes the circuit after enough `HalfOpen` probes.
+pub fn CircuitBreaker.record_success(cb: CircuitBreaker) {
+    std.sync.Shared.with_mutex<CircuitBreakerState, ()>(cb.state, |mut st: CircuitBreakerState| -> () {
+        match st.state {
+            .Closed => { st.failures = 0u64 },
+            .HalfOpen => {
+                if st.half_open_in_flight > 0u64 { st.half_open_in_flight -= 1u64 }
+                st.successes += 1u64
+                let need: u64 = if st.config.success_threshold == 0u64 { 1u64 } else { st.config.success_threshold }
+                if st.successes >= need {
+                    st.state = .Closed
+                    st.failures = 0u64
+                    st.successes = 0u64
+                    st.half_open_in_flight = 0u64
+                }
+            },
+            .Open => {},
+        }
+    })
+}
+
+/// Records a failed admitted call. Opens immediately from `HalfOpen` or after
+/// `failure_threshold` consecutive failures from `Closed`.
+pub fn CircuitBreaker.record_failure(cb: CircuitBreaker, now_ms: u64) {
+    std.sync.Shared.with_mutex<CircuitBreakerState, ()>(cb.state, |mut st: CircuitBreakerState| -> () {
+        match st.state {
+            .Closed => {
+                st.failures += 1u64
+                let threshold: u64 = if st.config.failure_threshold == 0u64 { 1u64 } else { st.config.failure_threshold }
+                if st.failures >= threshold {
+                    st.state = .Open
+                    st.opened_at_ms = now_ms
+                    st.failures = 0u64
+                    st.successes = 0u64
+                    st.half_open_in_flight = 0u64
+                }
+            },
+            .HalfOpen => {
+                st.state = .Open
+                st.opened_at_ms = now_ms
+                st.failures = 0u64
+                st.successes = 0u64
+                st.half_open_in_flight = 0u64
+            },
+            .Open => {},
+        }
+    })
+}
+
+/// Current circuit state (`Closed`, `Open` or `HalfOpen`). Call `allow` to apply cooldown
+/// transitions first if needed.
+pub fn CircuitBreaker.current_state(cb: CircuitBreaker) -> CircuitState {
+    std.sync.Shared.with_mutex<CircuitBreakerState, CircuitState>(cb.state, |mut st: CircuitBreakerState| -> CircuitState {
+        st.state
+    })
+}
+
+/// Milliseconds until the open circuit will admit a probe, or `0` when not open.
+pub fn CircuitBreaker.open_remaining_ms(cb: CircuitBreaker, now_ms: u64) -> u64 {
+    std.sync.Shared.with_mutex<CircuitBreakerState, u64>(cb.state, |mut st: CircuitBreakerState| -> u64 {
+        if st.state is .Open {
+            let elapsed: u64 = now_ms.saturating_sub(st.opened_at_ms)
+            if elapsed >= st.config.open_ms { 0u64 } else { st.config.open_ms - elapsed }
+        } else {
+            0u64
+        }
+    })
+}
+
+/// Resets the breaker to `Closed` with cleared counters.
+pub fn CircuitBreaker.reset(cb: CircuitBreaker) {
+    std.sync.Shared.with_mutex<CircuitBreakerState, ()>(cb.state, |mut st: CircuitBreakerState| -> () {
+        st.state = .Closed
+        st.failures = 0u64
+        st.successes = 0u64
+        st.opened_at_ms = 0u64
+        st.half_open_in_flight = 0u64
+    })
+}
