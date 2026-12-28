@@ -135,17 +135,58 @@ fn routes() -> vein.Engine {
 
 ## What is inside
 
-| Area | What you get |
-|---|---|
-| **Routing** | Methods, `:params`, `*wildcards`, typed and regex constraints (`:id<u64>`, `:slug<re:[a-z0-9-]+>`), groups, host scoping, named routes with `url` / `url_with` builders, route metadata, `mount` and automatic `OPTIONS` responses. |
-| **Binding and validation** | JSON, query, form, multipart, uri, header, XML, YAML, TOML, MessagePack, BSON, protobuf, plain text and NDJSON. Rich `@derive(vein.Form)` mapping for forms and files (`rename_all`, `collection_format`, `strict`, `trim` / `lowercase` / `uppercase`, validated form binding), and `@derive(vein.Validate)` rules with text checks, Zod-style string formats (UUID/GUID, IP/CIDR, MAC, ISO date/time with precision, IBAN, credit card, JWT, hashes, base64, emoji, Nano ID, CUID/CUID2, ULID, XID, KSUID, ISO durations, currency codes and more), integer and fractional bounds, numeric sign/step rules, unique collections, field comparisons, nested structs, custom `FieldRule` types, custom messages, opt-in error metadata (`code`, `expected`, `rule`), localized message catalogs (`en`, `fr`, `es`, `de`) and JSON Schema export. |
-| **Extractors** | `FromRequestParts` and `FromRequest` traits, built-in `Json`, `JsonLines`, `Query`, `FormBody`, `Uri`, `Headers`, `MappedForm`, `Validated`, `ValidatedForm`, `BearerToken`, `BasicCredentials`, typed header guards, `Option`, `Either`, tuple and `WithRejection` composition, metadata guards (`MatchedPath`, `OriginalUri`, `RawQuery`, `RawForm`, `NestedPath`) and `CookieJar`. Typed `Rejection`s and `Accept` / language / charset negotiation. |
-| **Responses** | JSON (pretty, ASCII, secure, JSONP), text, HTML, raw data, XML/YAML/TOML/CSV/MessagePack/protobuf/BSON renderers, NDJSON, redirects, files and attachments. Signed, encrypted and key-ring cookies, flash messages, server-side sessions, and templates with layouts, partials, filters (built-in plus `date` and custom `e.template_filter` functions), `with` scopes, local macros, loops, conditionals and disk reload. |
-| **State and lifecycle** | Shared JSON store, typed `Engine.manage` / `Context.managed` values, typed request extensions, `on_startup` / `on_shutdown` hooks, named fairings (`on_request`, `on_response`, `on_catcher`), startup sentinels, config files (TOML, JSON, YAML, XML, `.env`/`.properties`, with profiles and dot-key flattening), `VEIN_*` environment overlays, `Engine.env_var`, plus status and default error catchers. |
-| **Middleware** | CLI flowline access logs (colored status and method, route, latency, size, request id) and structured JSON logs (sampling and field redaction), Basic and multi-account auth, API keys, JWT, CORS, gzip / deflate / zstd response compression, request decompression, body limits, timeouts, keyed and fixed/sliding-window rate limits, CSRF, trusted proxies and real IP, request IDs, secure header policy (HSTS, CSP with `{nonce}`, Permissions-Policy, COOP/COEP/CORP), flash messages, ETag, Last-Modified and Cache-Control policies, response cache, host allowlist, maintenance mode, Prometheus metrics and OpenTelemetry tracing. Write your own as a plain `fn(mut Context)`. |
-| **Serving and transports** | Graceful drain through `Shutdown`, signals and tick hooks, with `ServerConfig` for connection limits and timeouts. Multi-threaded Exchange serving (`run_exchange_threads*` / `run_exchange_workers_threads*`): shard reactors over one shared listener with shared store, cron, shutdown and WebSocket Hub, plus `vein.SseHubThreaded` for cross-shard SSE. Worker routes offloaded to OS worker threads via `Engine.*_worker` and `run_exchange_workers*` with an application `http.WorkerHandler` (`WorkerPoolConfig`, bounded `503` + `Retry-After` overload). TLS 1.3 over HTTP/1.1 (`run_tls*`), Unix sockets (`run_unix*`), cleartext HTTP/2 (`run_h2`) and TLS ALPN `h2` (`run_h2_tls`), multi-listener serving with `Engine.share`, OpenAPI 3 export from route metadata (tags, security schemes, query/header parameters, request/response schemas, servers), plus reverse proxy piping. |
-| **Streaming** | Chunked responses, lazily produced streams (`stream_from` / `route_stream`), SSE with publish/subscribe, replay and heartbeats, and RFC 6455 WebSockets with permessage-deflate. |
-| **Testing** | In-memory `vein.get` / `post_json` / `request` calls run through the real router and pipeline. Exchange helpers (`xget`, `xrequest`) cover streaming routes, and the live testkit (`live_serve*`) spins up loopback servers with HTTP, binary/multipart requests, cookie-jar redirect clients, SSE and WebSocket clients. |
+<p align="center">
+  <img src="assets/readme/whats-inside.svg" alt="Vein request pipeline: routing, middleware, binding and validation, handler and context, with shared store, background work, transports and testing" width="100%">
+</p>
+
+One namespace, one dependency, and a direct request path. The main pieces:
+
+<table>
+  <tr>
+    <td width="33%" valign="top" align="center">
+      <img src="assets/readme/icon-routing.svg" width="56" alt="">
+      <h3>Routing and binding</h3>
+      <p>Typed params, wildcards, groups, hosts and mounts. JSON, query, form, multipart, XML, YAML, TOML, MessagePack, BSON and protobuf input through extractors.</p>
+      <p><a href="docs/guides/routing.md">Routing</a> · <a href="docs/guides/binding.md">Binding</a> · <a href="docs/guides/extractors.md">Extractors</a></p>
+    </td>
+    <td width="33%" valign="top" align="center">
+      <img src="assets/readme/icon-binding.svg" width="56" alt="">
+      <h3>Validation and auth</h3>
+      <p>Derive validation with localized messages and JSON Schema export, JWT, API keys and Basic auth, CSRF, signed and encrypted cookies, and server-side sessions.</p>
+      <p><a href="docs/guides/binding.md">Validation</a> · <a href="docs/guides/cookies-and-sessions.md">Cookies and sessions</a></p>
+    </td>
+    <td width="33%" valign="top" align="center">
+      <img src="assets/readme/icon-middleware.svg" width="56" alt="">
+      <h3>Middleware that ships</h3>
+      <p>Structured logs, CORS, compression, body limits, rate limits, caching, ETags, metrics, OpenTelemetry tracing, secure headers and maintenance mode.</p>
+      <p><a href="docs/guides/middleware.md">Middleware</a> · <a href="docs/guides/context.md">State and helpers</a></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top" align="center">
+      <img src="assets/readme/icon-realtime.svg" width="56" alt="">
+      <h3>Streaming and realtime</h3>
+      <p>Chunked and lazy streams, SSE with replay and heartbeats, RFC 6455 WebSockets with permessage-deflate, rooms, topics, presence and cross-process federation.</p>
+      <p><a href="docs/guides/streaming.md">Streaming and SSE</a> · <a href="docs/guides/websocket-engine.md">WebSocket engine</a></p>
+    </td>
+    <td width="33%" valign="top" align="center">
+      <img src="assets/readme/icon-serving.svg" width="56" alt="">
+      <h3>Serving and transports</h3>
+      <p>Multi-threaded shards and worker routes, graceful drain, cron and job queues, TLS 1.3, HTTP/2, Unix sockets, OpenAPI export and a built-in API reference page.</p>
+      <p><a href="docs/guides/serving.md">Serving</a> · <a href="docs/guides/api-reference.md">API reference</a></p>
+    </td>
+    <td width="33%" valign="top" align="center">
+      <img src="assets/readme/icon-testing.svg" width="56" alt="">
+      <h3>Testing and tooling</h3>
+      <p>In-memory request helpers, a live loopback testkit with HTTP, SSE and WebSocket clients, runnable examples, an LLM guide and an installable agent skill.</p>
+      <p><a href="docs/guides/testing.md">Testing</a> · <a href="examples/README.md">Examples</a> · <a href="docs/reference/llm-guide.md">LLM guide</a></p>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <a href="docs/reference/features.md"><strong>Full feature checklist</strong></a>
+</p>
 
 ## Documentation
 
@@ -154,6 +195,7 @@ Full guides live in [`docs/`](docs/README.md):
 | Guide | What it covers |
 |---|---|
 | [Getting started](docs/getting-started.md) | Project layout, dependency setup, first server |
+| [Feature overview](docs/reference/features.md) | Full capability checklist, moved from this README |
 | [Routing](docs/guides/routing.md) | Methods, params, constraints, groups, hosts, named routes, mounting |
 | [Context, state and binding basics](docs/guides/context.md) | Request accessors, response helpers, middleware flow, shared and typed state |
 | [Request binding](docs/guides/binding.md) | Content-type binding, `@derive(vein.Form)`, validation |

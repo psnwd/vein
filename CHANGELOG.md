@@ -99,10 +99,33 @@ version heading before tagging a release.
   embedded into `server/api_docs_assets.blood` by `tools/embed_assets.blood`; the reusable
   `Engine.embedded_asset` (`EmbeddedAsset`) serves in-memory static assets with content type,
   cache policy and security headers.
+- **Atomic store update and idempotency claims**: `Context.store_update<T>(key, move fallback, change)`
+  runs a JSON read-modify-write under one store lock for lost-update-free handlers. Idempotency
+  keys gain `Context.idempotency_claim(key, ttl_secs, pending_secs) -> IdemClaim` (`Fresh`,
+  `Replayed`, `InFlight`), pending markers with a 300-second default lifetime, per-claim owner
+  tokens, `Context.idempotency_release(key)`, and first-saved-response protection in
+  `idempotency_save`. `idempotency_replay` remains for compatibility but is documented as
+  unsafe for concurrent duplicates.
 
 ### Changed
 
 - Updated Blood dependencies and toolchain to 0.0.25.
+- **README and docs**: the main README now shows a visual request-pipeline overview and a short
+  feature card grid; the detailed capability checklist moved to `docs/reference/features.md`.
+
+### Fixed
+
+- **CSRF token generation** now increments its counter atomically with `Context.store_incr_u64`,
+  so concurrent safe requests cannot generate the same token.
+- **Sessions example** now uses 48-hex-character random session IDs from the engine generator
+  seeded from the OS random source in `main`, removing the concurrent-login duplicate ID race and
+  making the example cookie unguessable.
+- **Idempotency claims** now carry an owner token: a late `idempotency_release` cannot free a newer
+  request's claim, and a late `idempotency_save` cannot overwrite a response that was already saved.
+- **Todo and uploads examples** now use atomic store updates (and a monotonic todo ID counter) so
+  concurrent requests under multi-threaded serving do not lose entries or duplicate IDs. Parallel
+  tests cover one keyed handler running once across eight shards, unique todo IDs with no missing
+  items, and complete upload listings.
 
 ## [0.1.100] - 2026-12-27
 

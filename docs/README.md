@@ -76,11 +76,13 @@ find things in the source. The short versions are:
 
 ### Reference
 
-16. [Examples](reference/examples.md): the runnable programs in [`examples/`](../examples/README.md) and
+16. [Feature overview](reference/features.md): the full capability checklist, moved out of the main
+    README so the front page stays a short visual tour.
+17. [Examples](reference/examples.md): the runnable programs in [`examples/`](../examples/README.md) and
     the micro-benchmarks in `bench/`.
-17. [Brand and logo](reference/brand.md): master SVGs and PNGs, palette, clear space, favicons and app
+18. [Brand and logo](reference/brand.md): master SVGs and PNGs, palette, clear space, favicons and app
     icons.
-18. [LLM guide](reference/llm-guide.md): practical guide for AI assistants, with recipes, gotchas and a
+19. [LLM guide](reference/llm-guide.md): practical guide for AI assistants, with recipes, gotchas and a
     source file map.
 
 ## Runnable examples

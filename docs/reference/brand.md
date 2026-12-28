@@ -72,6 +72,8 @@ Audited with the logo-design skill's `svg_audit.py`:
 ## Where it is used
 
 - Repository README header (light/dark `<picture>` via `assets/brand/vein-logo-horizontal-*.svg`).
+- Repository README feature overview (`assets/readme/whats-inside.svg` and the six
+  `assets/readme/icon-*.svg` category tiles, using the same dark tile and red accent).
 - Docs index and this guide.
 - Website `blood-vein-website`: hero/footer logo (`public/vein-logo.png` / `.webp`),
   docs logos (`docs/logo/dark.png`, `light.png`), mark (`public/vein-mark.png`), favicon,

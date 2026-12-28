@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img" aria-label="Streaming and realtime">
+  <rect width="96" height="96" rx="22" fill="#0C0C10"/>
+  <rect x="1" y="1" width="94" height="94" rx="21" fill="none" stroke="#25252f" stroke-width="2"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M20 64c8-24 20-36 36-36" stroke="#FCFCFE" stroke-width="3.4"/>
+    <path d="M20 78c15-32 34-48 58-48" stroke="#8a8a97" stroke-width="3"/>
+    <path d="M44 64c8-10 17-16 28-18" stroke="#F6152B" stroke-width="3.6"/>
+    <circle cx="44" cy="64" r="5.5" fill="#F6152B" stroke="none"/>
+    <circle cx="76" cy="48" r="4.5" fill="#FCFCFE" stroke="none"/>
+    <circle cx="78" cy="30" r="3.5" fill="#FCFCFE" stroke="none"/>
+  </g>
+</svg>
