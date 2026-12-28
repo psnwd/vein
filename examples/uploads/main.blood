@@ -69,9 +69,10 @@ pub fn upload_file(mut c: vein.Context) {
     let dest: str = "${upload_dir(c)}/$name"
     c.save_uploaded_file(move file, dest)
     let meta: Uploaded = Uploaded { name, size, content_type }
-    let list: UploadList = c.store_get_or("uploads", move UploadList { items: [] })
-    list.items.push(meta.clone())
-    c.store_set("uploads", list)
+    let item: Uploaded = meta.clone()
+    let _ = c.store_update("uploads", move UploadList { items: [] }, |mut list: UploadList| -> () {
+        list.items.push(item.clone())
+    })
     c.json(201u16, meta)
 }
 

@@ -1,0 +1,148 @@
+namespace vein.tests
+
+// Multi-threaded store and idempotency checks: concurrent requests with one Idempotency-Key run
+// the handler exactly once across eight shards.
+
+pub fn cc_idem_work(mut c: vein.Context) {
+    let key_opt: Option<str> = c.idempotency_key()
+    if key_opt is .Some(k) {
+        let claim: vein.IdemClaim = c.idempotency_claim(k, 3600u64, 30u64)
+        if claim is .Replayed { return }
+        if claim is .InFlight { return }
+    }
+    // Widen the race window so parallel requests actually overlap inside the handler.
+    let started: u64 = std.perf.now_ns()
+    while std.perf.now_ns() - started < 2_000_000u64 {
+    }
+    let n: u64 = c.store_incr_u64("cc.idem.runs", 1u64)
+    let body: str = ""
+    body.push("{\"runs\":")
+    body.push_u64(n)
+    body.push("}")
+    if key_opt is .Some(k) {
+        c.idempotency_save(k, 201u16, body.clone())
+    }
+    c.json_text(201u16, body)
+}
+
+pub fn cc_idem_runs(mut c: vein.Context) {
+    let n: u64 = c.store_get<u64>("cc.idem.runs") ?? 0u64
+    let body: str = ""
+    body.push_u64(n)
+    c.string(200u16, body)
+}
+
+priv fn cc_ephemeral_port() -> Option<u16> needs { std.sys.Net } {
+    let listener_opt: Option<std.os.Fd> = try {
+        .Some(http.listen_on(http.LOOPBACK, 0u16)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(listener) = listener_opt else { return Option.None }
+    let port_opt: Option<u16> = try {
+        .Some(std.sys.Net.local_port(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    std.sys.Net.close_quiet(move listener)
+    port_opt
+}
+
+priv fn cc_idem_worker(port: u16, go_ns: u64, key: str) -> u16 needs { std.sys.Net, std.tasks.Tasks } {
+    while std.perf.now_ns() < go_ns {
+        let _ = try std.tasks.sleep(std.time.millis(1i64))
+    }
+    let srv: vein.LiveServer = vein.LiveServer { port }
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("Idempotency-Key", key.clone()),
+    ]
+    let r = vein.live_request(srv, "POST", "/idem-claim", headers, "{}")
+    if r.error is .Some(_) { return 0u16 }
+    r.status
+}
+
+priv fn cc_idem_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let srv: vein.LiveServer = vein.LiveServer { port }
+    let ok: bool = false
+    for _ in 0..500u64 {
+        let r = vein.live_get(srv, "/runs")
+        if r.is(200u16) {
+            ok = true
+            break
+        }
+        let _ = try std.tasks.sleep(std.time.millis(2i64))
+    }
+    if ok {
+        for round in 0..6u64 {
+            let key: str = "cc-idem-key-$round"
+            let go_ns: u64 = std.perf.now_ns() + 100_000_000u64
+            let batch_ok: bool = scope {
+                let tasks: Vec<std.tasks.Task<u16, std.tasks.NoError>> = []
+                for i in 0..24u64 {
+                    let _ = i
+                    let t: std.tasks.Task<u16, std.tasks.NoError> = fork { cc_idem_worker(port, go_ns, key.clone()) }
+                    tasks.push(t)
+                }
+                let all_ok: bool = true
+                let fresh_count: u64 = 0u64
+                for t in move tasks {
+                    let status: u16 = t.join_ok()
+                    if status == 201u16 {
+                        fresh_count += 1u64
+                    } else if status != 409u16 {
+                        all_ok = false
+                    }
+                }
+                if fresh_count == 0u64 { all_ok = false }
+                all_ok
+            }
+            if !batch_ok { ok = false }
+            let runs_r = vein.live_get(srv, "/runs")
+            let expected: str = ""
+            expected.push_u64(round + 1u64)
+            if !runs_r.is(200u16) || runs_r.text() != expected { ok = false }
+        }
+    }
+    stop_flag.store(1u64, std.sync.Ordering.Release)
+    ok
+}
+
+@timeout(ms: 20000)
+test "mt: idempotency claim runs a keyed handler once under parallel requests across eight shards" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+        let port_opt: Option<u16> = cc_ephemeral_port()
+        let .Some(port) = port_opt else { assert false; return }
+        let port_text: str = ""
+        port_text.push_u64(port.to_u64())
+        let addr: str = "127.0.0.1:$port_text"
+        let stop_flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let client_ok: bool = scope {
+            let cli = fork { cc_idem_client(port, stop_flag) }
+            let served: Result<(), vein.Error> = try vein.run_exchange_threads_with(
+                |mut e: vein.Engine| -> () {
+                    e.post("/idem-claim", cc_idem_work)
+                    e.get("/runs", cc_idem_runs)
+                    e.set_server_config(vein.ServerConfig { drain_ms: 500u64 })
+                },
+                addr,
+                8u64,
+                |_ms: u64, _jobs: vein.JobQueue| -> http.TickAction {
+                    if std.sync.Atomic.load(stop_flag, std.sync.Ordering.Acquire) != 0u64 {
+                        http.TickAction.Stop
+                    } else {
+                        http.TickAction.Continue
+                    }
+                },
+            )
+            let cok: bool = cli.join_ok()
+            match served {
+                .Ok(_) => {},
+                .Err(err) => { std.sys.Stdio.write_out("serve err ${std.text.show(err)}\n") ?? () },
+            }
+            cok
+        }
+        let _ = std.sync.Atomic.into_inner<u64>(move stop_flag)
+        assert client_ok
+    }
+}

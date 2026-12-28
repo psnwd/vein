@@ -160,6 +160,50 @@ pub fn fx_idem(mut c: vein.Context) {
     c.json_text(201u16, body)
 }
 
+pub fn fx_idem_claim(mut c: vein.Context) {
+    let key_opt: Option<str> = c.idempotency_key()
+    if key_opt is .Some(k) {
+        let pending_text: str = c.query_or("pending", "30")
+        let pending_secs: u64 = try {
+            std.num.parse_u64(pending_text.trim())?
+        } catch {
+            std.Malformed { .. } => 30u64,
+            std.Overflow { .. } => 30u64,
+        }
+        let claim: vein.IdemClaim = c.idempotency_claim(k, 3600u64, pending_secs)
+        if claim is .Replayed { return }
+        if claim is .InFlight { return }
+    }
+    let n: u64 = c.store_incr_u64("fx.idem.claim.count", 1u64)
+    let body: str = ""
+    body.push("{\"n\":")
+    body.push_u64(n)
+    body.push("}")
+    if key_opt is .Some(k) {
+        if c.query_or("fail", "") == "1" {
+            c.idempotency_release(k)
+            c.json_text(500u16, "{\"error\":\"failed\"}")
+            return
+        }
+        if c.query_or("hold", "") == "1" {
+            c.json_text(202u16, body)
+            return
+        }
+        if c.query_or("unknown", "") == "1" {
+            c.json_text(504u16, "{\"error\":\"gateway timeout\"}")
+            return
+        }
+        c.idempotency_save(k, 201u16, body.clone())
+    }
+    c.json_text(201u16, body)
+}
+
+pub fn fx_idem_seed_old(mut c: vein.Context) {
+    // Seed a pending marker whose expiry (Unix second 1) is far in the past.
+    c.store_set_raw("v.idem.pending.seed-old", "1")
+    c.string(200u16, "seeded")
+}
+
 pub fn fx_tmpl_conflict(mut c: vein.Context) {
     let data: vein.TemplateData = vein.TemplateData.new()
     data.text("title", "conflict")
@@ -390,6 +434,8 @@ test "production fixes: ETag, If-Match, idempotency and json_text helpers" {
     e.get("/doc", fx_doc_get)
     e.patch("/doc", fx_doc_patch)
     e.post("/idem", fx_idem)
+    e.post("/idem-claim", fx_idem_claim)
+    e.post("/idem-seed-old", fx_idem_seed_old)
     provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
         let plain = vein.get("/doc")
         assert plain.status == 200
@@ -422,6 +468,46 @@ test "production fixes: ETag, If-Match, idempotency and json_text helpers" {
         assert c.text() == "{\"n\":2}"
         let d = vein.request("POST", "/idem", body: "{}")
         assert d.text() == "{\"n\":3}"
+
+        // atomic claim: fresh runs and saves, replays return the saved response, held claims
+        // answer 409 to a concurrent duplicate, release frees a failed no-op, unknown outcomes
+        // stay held, and pending markers expire.
+        let f1 = vein.request("POST", "/idem-claim", headers: "Idempotency-Key: claim-1", body: "{}")
+        assert f1.status == 201
+        assert f1.text() == "{\"n\":1}"
+        assert f1.header("Idempotent-Replayed") is .None
+        let f2 = vein.request("POST", "/idem-claim", headers: "Idempotency-Key: claim-1", body: "{}")
+        assert f2.status == 201
+        assert f2.text() == "{\"n\":1}"
+        assert f2.header("Idempotent-Replayed") == .Some("true")
+
+        let held = vein.request("POST", "/idem-claim?hold=1", headers: "Idempotency-Key: claim-hold", body: "{}")
+        assert held.status == 202
+        assert held.text() == "{\"n\":2}"
+        let in_flight = vein.request("POST", "/idem-claim", headers: "Idempotency-Key: claim-hold", body: "{}")
+        assert in_flight.status == 409
+        assert in_flight.text() == "{\"error\":\"idempotency key in progress\"}"
+        assert in_flight.header("Retry-After") is .Some(_)
+
+        let failed = vein.request("POST", "/idem-claim?fail=1", headers: "Idempotency-Key: claim-fail", body: "{}")
+        assert failed.status == 500
+        let retried = vein.request("POST", "/idem-claim", headers: "Idempotency-Key: claim-fail", body: "{}")
+        assert retried.status == 201
+        assert retried.text() == "{\"n\":4}"
+        assert retried.header("Idempotent-Replayed") is .None
+
+        let unknown = vein.request("POST", "/idem-claim?unknown=1", headers: "Idempotency-Key: claim-unknown", body: "{}")
+        assert unknown.status == 504
+        let unknown_retry = vein.request("POST", "/idem-claim", headers: "Idempotency-Key: claim-unknown", body: "{}")
+        assert unknown_retry.status == 409
+        assert unknown_retry.text() == "{\"error\":\"idempotency key in progress\"}"
+
+        let seeded = vein.post_json("/idem-seed-old", "{}")
+        assert seeded.status == 200
+        let after_expiry = vein.request("POST", "/idem-claim", headers: "Idempotency-Key: seed-old", body: "{}")
+        assert after_expiry.status == 201
+        assert after_expiry.text() == "{\"n\":6}"
+        assert after_expiry.header("Idempotent-Replayed") is .None
     }
 }
 

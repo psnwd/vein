@@ -38,8 +38,12 @@ pub struct ErrorBody {
     pub error: str,
 }
 
+fn empty_list() -> TodoList {
+    TodoList { items: [] }
+}
+
 fn load(c: vein.Context) -> TodoList {
-    c.store_get_or("todos", move TodoList { items: [] })
+    c.store_get_or("todos", move empty_list())
 }
 
 fn parse_id(text: str) -> Option<u64> {
@@ -53,7 +57,8 @@ fn parse_id(text: str) -> Option<u64> {
 }
 
 pub fn list_todos(mut c: vein.Context) {
-    c.json(200u16, load(c))
+    let todos: TodoList = load(c)
+    c.json(200u16, todos)
 }
 
 pub fn create_todo(mut c: vein.Context) {
@@ -63,10 +68,14 @@ pub fn create_todo(mut c: vein.Context) {
         c.abort_with_json(422u16, ErrorBody { error: "title is required" })
         return
     }
-    let todos: TodoList = load(c)
-    let todo: Todo = Todo { id: todos.items.len() + 1u64, title, done: false }
-    todos.items.push(todo.clone())
-    c.store_set("todos", todos)
+    // IDs come from an atomic counter so deletes never reuse them; the list append itself is an
+    // atomic read-update-write, so concurrent creates cannot lose each other.
+    let id: u64 = c.store_incr_u64("todo_seq", 1u64)
+    let todo: Todo = Todo { id, title, done: false }
+    let item: Todo = todo.clone()
+    let _ = c.store_update("todos", move empty_list(), |mut todos: TodoList| -> () {
+        todos.items.push(item.clone())
+    })
     c.json(201u16, todo)
 }
 
@@ -91,22 +100,30 @@ pub fn update_todo(mut c: vein.Context) {
         return
     }
     let .Some(update) = c.bind_json<TodoUpdate>() else { return }
-    let todos: TodoList = load(c)
-    for item in mut todos.items {
-        if item.id == id {
-            if update.title is .Some(title) {
-                if title.trim().len() == 0u64 {
-                    c.abort_with_json(422u16, ErrorBody { error: "title must not be empty" })
-                    return
+    let title_opt: Option<str> = update.title
+    let done_opt: Option<bool> = update.done
+    if title_opt is .Some(title) {
+        if title.trim().len() == 0u64 {
+            c.abort_with_json(422u16, ErrorBody { error: "title must not be empty" })
+            return
+        }
+    }
+    let todos: TodoList = c.store_update("todos", move empty_list(), |mut todos: TodoList| -> () {
+        for item in mut todos.items {
+            if item.id == id {
+                if title_opt is .Some(title) {
+                    item.title = title.trim().clone()
                 }
-                item.title = title.trim().clone()
+                if done_opt is .Some(done) {
+                    item.done = done
+                }
+                return
             }
-            if update.done is .Some(done) {
-                item.done = done
-            }
-            let updated: Todo = item.clone()
-            c.store_set("todos", todos)
-            c.json(200u16, updated)
+        }
+    })
+    for item in todos.items {
+        if item.id == id {
+            c.json(200u16, item.clone())
             return
         }
     }
@@ -118,21 +135,22 @@ pub fn delete_todo(mut c: vein.Context) {
         c.abort_with_json(400u16, ErrorBody { error: "invalid id" })
         return
     }
-    let todos: TodoList = load(c)
-    let kept: Vec<Todo> = []
-    let removed: bool = false
-    for item in todos.items {
-        if item.id == id {
-            removed = true
-        } else {
-            kept.push(item.clone())
+    let removed: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    let _ = c.store_update("todos", move empty_list(), |mut todos: TodoList| -> () {
+        let kept: Vec<Todo> = []
+        for item in todos.items {
+            if item.id == id {
+                removed.set(true)
+            } else {
+                kept.push(item.clone())
+            }
         }
-    }
-    if !removed {
+        todos.items = move kept
+    })
+    if !removed.get() {
         c.abort_with_json(404u16, ErrorBody { error: "todo not found" })
         return
     }
-    c.store_set("todos", TodoList { items: move kept })
     c.no_content()
 }
 
@@ -158,4 +176,3 @@ pub fn main() -> u8 {
         }
     }
 }
-

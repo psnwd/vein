@@ -109,7 +109,10 @@ them outside the lock, so batch lookups in list/filter/export handlers cause muc
 contention across multi-threaded shards; `store_get_many_raw` returns the stored text without
 decoding. For concurrent shard-safe counters and id lists use the atomic helpers
 `c.store_incr_u64(key, delta)` and `c.store_push_u64(key, value)` (read-modify-write under one
-store lock). `c.store_set_raw(key, text)` / `c.store_get_raw(key)` store opaque text without
+store lock). For general JSON values use `c.store_update(key, move fallback, change)`: it reads,
+runs `change(mut value)` and writes back under one store lock, returning the updated value. Keep
+the callback quick and do not call other `Context` store helpers from it (the store mutex is not
+reentrant). `c.store_set_raw(key, text)` / `c.store_get_raw(key)` store opaque text without
 JSON encoding/decoding, and `e.manage_raw(key, text)` seeds raw slots at setup time.
 `c.write_store_prefixed(key, prefix, code, content_type)` serves the text after `prefix` straight
 from a store slot (one copy, no intermediate owned string) for versioned cached bodies;
@@ -125,10 +128,12 @@ pub struct TodoList { pub items: Vec<Todo> }
 
 fn create_todo(mut c: vein.Context) {
     let .Some(input) = c.bind_json<NewTodo>() else { return }   // 400 + abort on bad JSON
-    let todos: TodoList = c.store_get_or("todos", move TodoList { items: [] })
-    let todo: Todo = Todo { id: todos.items.len() + 1u64, title: input.title.clone() }
-    todos.items.push(todo.clone())
-    c.store_set("todos", todos)
+    let id: u64 = c.store_incr_u64("todo_seq", 1u64)
+    let todo: Todo = Todo { id, title: input.title.clone() }
+    let item: Todo = todo.clone()
+    let _ = c.store_update("todos", move TodoList { items: [] }, |mut list: TodoList| -> () {
+        list.items.push(item.clone())
+    })
     c.json(201u16, todo)
 }
 ```
@@ -138,7 +143,8 @@ protected by a mutex for the shareable `http.App` contract. On a single-reactor 
 `pkg/http` reactor invokes handler chains synchronously, so read-modify-write sequences inside
 one handler are not interleaved; under `run_exchange_threads*` every shard shares the store and
 handlers run concurrently, so individual `store_get`/`store_set` calls are atomic but a
-read-modify-write spanning two calls needs `Engine`/store locking or idempotent data. Batch reads
+read-modify-write spanning two calls can lose updates. Use `store_update`, `store_incr_u64` or
+`store_push_u64` for any read-modify-write that must be atomic across shards. Batch reads
 with `store_get_many` to reduce lock traffic. A snapshot file extends persistence across restarts
 (below).
 
@@ -173,12 +179,21 @@ if std.sys.Env.var("APP_STATE_FILE") is .Some(path) {
 `W/` tags and `*`; `c.send_not_modified(etag)` writes `304` with an empty body and aborts the
 chain; `c.if_match(etag)` returns `false` for stale `If-Match` values (answer `412` yourself, for
 example with `c.json_text(412u16, body)`). `c.idempotency_key()` reads a 1..255-byte
-`Idempotency-Key` header, `c.idempotency_replay(key, ttl_secs)` replays a stored response (status
-and JSON body plus `Idempotent-Replayed: true`) and aborts the chain when a fresh record exists,
-and `c.idempotency_save(key, status, json_body)` stores one. Records live in the engine store
-under `v.idem.<key>`, so they share the store's persistence. `c.json_text(code, json)` writes a
-status with `Content-Type: application/json; charset=utf-8` and an already-encoded body verbatim
-(use it for stored/replayed bodies).
+`Idempotency-Key` header. `c.idempotency_claim(key, ttl_secs, pending_secs)` atomically checks
+for a saved response or in-flight claim and writes a pending marker under one store lock,
+returning `vein.IdemClaim`: `Fresh` (marker written, run the handler), `Replayed` (saved response
+written with `Idempotent-Replayed: true` and chain aborted) or `InFlight` (`409` with
+`Retry-After` written and chain aborted). Call `c.idempotency_save(key, status, json_body)` on
+success (it replaces the marker and clears pending), or `c.idempotency_release(key)` when the
+handler failed before doing any work. The marker expires after `pending_secs` (`0` uses 30 s) so
+a crashed handler does not lock the key forever; if the outcome is unknown (for example a payment
+gateway timeout), do not release it, reconcile with the provider first. The read-only
+`c.idempotency_replay(key, ttl_secs)` helper remains for compatibility but is not safe for
+concurrent duplicates. Records live in the engine store under `v.idem.<key>`, so they share the
+store's persistence. This coordinates one process/store; multiple replicas need the claim in a
+shared database with a unique constraint. `c.json_text(code, json)` writes a status with
+`Content-Type: application/json; charset=utf-8` and an already-encoded body verbatim (use it for
+stored/replayed bodies).
 
 ```blood
 fn get_project(mut c: vein.Context) {
@@ -193,12 +208,20 @@ fn get_project(mut c: vein.Context) {
 
 fn create_order(mut c: vein.Context) {
     let key: Option<str> = c.idempotency_key()
-    if key is .Some(k) && c.idempotency_replay(k, 86_400u64) { return }
+    if key is .Some(k) {
+        let claim: vein.IdemClaim = c.idempotency_claim(k, 86_400u64, 30u64)
+        if claim is .Replayed { return }
+        if claim is .InFlight { return }
+    }
     // ... create the order, encode the response body ...
     if key is .Some(k) { c.idempotency_save(k, 201u16, body.clone()) }
     c.json_text(201u16, body)
 }
 ```
+
+Call `idempotency_claim` once per request; `Replayed` and `InFlight` have already written the
+response and aborted the chain. If the handler failed cleanly before side effects, call
+`c.idempotency_release(k)`; leave the marker alone when the outcome is unknown.
 
 **Handler randomness:** handlers cannot call `std.sys.Random` directly, so
 vein exposes an engine-wide generator seeded from it. Call `e.seed_entropy()` once in `main`

@@ -83,8 +83,12 @@ priv fn etag_strong(tag: str) -> str {
 // Store-backed idempotency keys
 // ---------------------------------------------------------------------------
 
-/// Store slot prefix for idempotency records.
+/// Store slot prefix for completed idempotency records.
 const IDEM_PREFIX: str = "v.idem."
+/// Store slot prefix for in-flight idempotency claims (raw Unix expiry seconds).
+const IDEM_PENDING_PREFIX: str = "v.idem.pending."
+/// Default in-flight claim lifetime when `pending_secs` is `0`.
+const IDEM_DEFAULT_PENDING_SECS: u64 = 30u64
 
 /// Stored response for one `Idempotency-Key`.
 @derive(std.Json, std.Eq, std.Show)
@@ -94,6 +98,25 @@ pub struct IdempotencyRecord {
     pub created_at: i64,
 }
 
+/// Result of an atomic `Idempotency-Key` claim.
+@derive(Copy, std.Eq, std.Show)
+pub enum IdemClaim {
+    /// No fresh record existed; the key is now marked pending and the handler should run.
+    Fresh,
+    /// A saved response existed; it was written back, the chain aborted, and the handler must stop.
+    Replayed,
+    /// Another request currently holds the key; `409` was written, the chain aborted, and the
+    /// handler must stop.
+    InFlight,
+}
+
+@derive(std.Eq, std.Show)
+priv enum IdemClaimState {
+    Fresh,
+    Replayed(IdempotencyRecord),
+    InFlight { retry_after: u64 },
+}
+
 /// The request's `Idempotency-Key` header trimmed to 1..=255 bytes, or `None`.
 pub fn Context.idempotency_key(c: Context) -> Option<str> {
     let raw: str = c.get_header("Idempotency-Key").trim().clone()
@@ -101,13 +124,121 @@ pub fn Context.idempotency_key(c: Context) -> Option<str> {
     .Some(raw)
 }
 
+/// Atomically claims `key` for this request. All decisions and the pending-marker write happen
+/// under one store lock, so concurrent requests with the same key cannot both run the handler:
+///
+/// - `Fresh`: no fresh saved record or pending marker exists. Writes a pending marker (expiring
+///   after `pending_secs`, or 30 seconds when `0`) and returns `Fresh`; run the handler, then call
+///   `idempotency_save` on success. Call `idempotency_release` if the handler failed before doing
+///   any work; if the outcome is unknown (for example a payment gateway timeout), leave the
+///   marker alone and reconcile with the provider before retrying.
+/// - `Replayed`: a fresh saved response exists. Writes it back with `Idempotent-Replayed: true`
+///   and aborts the chain, then returns `Replayed`.
+/// - `InFlight`: another request holds a fresh pending marker. Writes `409` with a JSON error
+///   and `Retry-After`, aborts the chain, then returns `InFlight`.
+///
+/// Include the caller identity in `key` when keys are client-chosen. This coordinates one
+/// store/process only; multiple replicas need a shared database unique constraint for the claim.
+///
+///     if c.idempotency_claim(k, 86_400u64, 30u64) is .Fresh {
+///         // run the handler, then c.idempotency_save(k, status, body)
+///     } else {
+///         return
+///     }
+pub fn Context.idempotency_claim(mut c: Context, key: str, ttl_secs: u64, pending_secs: u64) -> IdemClaim {
+    let pending_ttl: u64 = if pending_secs == 0u64 { IDEM_DEFAULT_PENDING_SECS } else { pending_secs }
+    let now: i64 = c.now_unix()
+    let state: IdemClaimState = idem_claim_state(c, key, ttl_secs, pending_ttl, now)
+    match state {
+        .Fresh => IdemClaim.Fresh,
+        .Replayed(rec) => {
+            c.header_set("Idempotent-Replayed", "true")
+            c.json_text(rec.status, rec.body.clone())
+            c.abort()
+            IdemClaim.Replayed
+        },
+        .InFlight { retry_after } => {
+            let retry_text: str = ""
+            retry_text.push_u64(retry_after)
+            c.header_set("Retry-After", retry_text)
+            c.json_text(409u16, "{\"error\":\"idempotency key in progress\"}")
+            c.abort()
+            IdemClaim.InFlight
+        },
+    }
+}
+
+/// Removes a pending claim written by `idempotency_claim` when the handler failed before doing
+/// any work. Never removes a saved response. Do not call this when the outcome is unknown (a
+/// gateway timeout, a dropped connection after sending a charge, and so on); leave the pending
+/// marker to expire so a retry cannot duplicate a side effect.
+pub fn Context.idempotency_release(mut c: Context, key: str) {
+    c.store_delete("${IDEM_PENDING_PREFIX}${key}")
+}
+
+priv fn idem_claim_state(c: Context, key: str, ttl_secs: u64, pending_secs: u64, now: i64) -> IdemClaimState {
+    let completed_slot: str = "${IDEM_PREFIX}${key}"
+    let pending_slot: str = "${IDEM_PENDING_PREFIX}${key}"
+    std.sync.Shared.with_mutex<Store, IdemClaimState>(c.store, |mut s: Store| -> IdemClaimState {
+        let completed_raw: Option<str> = match s.slots.get_view(completed_slot.clone()) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        };
+        match completed_raw {
+            .Some(raw) => match try std.json.decode<IdempotencyRecord>(raw) {
+                .Ok(rec) => {
+                    let age: i64 = if now >= rec.created_at { now - rec.created_at } else { 0i64 }
+                    if ttl_secs == 0u64 || age <= ttl_secs.to_i64() {
+                        return IdemClaimState.Replayed(rec)
+                    }
+                    let _ = s.slots.remove(completed_slot.clone())
+                    s.dirty = true
+                },
+                .Err(_) => {
+                    let _ = s.slots.remove(completed_slot.clone())
+                    s.dirty = true
+                },
+            },
+            .None => {},
+        }
+        let pending_raw: Option<str> = match s.slots.get_view(pending_slot.clone()) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        };
+        match pending_raw {
+            .Some(raw) => {
+                let expires_at: u64 = std.num.parse_u64(raw.trim().clone()) ?? 0u64
+                let expires_i: i64 = expires_at.to_i64()
+                if now < expires_i {
+                    let left: i64 = expires_i - now
+                    let retry_after: u64 = if left > 0i64 { left.to_u64() } else { 1u64 }
+                    return IdemClaimState.InFlight { retry_after }
+                }
+                let _ = s.slots.remove(pending_slot.clone())
+            },
+            .None => {},
+        }
+        let marker: str = ""
+        let marker_now: u64 = if now > 0i64 { now.to_u64() } else { 0u64 }
+        let expires_secs: u64 = marker_now.saturating_add(pending_secs)
+        marker.push_u64(expires_secs)
+        s.slots.insert(pending_slot.clone(), marker)
+        s.dirty = true
+        IdemClaimState.Fresh
+    })
+}
+
 /// Looks up a stored idempotency record under `key` (stored as `"v.idem.$key"`; include the caller
 /// identity in `key` when keys are client-chosen). When a record exists and is at most `ttl_secs`
 /// old (`0` disables expiry), writes it back as the response, header `Idempotent-Replayed: true`,
 /// stored status and JSON body, aborts the chain, and returns `true`. Returns `false` (and
 /// changes nothing) when there is no fresh record.
+///
+/// This read-only check is kept for compatibility. It is NOT safe for concurrent duplicate
+/// requests because the check and the later `idempotency_save` are separate operations; use
+/// `idempotency_claim` for new handlers and any route that performs side effects.
 pub fn Context.idempotency_replay(mut c: Context, key: str, ttl_secs: u64) -> bool {
-    let slot: str = "$IDEM_PREFIX$key"
+    let slot: str = "${IDEM_PREFIX}${key}"
     let rec_opt: Option<IdempotencyRecord> = c.store_get<IdempotencyRecord>(slot)
     let .Some(rec) = rec_opt else { return false }
     let now: i64 = c.now_unix()
@@ -119,8 +250,16 @@ pub fn Context.idempotency_replay(mut c: Context, key: str, ttl_secs: u64) -> bo
     true
 }
 
-/// Stores `(status, body)` under `key` for later `Context.idempotency_replay` calls (`body` is
-/// the JSON text that was returned).
+/// Stores `(status, body)` under `key` for later replays (`body` is the JSON text that was
+/// returned). Also clears any pending marker written by `idempotency_claim`.
 pub fn Context.idempotency_save(mut c: Context, key: str, status: u16, body: str) {
-    c.store_set("$IDEM_PREFIX$key", IdempotencyRecord { status, body: body.clone(), created_at: c.now_unix() })
+    let record: IdempotencyRecord = IdempotencyRecord { status, body: body.clone(), created_at: c.now_unix() }
+    let text: str = std.json.encode(record)
+    let completed_slot: str = "${IDEM_PREFIX}${key}"
+    let pending_slot: str = "${IDEM_PENDING_PREFIX}${key}"
+    std.sync.Shared.with_mutex<Store, ()>(c.store, |mut s: Store| -> () {
+        s.slots.insert(completed_slot.clone(), text.clone())
+        let _ = s.slots.remove(pending_slot)
+        s.dirty = true
+    })
 }

@@ -53,14 +53,16 @@ Flow: `next`, `abort`, `is_aborted`, `abort_with_status`, `abort_with_json`,
 
 State: `set`, `get`, `must_get`, `set_u64`, `get_u64`, `config`, `config_u64`, `config_i64`,
 `config_f64`, `config_bool`, `store_set`, `store_get`,
-`store_get_or`, `store_delete`, `store_has`, `store_keys`, `store_count`, `store_clear_prefix`,
-`store_clear_all`, `set_extension`, `extension`, `has_extension`, `remove_extension`,
+`store_get_or`, `store_update`, `store_incr_u64`, `store_push_u64`, `store_delete`, `store_has`,
+`store_keys`, `store_count`, `store_clear_prefix`, `store_clear_all`, `set_extension`,
+`extension`, `has_extension`, `remove_extension`,
 `managed`, `set_managed`.
 
 Runtime bridges: `enqueue_job`, `job_count`, `publish_event`, `published_event_count`,
 `take_published_events`, `ws_broadcast`, `random_bytes`, `random_hex`, `random_u64`,
 `now_unix`, `now_unix_ms`, `now_unix_ns`, `metrics_observe`, `metrics_scrape`, `trace_start`,
-`trace_finish`, `take_spans`, `idempotency_key`, `idempotency_replay`, `idempotency_save`.
+`trace_finish`, `take_spans`, `idempotency_key`, `idempotency_claim`, `idempotency_release`,
+`idempotency_save`, `idempotency_replay` (compatibility only; not safe for concurrent duplicates).
 
 ## Binding
 

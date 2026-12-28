@@ -744,6 +744,48 @@ pub fn Context.store_get_or<T: std.Json>(c: Context, key: str, move fallback: T)
     v
 }
 
+/// Atomically reads, updates and writes the JSON value stored under `key`, returning the updated
+/// value. Missing or invalid slots start from `fallback`. The `change` callback mutates the value
+/// in place while the store lock is held, so concurrent read-modify-write sequences cannot lose
+/// updates. Keep the callback quick and do not call `Context` store helpers from inside it, since
+/// the store mutex is not reentrant.
+///
+///     let todos: TodoList = c.store_update("todos", move TodoList { items: [] }, |mut list: TodoList| -> () {
+///         list.items.push(new_todo.clone())
+///     })
+pub fn Context.store_update<T: std.Json + std.Clone>(
+    mut c: Context,
+    key: str,
+    move fallback: T,
+    change: (mut T) -> (),
+) -> T {
+    let fallback_text: str = std.json.encode(fallback.clone());
+    let encoded: str = std.sync.Shared.with_mutex<Store, str>(c.store, |mut s: Store| -> str {
+        let value: T = match s.slots.get_view(key) {
+            .Some(raw) => match try std.json.decode<T>(raw.to_owned()) {
+                .Ok(v) => v,
+                .Err(_) => match try std.json.decode<T>(fallback_text.clone()) {
+                    .Ok(v) => v,
+                    .Err(_) => return "",
+                },
+            },
+            .None => match try std.json.decode<T>(fallback_text.clone()) {
+                .Ok(v) => v,
+                .Err(_) => return "",
+            },
+        };
+        change(mut value);
+        let out: str = std.json.encode(value.clone());
+        s.slots.insert(key.clone(), out.clone());
+        s.dirty = true;
+        out
+    })
+    match try std.json.decode<T>(encoded) {
+        .Ok(v) => v,
+        .Err(_) => fallback,
+    }
+}
+
 /// Atomically adds `delta` to the `u64` stored under `key` (missing/invalid starts at `0`) and
 /// returns the new value. One store lock acquisition, safe for counters and sequence numbers
 /// shared by concurrent multi-threaded shards.

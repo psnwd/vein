@@ -1,7 +1,6 @@
 namespace vein.examples.todo.tests
 
-fn build_engine() -> vein.Engine {
-    let e = vein.new()
+fn register_routes(mut e: vein.Engine) {
     e.group("/todos") { mut g =>
         g.get("", vein.examples.todo.list_todos)
         g.post("", vein.examples.todo.create_todo)
@@ -9,6 +8,11 @@ fn build_engine() -> vein.Engine {
         g.patch("/:id", vein.examples.todo.update_todo)
         g.delete("/:id", vein.examples.todo.delete_todo)
     }
+}
+
+fn build_engine() -> vein.Engine {
+    let e = vein.new()
+    register_routes(mut e)
     e
 }
 
@@ -34,6 +38,124 @@ test "todo api: create, list, read, update, delete" {
         assert empty.status == 422
         let bad = vein.post_json("/todos", r#"{"nope":1}"#)
         assert bad.status == 400
+        // Deleting does not make the next create reuse an id.
+        let next = vein.post_json("/todos", r#"{"title":"after delete"}"#)
+        assert next.status == 201
+        assert next.text() == r#"{"id":3,"title":"after delete","done":false}"#
     }
 }
 
+priv fn todo_ephemeral_port() -> Option<u16> needs { std.sys.Net } {
+    let listener_opt: Option<std.os.Fd> = try {
+        .Some(http.listen_on(http.LOOPBACK, 0u16)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(listener) = listener_opt else { return Option.None }
+    let port_opt: Option<u16> = try {
+        .Some(std.sys.Net.local_port(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    std.sys.Net.close_quiet(move listener)
+    port_opt
+}
+
+priv fn todo_parallel_worker(port: u16, go_ns: u64, worker: u64) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    while std.perf.now_ns() < go_ns {
+        let _ = try std.tasks.sleep(std.time.millis(1i64))
+    }
+    let srv: vein.LiveServer = vein.LiveServer { port }
+    for j in 0..4u64 {
+        let body: str = "{\"title\":\"w${worker}-$j\"}"
+        let r = vein.live_post_json(srv, "/todos", body)
+        if !r.is(201u16) { return false }
+        if r.json<vein.examples.todo.Todo>() is .None { return false }
+    }
+    true
+}
+
+priv fn todo_parallel_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let srv: vein.LiveServer = vein.LiveServer { port }
+    let ok: bool = false
+    for _ in 0..500u64 {
+        let r = vein.live_get(srv, "/todos")
+        if r.is(200u16) {
+            ok = true
+            break
+        }
+        let _ = try std.tasks.sleep(std.time.millis(2i64))
+    }
+    if ok {
+        let go_ns: u64 = std.perf.now_ns() + 100_000_000u64
+        let batch_ok: bool = scope {
+            let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+            for i in 0..24u64 {
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork { todo_parallel_worker(port, go_ns, i) }
+                tasks.push(t)
+            }
+            let all: bool = true
+            for t in move tasks {
+                if !t.join_ok() { all = false }
+            }
+            all
+        }
+        if !batch_ok { ok = false }
+        let list_r = vein.live_get(srv, "/todos")
+        if !list_r.is(200u16) {
+            ok = false
+        } else {
+            let list_opt: Option<vein.examples.todo.TodoList> = list_r.json<vein.examples.todo.TodoList>()
+            let .Some(list) = list_opt else {
+                stop_flag.store(1u64, std.sync.Ordering.Release)
+                return false
+            }
+            if list.items.len() != 96u64 { ok = false }
+            let ids: std.Set<u64> = std.Set.new<u64>()
+            for item in list.items {
+                if !ids.insert(item.id) { ok = false }
+            }
+            if ids.len() != 96u64 { ok = false }
+        }
+    }
+    stop_flag.store(1u64, std.sync.Ordering.Release)
+    ok
+}
+
+@timeout(ms: 15000)
+test "todo api: parallel creates keep every item with unique ids across eight shards" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+        let port_opt: Option<u16> = todo_ephemeral_port()
+        let .Some(port) = port_opt else { assert false; return }
+        let port_text: str = ""
+        port_text.push_u64(port.to_u64())
+        let addr: str = "127.0.0.1:$port_text"
+        let stop_flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let client_ok: bool = scope {
+            let cli = fork { todo_parallel_client(port, stop_flag) }
+            let served: Result<(), vein.Error> = try vein.run_exchange_threads_with(
+                |mut e: vein.Engine| -> () {
+                    register_routes(mut e)
+                    e.set_server_config(vein.ServerConfig { drain_ms: 500u64 })
+                },
+                addr,
+                8u64,
+                |_ms: u64, _jobs: vein.JobQueue| -> http.TickAction {
+                    if std.sync.Atomic.load(stop_flag, std.sync.Ordering.Acquire) != 0u64 {
+                        http.TickAction.Stop
+                    } else {
+                        http.TickAction.Continue
+                    }
+                },
+            )
+            let cok: bool = cli.join_ok()
+            match served {
+                .Ok(_) => {},
+                .Err(err) => { std.sys.Stdio.write_out("serve err ${std.text.show(err)}\n") ?? () },
+            }
+            cok
+        }
+        let _ = std.sync.Atomic.into_inner<u64>(move stop_flag)
+        assert client_ok
+    }
+}
