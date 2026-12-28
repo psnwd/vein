@@ -30,6 +30,22 @@ version heading before tagging a release.
   subscriptions are mirrored through the shared `vein.ws.Hub` (reserved topic prefix), so
   broadcasts reach sessions on every shard; rooms, pub/sub, presence and recovery already share
   the Hub.
+- **Partitioned WebSocket Hub**: `vein.ws.Hub` now owns `HUB_PARTITIONS` (16) independent
+  partition mutexes. Connections are partitioned by id with local membership notes; rooms,
+  topics, presence rooms and recovery sessions are owned by the partition selected by hashing
+  their name. Publishing snapshots targets from the owner partition, then fans out in place with
+  `Map.modify` to each recipient partition without holding two partition locks, skips offline
+  session scans via an atomic counter when no sessions are offline, keeps federation recording
+  behind a lock-free enabled flag, and wakes registered Exchange shard reactors with a
+  non-blocking waker registry (`Hub.register_waker` / `Hub.unregister_waker`). `HubStats` exposes
+  `partitions`. Legacy single-reactor and clustering APIs are unchanged.
+- **Multi-threaded TLS Exchange**: `run_exchange_tls_threads`, `_with`, `_on_signals`,
+  `_on_signals_with` and the matching `run_exchange_tls_workers_threads*` entry points shard the
+  TLS 1.3 front proxy and the internal cleartext Exchange over the same shared store, shutdown
+  flag, telemetry, cron state and partitioned `vein.ws.Hub`. TLS handshakes and stream crypto run
+  across proxy shards sharing one `tls.TlsServer`; graceful shutdown drains exchange shards while
+  proxy shards stop accepting and forward final frames. `Engine.run_exchange_tls` remains the
+  single-reactor form.
 - **WebSocket tuning snapshots**: `vein.WebSocketConfig`, `Engine.websocket_config()` and
   `Engine.set_websocket_config(cfg)` carry WebSocket settings from a config loader into shard
   builders.

@@ -182,6 +182,9 @@ priv fn exchange_shard_serve(
             let ws_events: Vec<std.sys.PollEvent> = []
             let ws_hub: vein.ws.Hub = WsControl.hub_handle()
             defer vein.ws.Hub.release(move ws_hub)
+            let ws_wake: std.sys.Waker = r.waker()?
+            let ws_wake_id: u64 = vein.ws.Hub.register_waker(ws_hub, move ws_wake)
+            defer vein.ws.Hub.unregister_waker(ws_hub, ws_wake_id)
             let stopping: bool = false
             let ws_until_ms: u64 = 0u64
             while true {
@@ -483,6 +486,221 @@ priv fn run_exchange_threads_core(
         let stop: Shutdown = Engine.shutdown_handle(e_main)
         let tick_jobs: JobQueue = Engine.job_queue(e_main)
         let served_code: u64 = mt_serve_bound(shared, stop, eff_threads, options, port, pipe_cfg, has_sse, build, tick_jobs, on_tick, watch_signals, use_workers)
+        JobQueue.release(move tick_jobs)
+        Shutdown.release(move stop)
+        err_code = served_code
+    }
+    if will_start {
+        store_flush_quiet(e_main)
+        run_shutdown_hooks(e_main)
+    }
+    drop_engine(move e_main)
+    EngineShared.release(move shared)
+    if sentinel_bad {
+        fail Error.SentinelFailed { name: s_name, message: s_msg }
+    }
+    if err_code == MT_SHARD_ROUTE {
+        fail Error.RouteConflict {}
+    }
+    if err_code != MT_SHARD_OK {
+        fail Error.ServeFailed {}
+    }
+}
+
+/// Serves the threaded TLS proxy/exchange pair on bound listeners with a shared ticker and
+/// optional signal watcher. Always closes the TLS server config and both listeners before
+/// returning the combined shard result code.
+priv fn mt_tls_serve_bound(
+    shared: EngineShared,
+    stop: Shutdown,
+    eff_threads: u64,
+    options: http.ServeOptions,
+    port: u16,
+    pipe_cfg: http.PipeConfig,
+    has_sse: bool,
+    build: (mut Engine) -> (),
+    tick_jobs: JobQueue,
+    on_tick: |u64, JobQueue| -> http.TickAction,
+    watch_signals: bool,
+    use_workers: bool,
+    move server: tls.TlsServer,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } {
+    let server_shared: std.sync.Shared<std.sync.Mutex<tls.TlsServer>> = std.sync.Shared.new_mutex<tls.TlsServer>(move server)
+    let internal_bound: Result<std.os.Fd, u64> = mt_bind_listener(2_130_706_433u32, 0u16)
+    let internal_listener: std.os.Fd = match internal_bound {
+        .Ok(fd) => fd,
+        .Err(code) => {
+            std.sync.Shared.release_mutex_with<tls.TlsServer>(move server_shared, |move srv: tls.TlsServer| -> () { tls.TlsServer.close(move srv) })
+            return code
+        },
+    }
+    let backend_port_res: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(internal_listener)
+    let backend_port: u16 = match backend_port_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move internal_listener)
+            std.sync.Shared.release_mutex_with<tls.TlsServer>(move server_shared, |move srv: tls.TlsServer| -> () { tls.TlsServer.close(move srv) })
+            return MT_SHARD_IO
+        },
+    }
+    let external_bound: Result<std.os.Fd, u64> = mt_bind_listener(options.addr, port)
+    let external_listener: std.os.Fd = match external_bound {
+        .Ok(fd) => fd,
+        .Err(code) => {
+            std.sys.Net.close_quiet(move internal_listener)
+            std.sync.Shared.release_mutex_with<tls.TlsServer>(move server_shared, |move srv: tls.TlsServer| -> () { tls.TlsServer.close(move srv) })
+            return code
+        },
+    }
+    let int_raw: i32 = internal_listener.borrow().raw_fd()
+    let ext_raw: i32 = external_listener.borrow().raw_fd()
+    let sig_opt: Option<std.sys.SignalWatcher> = if watch_signals {
+        open_stop_signals()
+    } else {
+        Option.None
+    }
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let tick_stop: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let total_tasks: u64 = eff_threads * 2u64
+    let err_code: u64 = scope {
+        let ticker: std.tasks.Task<u64, std.tasks.NoError> = fork {
+            let eff_tick: Option<u64> = normalize_tick_ms(options.tick_ms)
+            let next_tick_ms: u64 = first_tick_at(eff_tick, std.sys.Clock.now() / 1_000_000u64)
+            let ticks: u64 = 0u64
+            while std.sync.Atomic.load(tick_stop, std.sync.Ordering.Acquire) == 0u64 && std.sync.Atomic.load(done, std.sync.Ordering.Acquire) < total_tasks {
+                let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+                match tick_due(eff_tick, now_ms, next_tick_ms) {
+                    .Some(ms) => match on_tick(ms, tick_jobs) {
+                        .Stop => {
+                            std.sync.Atomic.store(tick_stop, 1u64, std.sync.Ordering.Release)
+                            break
+                        },
+                        .Continue => {
+                            next_tick_ms = next_tick_after(eff_tick, now_ms, next_tick_ms)
+                            ticks += 1u64
+                        },
+                    },
+                    .None => {},
+                }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+            ticks
+        }
+        let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _shard in 0..eff_threads {
+            let handle: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                let shard_shared: EngineShared = EngineShared.share(shared)
+                let code: u64 = if use_workers {
+                    exchange_shard_run_workers(build, move shard_shared, int_raw, options, pipe_cfg, has_sse)
+                } else {
+                    exchange_shard_run_plain(build, move shard_shared, int_raw, options, pipe_cfg, has_sse)
+                }
+                let _ = done.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                code
+            }
+            tasks.push_linear(move handle)
+        }
+        for _proxy in 0..eff_threads {
+            let handle: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                let pserver: std.sync.Shared<std.sync.Mutex<tls.TlsServer>> = std.sync.Shared.share<std.sync.Mutex<tls.TlsServer>>(server_shared)
+                let pstop: Shutdown = Shutdown { flag: std.sync.Shared.share<std.sync.Mutex<ShutdownFlag>>(shared.shutdown) }
+                let perr: Shutdown = Shutdown { flag: std.sync.Shared.share<std.sync.Mutex<ShutdownFlag>>(shared.shutdown) }
+                let code: u64 = tls_proxy_shard_serve(ext_raw, backend_port, move pserver, move pstop, options)
+                if code != MT_SHARD_OK { Shutdown.request(perr) }
+                Shutdown.release(move perr)
+                let _ = done.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                code
+            }
+            tasks.push_linear(move handle)
+        }
+        while std.sync.Atomic.load(done, std.sync.Ordering.Acquire) < total_tasks {
+            if watch_signals && watcher_pending(sig_opt) {
+                Shutdown.request(stop)
+            }
+            if Shutdown.is_requested(stop) {
+                if std.sync.Atomic.load(tick_stop, std.sync.Ordering.Acquire) == 0u64 {
+                    std.sync.Atomic.store(tick_stop, 2u64, std.sync.Ordering.Release)
+                }
+            } else if std.sync.Atomic.load(tick_stop, std.sync.Ordering.Acquire) == 1u64 {
+                Shutdown.request(stop)
+            }
+            std.sys.Clock.sleep(std.time.millis(2i64))
+        }
+        let code: u64 = MT_SHARD_OK
+        for handle in move tasks {
+            let c: u64 = handle.join_ok()
+            if c == MT_SHARD_ROUTE {
+                code = MT_SHARD_ROUTE
+            } else if c != MT_SHARD_OK && code == MT_SHARD_OK {
+                code = c
+            }
+        }
+        let _ticks: u64 = ticker.join_ok()
+        code
+    }
+    let _ = std.sync.Atomic.into_inner<u64>(move tick_stop)
+    let _ = std.sync.Atomic.into_inner<u64>(move done)
+    close_watcher_opt(move sig_opt)
+    std.sys.Net.close_quiet(move external_listener)
+    std.sys.Net.close_quiet(move internal_listener)
+    std.sync.Shared.release_mutex_with<tls.TlsServer>(move server_shared, |move srv: tls.TlsServer| -> () { tls.TlsServer.close(move srv) })
+    err_code
+}
+
+priv fn run_exchange_tls_threads_core(
+    build: (mut Engine) -> (),
+    addr: str,
+    threads: u64,
+    move server: tls.TlsServer,
+    on_tick: |u64, JobQueue| -> http.TickAction,
+    watch_signals: bool,
+    use_workers: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+    let parsed_res: Result<(bool, u16), Error> = try parse_addr(addr)
+    let parsed: (bool, u16) = match parsed_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            tls.TlsServer.close(move server)
+            fail err
+        },
+    }
+    let bind_any: bool = parsed.0
+    let port: u16 = parsed.1
+    let eff_threads: u64 = effective_threads(threads)
+    let shared: EngineShared = EngineShared.new()
+    let main_shared: EngineShared = EngineShared.share(shared)
+    let e_main: Engine = Engine.from_shared(move main_shared)
+    build(mut e_main)
+    let s_fail: Option<SentinelFailure> = e_main.check_sentinels()
+    let sentinel_bad: bool = s_fail is .Some(_)
+    let s_name: str = ""
+    let s_msg: str = ""
+    if s_fail is .Some(sf) {
+        s_name = sf.name.clone()
+        s_msg = sf.message.clone()
+    }
+    let options: http.ServeOptions = serve_options(e_main, bind_any)
+    let pipe_cfg: http.PipeConfig = match e_main.pipe_config {
+        .Some(c) => c,
+        .None => default_proxy_pipe_config(),
+    }
+    let has_sse: bool = engine_has_sse_routes(e_main)
+    let wcfg: WorkerPoolConfig = e_main.worker_pool_cfg
+    let worker_bad: bool = use_workers && !worker_pool_cfg_valid(wcfg)
+    let will_start: bool = !sentinel_bad && !worker_bad
+    let err_code: u64 = MT_SHARD_OK
+    if sentinel_bad {
+        tls.TlsServer.close(move server)
+        err_code = 10u64
+    } else if worker_bad {
+        tls.TlsServer.close(move server)
+        err_code = 11u64
+    } else {
+        let _loaded: () = store_load_from_file(e_main)
+        let _boot: () = run_startup_hooks(e_main)
+        let stop: Shutdown = Engine.shutdown_handle(e_main)
+        let tick_jobs: JobQueue = Engine.job_queue(e_main)
+        let served_code: u64 = mt_tls_serve_bound(shared, stop, eff_threads, options, port, pipe_cfg, has_sse, build, tick_jobs, on_tick, watch_signals, use_workers, move server)
         JobQueue.release(move tick_jobs)
         Shutdown.release(move stop)
         err_code = served_code

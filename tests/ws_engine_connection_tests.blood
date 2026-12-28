@@ -507,3 +507,55 @@ test "ws hub: broadcast backpressure disconnects slow clients and reports drops"
     }
     vein.ws.Hub.release(hub)
 }
+
+test "ws hub: partitioned registry fans out across partitions and cleans owned rooms/topics" {
+    let hub: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub)
+    let cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig { ping_interval_ms: 0u64 }
+    assert vein.ws.Hub.stats(hub).partitions == vein.ws.HUB_PARTITIONS
+    let ids: Vec<u64> = []
+    for i in 0..48u64 {
+        let id: u64 = vein.ws.Hub.open(hub, cfg.clone(), 0u64)
+        ids.push(id)
+        let own: str = "own-$i"
+        assert vein.ws.Hub.join_room(hub, id, own)
+        assert vein.ws.Hub.join_room(hub, id, "all-rooms")
+        assert vein.ws.Hub.subscribe(hub, id, own)
+        assert vein.ws.Hub.subscribe(hub, id, "all-topics")
+    }
+    assert vein.ws.Hub.stats(hub).active_connections == 48u64
+    let own_room: str = "own-11"
+    let r1 = vein.ws.Hub.broadcast_text_room(hub, own_room, "private", 10u64)
+    assert r1.recipients == 1u64 && r1.enqueued == 1u64
+    let r2 = vein.ws.Hub.broadcast_text_room(hub, "all-rooms", "everyone", 20u64)
+    assert r2.recipients == 48u64 && r2.enqueued == 48u64
+    let p1 = vein.ws.Hub.publish_text(hub, "all-topics", "topic-all", 30u64)
+    assert p1.subscribers == 48u64 && p1.enqueued == 48u64
+    // Drain every connection's outbound queue; each received the two broadcasts and one publish
+    // in order from different owner/recipient partitions.
+    let frames_seen: u64 = 0u64
+    for id in ids {
+        let out: Vec<u8> = vein.ws.Hub.next_outbound(hub, id, 0u64)
+        let pos: u64 = 0u64
+        while pos < out.len() {
+            match vein.ws.parse_frame(out[pos..out.len()], false, 0u64, true) {
+                .Complete { frame: _, consumed } => {
+                    frames_seen += 1u64
+                    pos += consumed
+                },
+                _ => break,
+            }
+        }
+    }
+    // 48 connections * (room all + topic all) = 96, plus one private room frame for id 12.
+    assert frames_seen == 97u64
+    for id in ids {
+        assert vein.ws.Hub.remove(hub, id)
+    }
+    let stats = vein.ws.Hub.stats(hub)
+    assert stats.active_connections == 0u64
+    assert stats.rooms == 0u64
+    assert stats.topics == 0u64
+    assert stats.total_accepted == 48u64
+    assert stats.total_closed == 48u64
+}

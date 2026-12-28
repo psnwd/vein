@@ -102,8 +102,13 @@ timeouts, maximum lifetime and the close handshake deadline. All close paths go 
 
 ## Hub
 
-`Hub` wraps `Shared<Mutex<HubState>>`. Clone handles with `Hub.share(hub)` and release every handle
-with `Hub.release(handle)`. Connections are registered by id:
+`Hub` is partitioned across `HUB_PARTITIONS` (16) independent mutexes. Connections are assigned to
+partitions by id; rooms, topics, presence rooms and recovery sessions are owned by the partition
+selected by hashing their name. Each connection partition keeps local membership notes, publishes
+snapshot targets from the owner partition and fan out in place to recipient partitions without
+holding two partition locks, and offline-session scans are skipped when the atomic offline count
+is zero. Clone handles with `Hub.share(hub)` and release every handle with `Hub.release(handle)`.
+Connections are registered by id:
 
 ```blood
 let hub: vein.ws.Hub = vein.ws.Hub.new()
@@ -122,8 +127,12 @@ let bytes: Vec<u8> = vein.ws.Hub.next_outbound(hub, id, 0u64)
 ```
 
 `broadcast_*` returns a `BroadcastReport` (`recipients`, `enqueued`, `dropped`, `disconnected`)
-and updates `Hub.stats(hub)` (`HubStats` plus per-connection `ConnectionSnapshot`). Connections that
-close, are removed, or are disconnected by backpressure are dropped from rooms automatically.
+and updates `Hub.stats(hub)` (`HubStats` including `partitions`, plus per-connection
+`ConnectionSnapshot`). Connections that close, are removed, or are disconnected by backpressure
+are dropped from rooms automatically. Exchange shards register their reactor wakers with
+`Hub.register_waker(hub, waker)` (release with `Hub.unregister_waker`) so broadcasts from one
+shard wake the other shards immediately; the wake registry uses a non-blocking try-lock on the
+publish path and falls back to the service timer when contended.
 
 ## Server adapter
 
@@ -307,6 +316,17 @@ The testkit exposes `vein.live_serve_exchange_tls(build, build_tls, body)` for l
 `Engine.run_exchange_tls` is top-level as `vein.run_exchange_tls`. It stops when the task scope is
 cancelled or the engine's `Shutdown` is requested.
 
+### Multi-threaded TLS (`vein.run_exchange_tls_threads*`)
+
+`run_exchange_tls_threads(build, addr, threads, tls_server)` (and `_with`, `_on_signals`,
+`_on_signals_with`, plus `run_exchange_tls_workers_threads*` for worker routes) runs `threads` TLS
+1.3 front-proxy shards and `threads` internal cleartext Exchange shards over one shared store,
+shutdown flag, telemetry, cron state and partitioned WebSocket Hub. `threads == 0` selects CPU
+parallelism; the `_with` form takes the same `|u64, JobQueue| -> http.TickAction` hook as the
+cleartext threaded entry points. The configured `tls.TlsServer` is shared by the proxy shards and
+closed when the last shard exits. `Engine.run_exchange_tls` remains available as the
+single-reactor form.
+
 ## Tests
 
 ```sh
@@ -318,8 +338,9 @@ The engine tests cover protocol framing/handshake/deflate, every queue backpress
 connection lifecycle/timeouts/close handshake, hub rooms/broadcasts/shared handles, pub/sub topics,
 presence rooms and events, session recovery/replay/ack/expiry/presence restore, federation ingest,
 two-node cluster broadcast/publish/cycle deduplication plus cluster auth/heartbeats/outbound cap/
-auto-reconnect, TLS 1.3 WebSocket exchange, TLS route upgrades through `run_exchange_tls`, route
-Hub helpers/recovery, deflate parameter negotiation, stress tests (128-connection broadcast bursts,
+auto-reconnect, TLS 1.3 WebSocket exchange, TLS route upgrades through `run_exchange_tls`,
+multi-threaded TLS proxy/exchange WebSocket routes, route Hub helpers/recovery, deflate parameter
+negotiation, stress tests (128-connection broadcast bursts,
 256 KiB fragmented messages, 32 recovery sessions), and live loopback server tests (handshake,
 echo, ping/pong, close, rejected upgrades and route heartbeat pong-timeout closes).
 
@@ -374,7 +395,8 @@ echo, ping/pong, close, rejected upgrades and route heartbeat pong-timeout close
   broadcasts, rooms, presence, recovery and `ClusterNode` federation; release it with
   `Hub.release`.
 - The `WsConn` handler API (`Engine.websocket`, `WsConn.send_text`, `subscribe`, `broadcast`, ...)
-  is unchanged. For TLS on routes use `Engine.run_exchange_tls` (or put a TLS proxy in front).
+  is unchanged. For TLS on routes use `Engine.run_exchange_tls` or the sharded
+  `run_exchange_tls_threads*` entry points (or put a TLS proxy in front).
 
 Hub rooms, pub/sub, presence, recovery sessions and federation remain available directly through
 `vein.ws.Hub` for applications that want them outside the route handler API.

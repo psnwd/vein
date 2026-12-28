@@ -203,6 +203,8 @@ Entry points (top-level in `vein`; `Engine` has no threaded method forms):
 | `run_exchange_threads_on_signals(build, addr, threads)` | no | SIGINT/SIGTERM | no |
 | `run_exchange_threads_on_signals_with(build, addr, threads, tick)` | yes | SIGINT/SIGTERM | no |
 | `run_exchange_workers_threads` / `_with` / `_on_signals` / `_on_signals_with` | as above | as above | one `http.WorkerPool` per shard |
+| `run_exchange_tls_threads(build, addr, threads, tls_server)` and `_with` / `_on_signals` / `_on_signals_with` | as above | as above | no |
+| `run_exchange_tls_workers_threads` / `_with` / `_on_signals` / `_on_signals_with` | as above | as above | one `http.WorkerPool` per shard |
 
 They need the Exchange services from `std.sys.Host`, `std.tasks.PoolTasks` (or another
 concurrent `std.tasks.Tasks` layer), an `http.SseHub`, and `http.WorkerHandler` for the worker
@@ -210,6 +212,16 @@ variants. Provide `vein.SseHubThreaded(http.SseHubConfig {})` (from `server/sse_
 whenever SSE routes exist. A single-reactor hub such as `http.SseHub.Memory` or
 `http.SseHub.MemoryWithKey` fails closed (`Error.ServeFailed`) for SSE routes on more than one
 shard; `http.SseHub.None` is fine when the app has no SSE routes.
+
+For TLS 1.3, the matching `vein.run_exchange_tls_threads(build, addr, threads, tls_server)`,
+`_with`, `_on_signals`, `_on_signals_with` and `run_exchange_tls_workers_threads*` entry points
+run `threads` TLS front-proxy shards plus `threads` internal Exchange shards over the same shared
+store, shutdown flag, cron state and partitioned WebSocket Hub. The TLS front shards share one
+configured `tls.TlsServer` (closed when the run exits), accept on one external listener, and
+forward decrypted plaintext to a shared internal loopback listener. They need the same services
+as the cleartext threaded entry points plus `std.sys.Random`; provide `std.sys.Host` (which
+includes it). The single-reactor `Engine.run_exchange_tls` / `vein.run_exchange_tls` remain
+available.
 
 How the builder and shared state work:
 
@@ -259,7 +271,11 @@ How the builder and shared state work:
   queues and wakes each owner reactor. Subscribers on every shard receive frames; the event id
   and `Last-Event-ID` replay log live in the shared store.
 - **WebSocket:** the route `vein.ws.Hub` is shared, so `hub_*` rooms, pub/sub topics, presence,
-  recovery sessions and `ClusterNode` federation span shards. Legacy `WsConn.subscribe` /
+  recovery sessions and `ClusterNode` federation span shards. The Hub is partitioned into
+  `vein.ws.HUB_PARTITIONS` (16) independent locks: connections live in id-selected partitions,
+  rooms/topics/presence/sessions in hash-owned partitions, and publishes snapshot targets before
+  fanning out to recipient partitions without holding two locks. Shards register reactor wakers
+  with the Hub so cross-shard deliveries wake promptly. Legacy `WsConn.subscribe` /
   `WsConn.unsubscribe` also mirror the subscription through the shared Hub under a reserved
   internal topic prefix, so `WsConn.broadcast` / `Context.ws_broadcast` reach subscribed sessions
   on every shard.
@@ -267,10 +283,10 @@ How the builder and shared state work:
   worker lane; total worker carriers are `threads * WorkerPoolConfig.workers`, so size pools
   with the shard count in mind. Admission, `503` + `Retry-After`, response/request caps and drain
   semantics are the same as the single-reactor worker path.
-- **Transport limits:** `run_exchange_tls` (TLS termination), `run_tls`, `run_unix`, `run_h2`,
-  `run_h2_tls` and the buffered `run*` family remain single-reactor. Use
-  `run_exchange_threads*` for cleartext HTTP, SSE and WebSocket routes, or put a TLS proxy in
-  front of a threaded server.
+- **Transport limits:** `run_exchange_tls` (single-reactor TLS termination), `run_tls`,
+  `run_unix`, `run_h2`, `run_h2_tls` and the buffered `run*` family remain single-reactor. Use
+  `run_exchange_threads*` for cleartext HTTP, SSE and WebSocket routes, `run_exchange_tls_threads*`
+  for sharded TLS routes, or put a TLS proxy in front of a threaded server.
 
 ## Worker routes (OS-thread offload)
 

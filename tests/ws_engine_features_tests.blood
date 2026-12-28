@@ -1320,3 +1320,141 @@ test "ws engine: route heartbeat pings and closes unresponsive clients with pong
         assert ok == .Some(true)
     }
 }
+
+priv fn wfe_ephemeral_port() -> Option<u16> needs { std.sys.Net } {
+    let res: Result<std.os.Fd, std.sys.IoError> = try http.listen_on(2_130_706_433u32, 0u16)
+    let .Ok(fd) = res else { return Option.None }
+    let p_opt: Option<u16> = match try std.sys.Net.local_port(fd) {
+        .Ok(p) => Option.Some(p),
+        .Err(_) => Option.None,
+    }
+    std.sys.Net.close_quiet(move fd)
+    p_opt
+}
+
+priv fn wfe_tls_connect_retry(port: u16) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Clock } {
+    let attempt: u64 = 0u64
+    while attempt < 400u64 {
+        match wfe_tls_connect(port) {
+            .Some(stream) => return Option.Some(move stream),
+            .None => {
+                std.sys.Clock.sleep(std.time.millis(5))
+                attempt += 1u64
+            },
+        }
+    }
+    Option.None
+}
+
+priv fn wfe_tls_open_room_ws(port: u16) -> Option<(tls.io.Stream, std.bytes.Bytes)> needs { std.sys.Net, std.sys.Clock } {
+    let stream_opt: Option<tls.io.Stream> = wfe_tls_connect_retry(port)
+    let .Some(stream) = stream_opt else { return Option.None }
+    let request: str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let req_buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(request))
+    let (s1, sent) = wfe_tls_write(move stream, req_buf.view_of())
+    if !sent {
+        tls.io.Stream.close(move s1)
+        return Option.None
+    }
+    let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    let (s2, end_opt, got_header) = wfe_tls_wait_header(move s1, mut inbox)
+    let .Some(end) = end_opt else {
+        tls.io.Stream.close(move s2)
+        return Option.None
+    }
+    let head: str = std.bytes.to_str(inbox.view_range(0u64, end)) ?? ""
+    if !got_header || !head.starts_with("HTTP/1.1 101 Switching Protocols\r\n") {
+        tls.io.Stream.close(move s2)
+        return Option.None
+    }
+    let hdr_len: u64 = end + 4u64
+    if hdr_len < inbox.len() { inbox.consume(hdr_len) } else { inbox.clear() }
+    let (s3, ready_opt) = wfe_tls_read_frame(move s2, mut inbox)
+    let .Some(ready) = ready_opt else {
+        tls.io.Stream.close(move s3)
+        return Option.None
+    }
+    if !(ready.opcode is .Text) || ((std.bytes.to_str(ready.payload.view_of()) ?? "") != "ready") {
+        tls.io.Stream.close(move s3)
+        return Option.None
+    }
+    Option.Some((move s3, move inbox))
+}
+
+priv fn wfe_tls_threads_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let a_opt = wfe_tls_open_room_ws(port)
+    let .Some(pair_a) = a_opt else { stop_flag.store(1u64, std.sync.Ordering.Release); return false }
+    let (a_stream, a_inbox) = pair_a
+    let b_opt = wfe_tls_open_room_ws(port)
+    let .Some(pair_b) = b_opt else {
+        tls.io.Stream.close(move a_stream)
+        stop_flag.store(1u64, std.sync.Ordering.Release)
+        return false
+    }
+    let (b_stream, b_inbox) = pair_b
+    let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let text_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Text, b"hello", Option.Some(mask))
+    let (a2, sent) = wfe_tls_write(move a_stream, text_wire.view_of())
+    if !sent {
+        tls.io.Stream.close(move a2)
+        tls.io.Stream.close(move b_stream)
+        stop_flag.store(1u64, std.sync.Ordering.Release)
+        return false
+    }
+    let (a3, rep_a_opt) = wfe_tls_read_frame(move a2, mut a_inbox)
+    let (b2, rep_b_opt) = wfe_tls_read_frame(move b_stream, mut b_inbox)
+    let ok_a: bool = match rep_a_opt {
+        .Some(frame) => frame.opcode is .Text && ((std.bytes.to_str(frame.payload.view_of()) ?? "") == "seen:hello"),
+        .None => false,
+    }
+    let ok_b: bool = match rep_b_opt {
+        .Some(frame) => frame.opcode is .Text && ((std.bytes.to_str(frame.payload.view_of()) ?? "") == "seen:hello"),
+        .None => false,
+    }
+    tls.io.Stream.close(move a3)
+    tls.io.Stream.close(move b2)
+    stop_flag.store(1u64, std.sync.Ordering.Release)
+    ok_a && ok_b
+}
+
+test "ws tls threads: sharded TLS front and exchange shards serve WebSocket routes and Hub rooms" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+        let .Some(tls_server) = wfe_build_tls_server() else { assert false; return }
+        let .Some(port) = wfe_ephemeral_port() else {
+            tls.TlsServer.close(move tls_server)
+            assert false
+            return
+        }
+        let port_text: str = ""
+        port_text.push_u64(port.to_u64())
+        let addr: str = "127.0.0.1:$port_text"
+        let stop_flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let client_ok: bool = false
+        let served_ok: bool = false
+        scope {
+            let cli = fork { wfe_tls_threads_client(port, stop_flag) }
+            let served: Result<(), vein.Error> = try vein.run_exchange_tls_threads_with(
+                |mut e: vein.Engine| -> () {
+                    e.websocket("/ws", wfe_tls_room_on_ws)
+                    e.set_websocket_heartbeat(0u64, 0u64)
+                    e.set_server_config(vein.ServerConfig { drain_ms: 300u64 })
+                },
+                addr,
+                2u64,
+                move tls_server,
+                |_ms: u64, _jobs: vein.JobQueue| -> http.TickAction {
+                    if std.sync.Atomic.load(stop_flag, std.sync.Ordering.Acquire) != 0u64 {
+                        http.TickAction.Stop
+                    } else {
+                        http.TickAction.Continue
+                    }
+                },
+            )
+            client_ok = cli.join_ok()
+            served_ok = served is .Ok(_)
+        }
+        let _ = std.sync.Atomic.into_inner<u64>(move stop_flag)
+        assert client_ok
+        assert served_ok
+    }
+}

@@ -63,8 +63,8 @@ pub struct WsConn {
     priv key: u64 = 0u64,
     /// Topics this session receives broadcasts for (`WsConn.subscribe`).
     priv subscriptions: Vec<str> = [],
-    /// Borrowed route Hub state and mirror connection id (None/0 in mock handlers).
-    priv hub_state: Option<view std.sync.Shared<std.sync.Mutex<vein.ws.HubState>>> = Option.None,
+    /// Borrowed partitioned Hub view and mirror connection id (None/0 in mock handlers).
+    priv hub_state: Option<view vein.ws.Hub> = Option.None,
     priv hub_id: u64 = 0u64,
     /// Recovery session key selected for this route session ("" when sessions are disabled).
     priv session_key: str = "",
