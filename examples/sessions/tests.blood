@@ -9,15 +9,18 @@ test "sessions example: login sets a cookie, /account/me reads it, logout revoke
         assert denied.text() == r#"{"error":"login required"}"#
         assert vein.post_json("/login", r#"{"username":"ada","password":"nope"}"#).status == 401
 
-        // A successful login creates a session and sets the `sid` cookie.
+        // A successful login creates a session with a random 48-hex-character ID and sets the
+        // `sid` cookie.
         let login = vein.post_json("/login", r#"{"username":"ada","password":"lovelace"}"#)
         assert login.status == 200
-        assert login.text() == r#"{"user":"ada","session":"sid-1"}"#
         let set_cookie = login.header("Set-Cookie") ?? ""
-        assert set_cookie.starts_with("sid=sid-1;")
+        assert set_cookie.starts_with("sid=")
         assert set_cookie.contains("HttpOnly")
         let cookie: str = set_cookie.split(";")[0u64].clone()
-        assert cookie == "sid=sid-1"
+        let sid: str = cookie[4u64..].clone()
+        assert sid.len() == 48u64
+        assert !sid.starts_with("sid-")
+        assert login.text() == "{\"user\":\"ada\",\"session\":\"$sid\"}"
 
         // The cookie authenticates the guarded group.
         let me_req = vein.request("GET", "/account/me", headers: "Cookie: $cookie")
@@ -31,8 +34,13 @@ test "sessions example: login sets a cookie, /account/me reads it, logout revoke
         // A second login gets a distinct session; logout only revokes its own cookie.
         let login2 = vein.post_json("/login", r#"{"username":"admin","password":"s3cret"}"#)
         assert login2.status == 200
-        assert login2.text() == r#"{"user":"admin","session":"sid-2"}"#
-        let cookie2: str = (login2.header("Set-Cookie") ?? "sid=sid-2;").split(";")[0u64].clone()
+        let set_cookie2 = login2.header("Set-Cookie") ?? ""
+        assert set_cookie2.starts_with("sid=")
+        let cookie2: str = set_cookie2.split(";")[0u64].clone()
+        let sid2: str = cookie2[4u64..].clone()
+        assert sid2.len() == 48u64
+        assert sid2 != sid
+        assert login2.text() == "{\"user\":\"admin\",\"session\":\"$sid2\"}"
         let out_req = vein.request("POST", "/account/logout", headers: "Cookie: $cookie")
         assert out_req.status == 200
         assert out_req.text() == r#"{"message":"logged out"}"#

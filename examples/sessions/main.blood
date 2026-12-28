@@ -1,8 +1,9 @@
 namespace vein.examples.sessions
 
-// Cookie sessions: `POST /login` checks credentials, creates a session in the engine's shared
-// store and sets an HttpOnly `sid` cookie; `require_session` middleware guards the `/account`
-// group; `POST /account/logout` deletes the session and expires the cookie.
+// Cookie sessions: `POST /login` checks credentials, creates a session with a random
+// unguessable ID in the engine's shared store and sets an HttpOnly `sid` cookie;
+// `require_session` middleware guards the `/account` group; `POST /account/logout` deletes the
+// session and expires the cookie.
 //
 // Run from the workspace root with `blood run examples/sessions/main.blood` (PORT overrides :8080), then:
 //   curl -i -c cookies.txt -X POST http://localhost:8080/login \
@@ -74,11 +75,9 @@ pub fn login(mut c: vein.Context) {
         c.abort_with_json(401u16, ErrorBody { error: "invalid credentials" })
         return
     }
-    let seq: u64 = (c.store_get<u64>("session_seq") ?? 0u64) + 1u64
-    c.store_set("session_seq", seq)
-    let sid: str = ""
-    sid.push("sid-")
-    sid.push_u64(seq)
+    // 24 random bytes (48 hex chars) from the engine generator. Seeded by `e.seed_entropy()`
+    // in `main`; the generator's store counter also keeps concurrent logins distinct.
+    let sid: str = c.random_hex(24u64)
     c.store_set("session/$sid", SessionUser { user: input.username.clone() })
     c.set_cookie(SESSION_COOKIE, sid, SESSION_TTL_SECS)
     c.json(200u16, LoginReply { user: input.username.clone(), session: sid })
@@ -113,6 +112,7 @@ pub fn app() -> vein.Engine {
 pub fn main() -> u8 {
     let e = app()
     provide { std.sys.Host } {
+        e.seed_entropy()
         let port: str = std.sys.Env.var("PORT") ?? ":8080"
         let result: Result<(), vein.Error> = try vein.run(move e, port)
         match result {
