@@ -102,6 +102,7 @@ priv fn Engine.from_shared(move s: EngineShared) -> Engine {
         ws_cluster_config: Option.None,
         ws_cluster_port: 0u16,
         ws_cluster_peers: [],
+        heap_trim_interval_ms: 0u64,
         auto_options: false,
         template_filters: [],
         openapi_servers: [],
@@ -314,9 +315,27 @@ priv fn watcher_pending(opt: Option<std.sys.SignalWatcher>) -> bool needs { std.
     }
 }
 
+/// Options for a listener shared by several reactors. A full reactor must pause its own
+/// listener registration (`queue_at_cap`) instead of accepting and immediately closing
+/// connections that another reactor with spare capacity could serve. Header-only accept-close
+/// on a shared listener also lets a full reactor starve its peers under a connect flood.
+priv fn shared_listener_options(options: http.ServeOptions, shared: bool) -> http.ServeOptions {
+    let out: http.ServeOptions = options
+    if shared {
+        out.config.queue_at_cap = true
+    }
+    out
+}
+
+/// Shared threaded listeners need a deep kernel backlog: a multi-shard connect flood can
+/// queue faster than shard reactors accept, and the pkg/http single-listener backlog (1024)
+/// overflows under bursts, turning the flood into client connect failures / SYN retries.
+priv const MT_LISTEN_BACKLOG: i32 = 32_768
+
 /// Opens and configures the shared non-blocking listener; returns `Err(MT_SHARD_IO)` on failure.
 priv fn mt_bind_listener(addr: u32, port: u16) -> Result<std.os.Fd, u64> needs { std.sys.Net } {
-    let res: Result<std.os.Fd, std.sys.IoError> = try http.listen_on(addr, port)
+    let listen_addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port)
+    let res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(listen_addr, std.sys.ListenOptions { backlog: MT_LISTEN_BACKLOG })
     let listener: std.os.Fd = match res {
         .Ok(fd) => fd,
         .Err(_) => return Result.Err(MT_SHARD_IO),
@@ -375,8 +394,10 @@ priv fn mt_serve_bound(
     cluster_cfg: Option<vein.ws.ClusterConfig>,
     cluster_port: u16,
     move cluster_peers: Vec<(u32, u16)>,
+    heap_trim_ms: u64,
 ) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } {
-    let bound: Result<std.os.Fd, u64> = mt_bind_listener(options.addr, port)
+    let run_options: http.ServeOptions = shared_listener_options(options, eff_threads > 1u64)
+    let bound: Result<std.os.Fd, u64> = mt_bind_listener(run_options.addr, port)
     let listener: std.os.Fd = match bound {
         .Ok(fd) => fd,
         .Err(code) => return code,
@@ -395,7 +416,7 @@ priv fn mt_serve_bound(
         // Ticker task: runs on_tick once per due interval while shards are alive. Main task
         // watches signals and shutdown and stops the ticker without calling user code.
         let ticker: std.tasks.Task<u64, std.tasks.NoError> = fork {
-            let eff_tick: Option<u64> = normalize_tick_ms(options.tick_ms)
+            let eff_tick: Option<u64> = normalize_tick_ms(run_options.tick_ms)
             let next_tick_ms: u64 = first_tick_at(eff_tick, std.sys.Clock.now() / 1_000_000u64)
             let ticks: u64 = 0u64
             while std.sync.Atomic.load(tick_stop, std.sync.Ordering.Acquire) == 0u64 && std.sync.Atomic.load(done, std.sync.Ordering.Acquire) < eff_threads {
@@ -422,15 +443,16 @@ priv fn mt_serve_bound(
             let handle: std.tasks.Task<u64, std.tasks.NoError> = fork {
                 let shard_shared: EngineShared = EngineShared.share(shared)
                 let code: u64 = if use_workers {
-                    exchange_shard_run_workers(build, move shard_shared, lraw, options, pipe_cfg, has_sse)
+                    exchange_shard_run_workers(build, move shard_shared, lraw, run_options, pipe_cfg, has_sse)
                 } else {
-                    exchange_shard_run_plain(build, move shard_shared, lraw, options, pipe_cfg, has_sse)
+                    exchange_shard_run_plain(build, move shard_shared, lraw, run_options, pipe_cfg, has_sse)
                 }
                 let _ = done.fetch_add(1u64, std.sync.Ordering.AcqRel)
                 code
             }
             tasks.push_linear(move handle)
         }
+        let last_trim_ms: u64 = std.sys.Clock.now() / 1_000_000u64
         while std.sync.Atomic.load(done, std.sync.Ordering.Acquire) < eff_threads {
             let cluster_now: Option<vein.ws.ClusterNode> = std.mem.replace<Option<vein.ws.ClusterNode>>(mut cluster_opt, Option.None)
             match cluster_now {
@@ -446,6 +468,13 @@ priv fn mt_serve_bound(
             }
             if watch_signals && watcher_pending(sig_opt) {
                 Shutdown.request(stop)
+            }
+            if heap_trim_ms > 0u64 {
+                let trim_now: u64 = std.sys.Clock.now() / 1_000_000u64
+                if trim_now >= last_trim_ms && trim_now - last_trim_ms >= heap_trim_ms {
+                    let _ = std.mem.trim_heap()
+                    last_trim_ms = trim_now
+                }
             }
             if Shutdown.is_requested(stop) {
                 if std.sync.Atomic.load(tick_stop, std.sync.Ordering.Acquire) == 0u64 {
@@ -533,7 +562,7 @@ priv fn run_exchange_threads_core(
         let _boot: () = run_startup_hooks(e_main)
         let stop: Shutdown = Engine.shutdown_handle(e_main)
         let tick_jobs: JobQueue = Engine.job_queue(e_main)
-        let served_code: u64 = mt_serve_bound(shared, stop, eff_threads, options, port, pipe_cfg, has_sse, build, tick_jobs, on_tick, watch_signals, use_workers, e_main.ws_cluster_config.clone(), e_main.ws_cluster_port, e_main.ws_cluster_peers.clone())
+        let served_code: u64 = mt_serve_bound(shared, stop, eff_threads, options, port, pipe_cfg, has_sse, build, tick_jobs, on_tick, watch_signals, use_workers, e_main.ws_cluster_config.clone(), e_main.ws_cluster_port, e_main.ws_cluster_peers.clone(), e_main.heap_trim_interval_ms)
         JobQueue.release(move tick_jobs)
         Shutdown.release(move stop)
         err_code = served_code
@@ -571,8 +600,13 @@ priv fn mt_tls_serve_bound(
     on_tick: |u64, JobQueue| -> http.TickAction,
     watch_signals: bool,
     use_workers: bool,
+    cluster_cfg: Option<vein.ws.ClusterConfig>,
+    cluster_port: u16,
+    move cluster_peers: Vec<(u32, u16)>,
+    heap_trim_ms: u64,
     move server: tls.TlsServer,
 ) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } {
+    let run_options: http.ServeOptions = shared_listener_options(options, eff_threads > 1u64)
     let server_shared: std.sync.Shared<std.sync.Mutex<tls.TlsServer>> = std.sync.Shared.new_mutex<tls.TlsServer>(move server)
     let internal_bound: Result<std.os.Fd, u64> = mt_bind_listener(2_130_706_433u32, 0u16)
     let internal_listener: std.os.Fd = match internal_bound {
@@ -591,7 +625,7 @@ priv fn mt_tls_serve_bound(
             return MT_SHARD_IO
         },
     }
-    let external_bound: Result<std.os.Fd, u64> = mt_bind_listener(options.addr, port)
+    let external_bound: Result<std.os.Fd, u64> = mt_bind_listener(run_options.addr, port)
     let external_listener: std.os.Fd = match external_bound {
         .Ok(fd) => fd,
         .Err(code) => {
@@ -611,8 +645,9 @@ priv fn mt_tls_serve_bound(
     let tick_stop: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
     let total_tasks: u64 = eff_threads * 2u64
     let err_code: u64 = scope {
+        let cluster_opt: Option<vein.ws.ClusterNode> = mt_cluster_open(shared, cluster_cfg, cluster_port, cluster_peers)
         let ticker: std.tasks.Task<u64, std.tasks.NoError> = fork {
-            let eff_tick: Option<u64> = normalize_tick_ms(options.tick_ms)
+            let eff_tick: Option<u64> = normalize_tick_ms(run_options.tick_ms)
             let next_tick_ms: u64 = first_tick_at(eff_tick, std.sys.Clock.now() / 1_000_000u64)
             let ticks: u64 = 0u64
             while std.sync.Atomic.load(tick_stop, std.sync.Ordering.Acquire) == 0u64 && std.sync.Atomic.load(done, std.sync.Ordering.Acquire) < total_tasks {
@@ -639,9 +674,9 @@ priv fn mt_tls_serve_bound(
             let handle: std.tasks.Task<u64, std.tasks.NoError> = fork {
                 let shard_shared: EngineShared = EngineShared.share(shared)
                 let code: u64 = if use_workers {
-                    exchange_shard_run_workers(build, move shard_shared, int_raw, options, pipe_cfg, has_sse)
+                    exchange_shard_run_workers(build, move shard_shared, int_raw, run_options, pipe_cfg, has_sse)
                 } else {
-                    exchange_shard_run_plain(build, move shard_shared, int_raw, options, pipe_cfg, has_sse)
+                    exchange_shard_run_plain(build, move shard_shared, int_raw, run_options, pipe_cfg, has_sse)
                 }
                 let _ = done.fetch_add(1u64, std.sync.Ordering.AcqRel)
                 code
@@ -653,7 +688,7 @@ priv fn mt_tls_serve_bound(
                 let pserver: std.sync.Shared<std.sync.Mutex<tls.TlsServer>> = std.sync.Shared.share<std.sync.Mutex<tls.TlsServer>>(server_shared)
                 let pstop: Shutdown = Shutdown { flag: std.sync.Shared.share<std.sync.Mutex<ShutdownFlag>>(shared.shutdown) }
                 let perr: Shutdown = Shutdown { flag: std.sync.Shared.share<std.sync.Mutex<ShutdownFlag>>(shared.shutdown) }
-                let code: u64 = tls_proxy_shard_serve(ext_raw, backend_port, move pserver, move pstop, options)
+                let code: u64 = tls_proxy_shard_serve(ext_raw, backend_port, move pserver, move pstop, run_options)
                 if code != MT_SHARD_OK { Shutdown.request(perr) }
                 Shutdown.release(move perr)
                 let _ = done.fetch_add(1u64, std.sync.Ordering.AcqRel)
@@ -661,9 +696,29 @@ priv fn mt_tls_serve_bound(
             }
             tasks.push_linear(move handle)
         }
+        let last_trim_ms: u64 = std.sys.Clock.now() / 1_000_000u64
         while std.sync.Atomic.load(done, std.sync.Ordering.Acquire) < total_tasks {
+            let cluster_now: Option<vein.ws.ClusterNode> = std.mem.replace<Option<vein.ws.ClusterNode>>(mut cluster_opt, Option.None)
+            match cluster_now {
+                .Some(node) => {
+                    let _ = vein.ws.ClusterNode.poll(mut node, 0u64)
+                    let prev: Option<vein.ws.ClusterNode> = std.mem.replace<Option<vein.ws.ClusterNode>>(mut cluster_opt, Option.Some(move node))
+                    match prev {
+                        .Some(old_node) => vein.ws.ClusterNode.close(move old_node),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
             if watch_signals && watcher_pending(sig_opt) {
                 Shutdown.request(stop)
+            }
+            if heap_trim_ms > 0u64 {
+                let trim_now: u64 = std.sys.Clock.now() / 1_000_000u64
+                if trim_now >= last_trim_ms && trim_now - last_trim_ms >= heap_trim_ms {
+                    let _ = std.mem.trim_heap()
+                    last_trim_ms = trim_now
+                }
             }
             if Shutdown.is_requested(stop) {
                 if std.sync.Atomic.load(tick_stop, std.sync.Ordering.Acquire) == 0u64 {
@@ -684,6 +739,10 @@ priv fn mt_tls_serve_bound(
             }
         }
         let _ticks: u64 = ticker.join_ok()
+        match cluster_opt {
+            .Some(node) => vein.ws.ClusterNode.close(move node),
+            .None => {},
+        }
         code
     }
     let _ = std.sync.Atomic.into_inner<u64>(move tick_stop)
@@ -748,7 +807,7 @@ priv fn run_exchange_tls_threads_core(
         let _boot: () = run_startup_hooks(e_main)
         let stop: Shutdown = Engine.shutdown_handle(e_main)
         let tick_jobs: JobQueue = Engine.job_queue(e_main)
-        let served_code: u64 = mt_tls_serve_bound(shared, stop, eff_threads, options, port, pipe_cfg, has_sse, build, tick_jobs, on_tick, watch_signals, use_workers, move server)
+        let served_code: u64 = mt_tls_serve_bound(shared, stop, eff_threads, options, port, pipe_cfg, has_sse, build, tick_jobs, on_tick, watch_signals, use_workers, e_main.ws_cluster_config.clone(), e_main.ws_cluster_port, e_main.ws_cluster_peers.clone(), e_main.heap_trim_interval_ms, move server)
         JobQueue.release(move tick_jobs)
         Shutdown.release(move stop)
         err_code = served_code

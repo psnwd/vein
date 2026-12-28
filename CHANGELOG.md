@@ -16,9 +16,19 @@ version heading before tagging a release.
 - **Supervisor-owned WebSocket cluster node**: `Engine.set_websocket_cluster(bind_port, config, peers)`
   lets `run_exchange_threads*` / `run_exchange_workers_threads*` bind a `vein.ws.ClusterNode`
   over the shared WebSocket route Hub, dial peer nodes and poll federation events on the
-  supervisor thread. Local room/topic broadcasts cross process boundaries and remote events
-  apply once with `(origin, seq)` deduplication. The TLS threaded runner currently leaves
-  cluster federation to a cleartext transport.
+  supervisor thread for both cleartext and TLS threaded runners. Local room/topic broadcasts
+  cross process boundaries and remote events apply once with `(origin, seq)` deduplication.
+- **Shared-listener connection-cap pausing**: multi-shard threaded servers
+  (`run_exchange_threads*`, `run_exchange_workers_threads*`, and TLS variants) force
+  `Config.queue_at_cap` for their shared listener. A shard at its `max_conns` cap now disarms
+  its own listener registration and leaves waiting connections for shards with spare capacity,
+  instead of accepting and immediately closing connections that another shard could serve
+  (which could starve peers under a connect flood, especially on Windows). Threaded listeners
+  also use a 32,768 backlog instead of `pkg/http`'s 1,024 to absorb connect bursts.
+- **Optional supervisor heap trimming**: `Engine.set_heap_trim_interval(interval_ms)` asks the
+  supervisor of threaded servers to call best-effort `std.mem.trim_heap()` periodically
+  (`0` disables, the default). It runs outside shard reactors; whether pages are returned is
+  allocator/OS dependent.
 - **Named worker route helpers**: `put_worker_named`, `patch_worker_named`,
   `delete_worker_named` and `head_worker_named` complete the named worker-route builder set
   alongside `get_worker_named` / `post_worker_named` so an application `http.WorkerHandler`

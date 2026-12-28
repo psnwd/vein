@@ -64,6 +64,14 @@ pub fn Engine.server_config(e: Engine) -> ServerConfig {
     e.server_cfg.clone()
 }
 
+/// Requests a best-effort host allocator trim every `interval_ms` on the supervisor task of
+/// `run_exchange_threads*` / `run_exchange_tls_threads*` (`0` disables, the default). Useful on
+/// long-lived servers whose connection high-water mark leaves allocator pages resident after
+/// traffic drains. Trims run outside every shard reactor, so request handling is not paused.
+pub fn Engine.set_heap_trim_interval(mut e: Engine, interval_ms: u64) {
+    e.heap_trim_interval_ms = interval_ms
+}
+
 /// Shared flag behind `Shutdown`, `Engine.request_shutdown` and `Context.request_shutdown`.
 @derive(Copy)
 priv struct ShutdownFlag {

@@ -255,9 +255,10 @@ loop {
 - In a multi-threaded `Engine` server, the supervisor can own the node for you:
   `e.set_websocket_cluster(bind_port, ClusterConfig { node_id, auth_token, reconnect_ms, ... }, peers)`
   binds `ClusterNode` over the engine's shared WebSocket route Hub, connects the `(addr_bits, port)`
-  peers and polls it alongside the shards. This is the supported way to run a multi-process
-  federation mesh without a separate event loop; an ordinary single-process `Engine.websocket_hub`
-  or separate `ClusterNode` loop works for custom servers.
+  peers and polls it alongside the shards. Both cleartext and TLS threaded runners own this
+  supervisor node. This is the supported way to run a multi-process federation mesh without a
+  separate event loop; an ordinary single-process `Engine.websocket_hub` or separate
+  `ClusterNode` loop works for custom servers.
 - `Hub.enable_federation(hub, node_id)` is called by `ClusterNode.bind`; local broadcasts and
   publishes are recorded in a bounded federation outbox (excluded broadcasts are not federated).
 - Peers exchange length-prefixed binary envelopes carrying origin, sequence, target (all / room /
@@ -327,7 +328,9 @@ cancelled or the engine's `Shutdown` is requested.
 `run_exchange_tls_threads(build, addr, threads, tls_server)` (and `_with`, `_on_signals`,
 `_on_signals_with`, plus `run_exchange_tls_workers_threads*` for worker routes) runs `threads` TLS
 1.3 front-proxy shards and `threads` internal cleartext Exchange shards over one shared store,
-shutdown flag, telemetry, cron state and partitioned WebSocket Hub. `threads == 0` selects CPU
+shutdown flag, telemetry, cron state and partitioned WebSocket Hub. If the builder calls
+`Engine.set_websocket_cluster`, the supervisor also owns and polls the cross-process
+`ClusterNode`, so federation works through TLS endpoints without a separate cleartext server. `threads == 0` selects CPU
 parallelism; the `_with` form takes the same `|u64, JobQueue| -> http.TickAction` hook as the
 cleartext threaded entry points. The configured `tls.TlsServer` is shared by the proxy shards and
 closed when the last shard exits. `Engine.run_exchange_tls` remains available as the

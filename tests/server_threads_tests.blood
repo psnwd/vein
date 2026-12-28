@@ -36,6 +36,14 @@ pub fn mt_notify(mut c: Context) {
     c.string(200u16, "ok")
 }
 
+test "mt: shared listener options pause full shards at the connection cap" {
+    let base: http.ServeOptions = http.ServeOptions {}
+    let single: http.ServeOptions = shared_listener_options(base, false)
+    let shared: http.ServeOptions = shared_listener_options(base, true)
+    assert !single.config.queue_at_cap
+    assert shared.config.queue_at_cap
+}
+
 priv fn mt_wait_ready(port: u16) needs { std.sys.Net, std.tasks.Tasks } {
     for _i in 0..500u64 {
         let c_opt: Option<std.os.Fd> = live_connect(port)

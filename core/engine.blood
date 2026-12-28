@@ -159,6 +159,8 @@ pub struct Engine {
     priv ws_cluster_config: Option<vein.ws.ClusterConfig> = Option.None,
     priv ws_cluster_port: u16 = 0u16,
     priv ws_cluster_peers: Vec<(u32, u16)> = [],
+    /// Best-effort allocator heap trim interval for threaded servers (`0` disables).
+    priv heap_trim_interval_ms: u64 = 0u64,
     /// Whether automatic `OPTIONS` responses list allowed methods for a path.
     priv auto_options: bool = false,
     /// Custom template filters registered with `Engine.template_filter`.
@@ -232,6 +234,7 @@ pub fn Engine.new() -> Engine {
         ws_cluster_config: Option.None,
         ws_cluster_port: 0u16,
         ws_cluster_peers: [],
+        heap_trim_interval_ms: 0u64,
         auto_options: false,
         template_filters: [],
         openapi_servers: [],
@@ -309,6 +312,7 @@ pub fn Engine.share(e: Engine) -> Engine {
         ws_cluster_config: e.ws_cluster_config.clone(),
         ws_cluster_port: e.ws_cluster_port,
         ws_cluster_peers: e.ws_cluster_peers.clone(),
+        heap_trim_interval_ms: e.heap_trim_interval_ms,
         auto_options: e.auto_options,
         template_filters: e.template_filters.clone(),
         openapi_servers: e.openapi_servers.clone(),

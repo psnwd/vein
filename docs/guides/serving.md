@@ -276,8 +276,8 @@ How the builder and shared state work:
   from the builder (use `vein.ws.ClusterNode` peer `(addr_bits, port)` tuples): the supervisor
   thread binds the cluster listener on loopback, dials each peer and polls the node alongside
   the shards, so local broadcasts/publishes cross to peer processes and remote events apply once
-  to local connections. `run_exchange_tls_threads*` currently serves WebSockets without this
-  supervisor cluster node; terminate TLS at a cleartext cluster-enabled transport when needed. The Hub is partitioned into
+  to local connections. Both the cleartext and `run_exchange_tls_threads*` runners poll this
+  supervisor cluster node. The Hub is partitioned into
   `vein.ws.HUB_PARTITIONS` (16) independent locks: connections live in id-selected partitions,
   rooms/topics/presence/sessions in hash-owned partitions, and publishes snapshot targets before
   fanning out to recipient partitions without holding two locks. Shards register reactor wakers
@@ -288,7 +288,24 @@ How the builder and shared state work:
 - **Worker variants:** each shard creates its own bounded `http.WorkerPool` and claims the
   worker lane; total worker carriers are `threads * WorkerPoolConfig.workers`, so size pools
   with the shard count in mind. Admission, `503` + `Retry-After`, response/request caps and drain
-  semantics are the same as the single-reactor worker path.
+  semantics are the same as the single-reactor worker path. For blocking handlers (database
+  queries, file or network I/O), worker tasks and reactor shards share the same `PoolTasks`
+  carrier budget: too many workers per shard multiply across shards, crowd reactors and can
+  reduce both HTTP and WebSocket throughput under mixed load. Tune the product
+  `threads * workers` against the carrier limit and keep headroom for reactors; a modest shard
+  count with several workers per pool often beats many shards with one or two workers each.
+  Admission is per shard as well (`threads * max_in_flight` total).
+- **Connection caps on a shared listener:** when more than one shard shares the listener,
+  Vein forces `Config.queue_at_cap` so a full shard pauses its own listener registration
+  instead of accepting and immediately closing new connections. Waiting connections remain in
+  the OS backlog for shards with spare capacity. Threaded listeners use a 32,768 backlog.
+  `max_conns` is the cap for each shard's pre-upgrade HTTP connections; upgraded WebSocket
+  sessions leave the reactor slab. On Windows, unpaced connection floods can still overflow
+  loopback/AFD acceptance; pace large batches or use a front proxy.
+- **Supervisor heap trimming:** `Engine.set_heap_trim_interval(ms)` calls best-effort
+  `std.mem.trim_heap()` on the supervisor task at that interval (`0` disables). It runs outside
+  reactors. Whether the OS allocator returns retained pages is platform/allocator dependent
+  (Windows `HeapCompact` did not reduce Blood runtime RSS in local testing).
 - **Transport limits:** `run_exchange_tls` (single-reactor TLS termination), `run_tls`,
   `run_unix`, `run_h2`, `run_h2_tls` and the buffered `run*` family remain single-reactor. Use
   `run_exchange_threads*` for cleartext HTTP, SSE and WebSocket routes, `run_exchange_tls_threads*`
