@@ -1,0 +1,214 @@
+namespace vein.tests
+
+// Production-readiness suite: concurrency, deterministic timing, and trace-context integrity.
+// Run on its own with:
+//   blood test tests/production_readiness_tests.blood --timeout 60
+
+pub fn pr_trace_parent_handler(mut c: vein.Context) {
+    let parent_opt: Option<otel.TraceContext> = c.trace_context()
+    let .Some(parent) = parent_opt else {
+        c.string(500u16, "no parent")
+        return
+    }
+    let child_opt: Option<otel.Span> = c.trace_start_child("pr-child", .Internal)
+    let .Some(child) = child_opt else {
+        c.string(500u16, "no child")
+        return
+    }
+    let parent_ok: bool = child.parent_span_id == .Some(parent.span.span_id)
+    let trace_ok: bool = child.context.span.trace_id == parent.span.trace_id
+    child.set_str("pr.child", "yes")
+    c.trace_finish_child(move child, 200u16)
+    let start: u64 = std.perf.now_ns()
+    while std.perf.now_ns() - start < 100_000u64 {}
+    c.string(200u16, "${parent_ok}|${trace_ok}")
+}
+
+priv fn pr_rate_worker(backend: vein.RateLimitBackend, rounds: u64, max_requests: u64) -> u64 {
+    let allowed: u64 = 0u64
+    for _ in 0..rounds {
+        let decision = backend.check("pr-key", max_requests, 60u64, 1000u64)
+        if decision.allowed { allowed += 1u64 }
+    }
+    allowed
+}
+
+priv fn pr_merge_worker(source: vein.RateLimitBackend, target: vein.RateLimitBackend, rounds: u64) -> u64 {
+    let merged: u64 = 0u64
+    for _ in 0..rounds {
+        let snap: str = source.snapshot()
+        merged += target.merge(snap)
+    }
+    merged
+}
+
+priv fn pr_cb_probe(cb: vein.CircuitBreaker, now_ms: u64, rounds: u64) -> u64 {
+    let admitted: u64 = 0u64
+    for _ in 0..rounds {
+        if cb.allow(now_ms) { admitted += 1u64 }
+    }
+    admitted
+}
+
+priv fn pr_cb_result(cb: vein.CircuitBreaker, now_ms: u64, should_fail: bool) -> bool {
+    let admitted: bool = cb.allow(now_ms)
+    if admitted {
+        if should_fail {
+            cb.record_failure(now_ms + 1u64)
+        } else {
+            cb.record_success()
+        }
+    }
+    admitted
+}
+
+test "production: concurrent rate-limit check/increment admits exactly the quota" {
+    provide { std.tasks.PoolTasks } {
+        let backend = vein.RateLimitBackend.new()
+        let allowed: u64 = scope {
+            let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
+            for i in 0..8u64 {
+                let _ = i
+                let t: std.tasks.Task<u64, std.tasks.NoError> = fork { pr_rate_worker(backend, 100u64, 300u64) }
+                tasks.push(t)
+            }
+            let total: u64 = 0u64
+            for t in move tasks {
+                total += t.join_ok()
+            }
+            total
+        }
+        assert allowed == 300u64
+        let denied = backend.check("pr-key", 300u64, 60u64, 1000u64)
+        assert !denied.allowed
+        assert denied.retry_after_ms == 60_000u64
+        vein.RateLimitBackend.release(move backend)
+    }
+}
+
+test "production: snapshot/merge during active writes keeps source accounting exact" {
+    provide { std.tasks.PoolTasks } {
+        let source = vein.RateLimitBackend.new()
+        let target = vein.RateLimitBackend.new()
+        let results: (u64, u64) = scope {
+            let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
+            for i in 0..4u64 {
+                let _ = i
+                let t: std.tasks.Task<u64, std.tasks.NoError> = fork { pr_rate_worker(source, 75u64, 200u64) }
+                tasks.push(t)
+            }
+            let merger: std.tasks.Task<u64, std.tasks.NoError> = fork { pr_merge_worker(source, target, 80u64) }
+            let allowed: u64 = 0u64
+            for t in move tasks {
+                allowed += t.join_ok()
+            }
+            let merged: u64 = merger.join_ok()
+            (allowed, merged)
+        }
+        assert results.0 == 200u64
+        assert !source.check("pr-key", 200u64, 60u64, 1000u64).allowed
+        let final_snap: str = source.snapshot()
+        let _ = target.merge(final_snap)
+        assert !target.check("pr-key", 200u64, 60u64, 1000u64).allowed
+        vein.RateLimitBackend.release(move target)
+        vein.RateLimitBackend.release(move source)
+    }
+}
+
+test "production: concurrent half-open probes never exceed the configured limit" {
+    provide { std.tasks.PoolTasks } {
+        let breaker = vein.CircuitBreaker.new(vein.CircuitBreakerConfig {
+            failure_threshold: 2u64,
+            success_threshold: 2u64,
+            open_ms: 1000u64,
+            half_open_max_calls: 2u64,
+        })
+        breaker.record_failure(0u64)
+        breaker.record_failure(1u64)
+        assert breaker.current_state() is .Open
+        // At t=1001 the breaker is eligible to move Open -> HalfOpen. All workers call allow
+        // without synchronizing so the mutex is exercised under real contention.
+        let admitted: u64 = scope {
+            let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
+            for i in 0..8u64 {
+                let _ = i
+                let t: std.tasks.Task<u64, std.tasks.NoError> = fork { pr_cb_probe(breaker, 1001u64, 12u64) }
+                tasks.push(t)
+            }
+            let total: u64 = 0u64
+            for t in move tasks {
+                total += t.join_ok()
+            }
+            total
+        }
+        assert admitted == 2u64
+        assert breaker.current_state() is .HalfOpen
+        vein.CircuitBreaker.release(move breaker)
+    }
+}
+
+test "production: circuit-breaker half-open failure wins concurrent result races" {
+    provide { std.tasks.PoolTasks } {
+        let breaker = vein.CircuitBreaker.new(vein.CircuitBreakerConfig {
+            failure_threshold: 2u64,
+            success_threshold: 100u64,
+            open_ms: 1000u64,
+            half_open_max_calls: 8u64,
+        })
+        breaker.record_failure(0u64)
+        breaker.record_failure(1u64)
+        let admitted: u64 = scope {
+            let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+            for i in 0..8u64 {
+                let should_fail: bool = i % 2u64 == 0u64
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork { pr_cb_result(breaker, 1001u64, should_fail) }
+                tasks.push(t)
+            }
+            let total: u64 = 0u64
+            for t in move tasks {
+                if t.join_ok() { total += 1u64 }
+            }
+            total
+        }
+        assert admitted >= 1u64
+        assert breaker.current_state() is .Open
+        assert breaker.open_remaining_ms(1001u64) == 1000u64
+        vein.CircuitBreaker.release(move breaker)
+    }
+}
+
+test "production: shared limiter clock boundaries and rollback are deterministic" {
+    let backend = vein.RateLimitBackend.new()
+    let first = backend.check("boundary", 2u64, 60u64, 1000u64)
+    assert first.allowed
+    assert first.remaining == 1u64
+    assert backend.check("boundary", 2u64, 60u64, 1000u64).allowed
+    let at_end = backend.check("boundary", 2u64, 60u64, 60_999u64)
+    assert !at_end.allowed
+    assert at_end.retry_after_ms == 1u64
+    let next_window = backend.check("boundary", 2u64, 60u64, 61_000u64)
+    assert next_window.allowed
+    assert next_window.remaining == 1u64
+    // A backward clock jump is treated as a new window instead of blocking forever.
+    let rolled_back = backend.check("boundary", 2u64, 60u64, 5_000u64)
+    assert rolled_back.allowed
+    assert rolled_back.remaining == 1u64
+    vein.RateLimitBackend.release(move backend)
+}
+
+test "production: tracing preserves parent-child span identity" {
+    let e = vein.new()
+    e.tracing("production-trace")
+    e.get("/pr-trace", pr_trace_parent_handler)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.request(
+            "GET", "/pr-trace",
+            headers: "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\ntracestate: vendor=abc",
+        )
+        assert r.status == 200u16
+        assert r.text() == "true|true"
+        let tp: str = r.header("traceparent") ?? ""
+        assert tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-")
+        assert r.header("tracestate") == .Some("vendor=abc")
+    }
+}

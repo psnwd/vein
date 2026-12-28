@@ -38,6 +38,8 @@ jobs:
           set -euo pipefail
           blood test --json > "$RUNNER_TEMP/blood-test.json"
           python3 .github/scripts/test-summary.py "$RUNNER_TEMP/blood-test.json"
+      - name: Run production-readiness suite
+        run: blood test tests/production_readiness_tests.blood --timeout 60
       - run: blood lint
       - name: Bench smoke
         run: blood bench -k context

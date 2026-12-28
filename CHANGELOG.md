@@ -33,6 +33,10 @@ version heading before tagging a release.
 - **Distributed rate limiting**: shareable `vein.RateLimitBackend` handles, snapshot/merge
   synchronization across processes, and `Engine.rate_limit_shared` fixed-window middleware.
 - **WebSocket namespaces**: `vein.ws.namespaced_key` and `Hub.*_ns` room/topic/presence helpers.
+- **Production-readiness suite**: `tests/production_readiness_tests.blood` exercises concurrent
+  `RateLimitBackend` check/increment and snapshot/merge, concurrent half-open `CircuitBreaker`
+  probes and result races, deterministic limiter clock boundaries/rollback and parent-child span
+  identity. Run it independently with `blood test tests/production_readiness_tests.blood`.
 - **OpenTelemetry helpers**: `Context.traceparent`, `tracestate`, `trace_context`, `trace_headers`,
   `Context.inject_trace_context`, `Context.trace_start_child` / `trace_finish_child`,
   `Engine.span_batch_stats` and `Engine.flush_otlp`.

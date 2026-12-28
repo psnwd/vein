@@ -115,3 +115,18 @@ ping/pong stay available beyond the convenience helpers. `tests/live_testkit_tes
 the whole set: buffered + exchange servers, chunked responses, SSE auth rejection and publish,
 WebSocket subprotocols, rejected upgrades and two concurrent sockets; the lower-level
 `tests/websocket_live_tests.blood` keeps exercising the frame codec and poll driver directly.
+
+## Production-readiness suite
+
+`tests/production_readiness_tests.blood` is kept separate from ordinary unit tests and can be run
+on its own:
+
+```sh
+blood test tests/production_readiness_tests.blood --timeout 60
+```
+
+It covers concurrent `RateLimitBackend` check/increment and snapshot/merge, concurrent
+`CircuitBreaker` half-open probes and success/failure races, deterministic limiter clock
+boundaries and rollback, and parent-child W3C trace identity. The components take explicit
+timestamps (`now_ms` / `now_ns`) rather than reading a real clock, so boundary tests do not use
+sleeps.

@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.25" src="https://img.shields.io/badge/Blood-0.0.25-e6194b?style=flat-square"></a>
-  <a href="#tests"><img alt="327 tests passing" src="https://img.shields.io/badge/tests-327%20passing-2ea043?style=flat-square"></a>
+  <a href="#tests"><img alt="333 tests passing" src="https://img.shields.io/badge/tests-333%20passing-2ea043?style=flat-square"></a>
   <a href="https://docs.bloodvein.xyz/"><img alt="Docs site" src="https://img.shields.io/badge/docs-docs.bloodvein.xyz-1f6feb?style=flat-square"></a>
   <a href="docs/README.md"><img alt="Local guides" src="https://img.shields.io/badge/guides-read%20the%20docs-1f6feb?style=flat-square"></a>
   <a href="docs/reference/llm-guide.md"><img alt="LLM guide" src="https://img.shields.io/badge/LLM-guide-8250df?style=flat-square"></a>
@@ -106,7 +106,7 @@ pub fn main() -> u8 {
 blood run my_app.main                   # your server on :8080 (PORT overrides)
 curl http://127.0.0.1:8080/ping         # {"message":"pong"}
 
-blood test                              # in this repo: 326 framework and example tests
+blood test                              # in this repo: 333 framework and example tests
 ```
 
 ## The API at a glance
@@ -304,14 +304,17 @@ See [`examples/README.md`](examples/README.md) for curl walkthroughs and expecte
 
 ```sh
 blood check              # typecheck framework and examples
-blood test               # 327 framework, example and workspace tests
+blood test               # 333 framework, example and workspace tests
+blood test tests/production_readiness_tests.blood --timeout 60   # concurrency and deterministic suite
 blood lint               # style and lint advice
 blood bench -k context   # micro-benchmarks in bench/benchmarks.blood
 ```
 
 The suite covers in-memory routing and binding, middleware, sessions, templates, streaming,
 SSE and WebSockets, threaded and worker serving, TLS federation, transaction and concurrency
-examples, and the live loopback testkit.
+examples, and the live loopback testkit. The separate production-readiness suite covers
+concurrent rate-limit check/increment, snapshot/merge under active writes, concurrent half-open
+circuit-breaker probes, deterministic limiter clock boundaries and parent-child trace IDs.
 
 <details>
 <summary><strong>Scope and deferred work</strong></summary>
