@@ -2,12 +2,13 @@
 
 > Vein is an HTTP web framework for Blood, built on pkg/http. It gives Blood projects routing, middleware, typed extraction and binding, validation, sessions, templates, streaming, SSE, WebSockets, graceful shutdown, TLS and HTTP/2, plus in-memory and live test helpers.
 
-Use this file as a compact map of the repository. For a single starting point suited to LLMs, read `docs/reference/llm-guide.md`. For an installable agent skill, read `docs/skills/SKILL.md`.
+Use this file as a compact map of the repository. Hosted documentation: https://docs.bloodvein.xyz/. For a single starting point suited to LLMs, read `docs/reference/llm-guide.md`. For an installable agent skill, read `docs/skills/SKILL.md`.
 
 ## Start here
 
 - [LLM guide](docs/reference/llm-guide.md): practical guide for AI assistants, with core concepts, recipes, gotchas and file map
 - [Agent skill](docs/skills/SKILL.md): skill instructions, quick API map and troubleshooting links
+- [Docs site](https://docs.bloodvein.xyz/): hosted documentation
 - [README](README.md): overview, install manifest, feature list and docs index
 - [Getting started](docs/getting-started.md): project layout, dependencies, capabilities, first server
 - [Cookbook](docs/guides/cookbook.md): short copy-paste recipes for common tasks

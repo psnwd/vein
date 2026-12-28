@@ -1,5 +1,8 @@
 # Vein documentation
 
+The hosted documentation is at **[docs.bloodvein.xyz](https://docs.bloodvein.xyz/)**. These
+repository guides mirror the same material for offline reading and versioned review.
+
 If you are new to Vein, read [Getting started](getting-started.md) first. Then open whichever
 guide matches what you are building. The [main README](../README.md) has the short tour, and
 [Cookbook](guides/cookbook.md) has small recipes you can copy.

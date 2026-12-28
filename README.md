@@ -14,14 +14,16 @@
 <p align="center">
   <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.25" src="https://img.shields.io/badge/Blood-0.0.25-e6194b?style=flat-square"></a>
   <a href="#tests"><img alt="319 tests passing" src="https://img.shields.io/badge/tests-319%20passing-2ea043?style=flat-square"></a>
-  <a href="docs/README.md"><img alt="Docs" src="https://img.shields.io/badge/docs-read%20the%20guides-1f6feb?style=flat-square"></a>
+  <a href="https://docs.bloodvein.xyz/"><img alt="Docs site" src="https://img.shields.io/badge/docs-docs.bloodvein.xyz-1f6feb?style=flat-square"></a>
+  <a href="docs/README.md"><img alt="Local guides" src="https://img.shields.io/badge/guides-read%20the%20docs-1f6feb?style=flat-square"></a>
   <a href="docs/reference/llm-guide.md"><img alt="LLM guide" src="https://img.shields.io/badge/LLM-guide-8250df?style=flat-square"></a>
 </p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#what-is-inside">Features</a> ·
-  <a href="docs/README.md">Docs</a> ·
+  <a href="https://docs.bloodvein.xyz/">Docs site</a> ·
+  <a href="docs/README.md">Local guides</a> ·
   <a href="examples/README.md">Examples</a> ·
   <a href="docs/guides/cookbook.md">Cookbook</a> ·
   <a href="#built-for-ai-agents">AI agents</a>
@@ -212,7 +214,8 @@ One namespace, one dependency, and a direct request path. The main pieces:
 
 ## Documentation
 
-Start with the short path, then open the guide for the area you are building:
+The hosted documentation lives at **[docs.bloodvein.xyz](https://docs.bloodvein.xyz/)**. The same
+guides are also in [`docs/`](docs/README.md) in this repository.
 
 <table>
   <tr>
@@ -254,7 +257,8 @@ Start with the short path, then open the guide for the area you are building:
 </table>
 
 <p align="center">
-  <a href="docs/README.md"><strong>Browse all documentation</strong></a>
+  <a href="https://docs.bloodvein.xyz/"><strong>Open docs.bloodvein.xyz</strong></a> ·
+  <a href="docs/README.md"><strong>Browse local guides</strong></a>
 </p>
 
 ## Built for AI agents
