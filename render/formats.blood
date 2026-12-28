@@ -1646,6 +1646,13 @@ pub fn Context.xml_value<T: std.Json>(mut c: Context, code: u16, root: str, valu
     set_body_text(mut c, code, "application/xml; charset=utf-8", xml_render(root, tree))
 }
 
+/// Renders `value` as XML text (`application/xml; charset=utf-8` body) without writing a
+/// response, for caching or post-processing.
+pub fn xml_string<T: std.Json>(root: str, value: T) -> str {
+    let tree: JVal = jval_from_json_text(std.json.encode(value))
+    xml_render(root, tree)
+}
+
 /// Writes `value` as block-style YAML with status `code` and `application/x-yaml; charset=utf-8`.
 pub fn Context.yaml_value<T: std.Json>(mut c: Context, code: u16, value: T) {
     let tree: JVal = jval_from_json_text(std.json.encode(value))
@@ -1665,6 +1672,13 @@ pub fn Context.toml<T: std.Json>(mut c: Context, code: u16, value: T) {
 pub fn Context.csv<T: std.Json>(mut c: Context, code: u16, value: T) {
     let tree: JVal = jval_from_json_text(std.json.encode(value))
     set_body_text(mut c, code, "text/csv; charset=utf-8", csv_render(tree))
+}
+
+/// Renders `value` as CSV text (`text/csv; charset=utf-8` body) without writing a response, for
+/// caching or post-processing.
+pub fn csv_string<T: std.Json>(value: T) -> str {
+    let tree: JVal = jval_from_json_text(std.json.encode(value))
+    csv_render(tree)
 }
 
 /// Writes `value` as MessagePack with status `code` and `application/msgpack`.

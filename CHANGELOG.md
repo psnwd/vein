@@ -36,6 +36,13 @@ version heading before tagging a release.
 - **Batched store reads**: `Context.store_get_many<T>(keys)` reads many JSON slots in small lock
   batches and decodes them outside the store lock, cutting multi-shard store contention in
   list/filter/export handlers (the `taskapi` list/filter/export paths use it).
+- **Concurrent store and response helpers**: `Context.store_incr_u64(key, delta)` and
+  `Context.store_push_u64(key, value)` perform atomic read-modify-write under one store lock
+  (safe for shared counters and id lists across shards), `Context.store_set_raw` /
+  `Context.store_get_raw` store opaque text without JSON encoding, `Context.write_text` replies
+  with an explicit content type, and `vein.csv_string` / `vein.xml_string` render CSV/XML without
+  writing a response. `taskapi` uses these for concurrency-safe sequences/id lists and a
+  per-project task-generation cache in front of list/filter/export.
 - **Built-in API reference**: opt-in `Engine.api_docs(path = "/docs")` and
   `Engine.api_docs_with(ApiDocsConfig { ... })` (disabled by default) serve a self-contained
   HTML reference at `/docs`, its OpenAPI 3 JSON at `/openapi.json`, and built-in CSS/JS/icon

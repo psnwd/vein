@@ -405,6 +405,12 @@ pub fn Context.string(mut c: Context, code: u16, text: str) {
     set_body_text(mut c, code, "text/plain; charset=utf-8", text)
 }
 
+/// Writes `text` with status `code` and a chosen `Content-Type` (useful for serving cached
+/// JSON, CSV, XML or HTML bodies without re-encoding them).
+pub fn Context.write_text(mut c: Context, code: u16, content_type: str, text: str) {
+    set_body_text(mut c, code, content_type, text)
+}
+
 /// Writes `html` with status `code` and `Content-Type: text/html; charset=utf-8`.
 pub fn Context.html(mut c: Context, code: u16, html_text: str) {
     set_body_text(mut c, code, "text/html; charset=utf-8", html_text)
@@ -689,6 +695,89 @@ pub fn Context.store_get_or<T: std.Json>(c: Context, key: str, move fallback: T)
     let found: Option<T> = c.store_get<T>(key)
     let .Some(v) = found else { return fallback }
     v
+}
+
+/// Atomically adds `delta` to the `u64` stored under `key` (missing/invalid starts at `0`) and
+/// returns the new value. One store lock acquisition, safe for counters and sequence numbers
+/// shared by concurrent multi-threaded shards.
+pub fn Context.store_incr_u64(mut c: Context, key: str, delta: u64) -> u64 {
+    std.sync.Shared.with_mutex<Store, u64>(c.store, |mut s: Store| -> u64 {
+        let cur: u64 = match s.slots.get_view(key.clone()) {
+            .Some(raw) => std.num.parse_u64(raw.trim().clone()) ?? 0u64,
+            .None => 0u64,
+        }
+        let next: u64 = cur + delta
+        let text: str = ""
+        text.push_u64(next)
+        s.slots.insert(key.clone(), text)
+        s.dirty = true
+        next
+    })
+}
+
+/// Atomically appends `value` to the `Vec<u64>` id list stored under `key` (missing/invalid
+/// starts empty) and returns the new length. The JSON array text is extended in place rather
+/// than decoded and re-encoded, keeping the store lock hold short even for long id lists.
+pub fn Context.store_push_u64(mut c: Context, key: str, value: u64) -> u64 {
+    std.sync.Shared.with_mutex<Store, u64>(c.store, |mut s: Store| -> u64 {
+        let text: str = "["
+        let len: u64 = match s.slots.get_view(key.clone()) {
+            .Some(raw_view) => {
+                let raw: str = raw_view.trim().clone()
+                let valid: bool = raw.len() >= 2u64 && raw.starts_with("[") && raw.ends_with("]")
+                if valid {
+                    let inner: str = raw[1u64..raw.len() - 1u64].trim().clone()
+                    let mut_commas: u64 = 0u64
+                    for i in 0..inner.len() {
+                        if inner.byte(i) == 44u8 { mut_commas += 1u64 }
+                    }
+                    if inner.len() > 0u64 {
+                        text.push(inner)
+                        text.push(",")
+                    }
+                    let count: u64 = if inner.len() == 0u64 {
+                        1u64
+                    } else {
+                        mut_commas + 2u64
+                    }
+                    text.push_u64(value)
+                    text.push("]")
+                    count
+                } else {
+                    text.push_u64(value)
+                    text.push("]")
+                    1u64
+                }
+            },
+            .None => {
+                text.push_u64(value)
+                text.push("]")
+                1u64
+            },
+        }
+        s.slots.insert(key.clone(), text)
+        s.dirty = true
+        len
+    })
+}
+
+/// Reads the raw text stored under `key` without JSON decoding, or `None` when missing. Pairs
+/// with `Context.store_set_raw` for cached bodies and other opaque blobs.
+pub fn Context.store_get_raw(c: Context, key: str) -> Option<str> {
+    std.sync.Shared.with_mutex<Store, Option<str>>(c.store, |mut s: Store| -> Option<str> {
+        match s.slots.get_view(key.clone()) {
+            .Some(v) => Option.Some(v.to_owned()),
+            .None => Option.None,
+        }
+    })
+}
+
+/// Stores `value` as raw text under `key` (no JSON encoding) and marks the store dirty.
+pub fn Context.store_set_raw(mut c: Context, key: str, value: str) {
+    std.sync.Shared.with_mutex<Store, ()>(c.store, |mut s: Store| -> () {
+        s.slots.insert(key.clone(), value.clone())
+        s.dirty = true
+    })
 }
 
 /// Removes `key` from the engine-wide store.

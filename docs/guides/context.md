@@ -106,7 +106,12 @@ values: `c.config_u64`, `c.config_i64`, `c.config_f64`, `c.config_bool` (boolean
 write JSON-encoded values in an engine-wide store shared by every route and request.
 `store_get_many` reads several keys under one store lock and decodes them outside the lock, so
 batch lookups in list/filter/export handlers cause much less contention across multi-threaded
-shards. Any `@derive(std.Json)` type works:
+shards. For concurrent shard-safe counters and id lists use the atomic helpers
+`c.store_incr_u64(key, delta)` and `c.store_push_u64(key, value)` (read-modify-write under one
+store lock). `c.store_set_raw(key, text)` / `c.store_get_raw(key)` store opaque text without
+JSON encoding/decoding (handy for cached response bodies), and `c.write_text(code,
+content_type, text)` replies with an explicit content type. Any `@derive(std.Json)` type
+works:
 
 ```blood
 @derive(std.Json, std.Eq, std.Show)

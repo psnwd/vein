@@ -235,7 +235,9 @@ How the builder and shared state work:
   mutex-guarded, read-heavy handlers that load many keys should use `Context.store_get_many`
   (one lock per small batch, JSON decoding outside the lock) instead of calling `store_get` in
   a loop; `store_get`/`store_set` are atomic individually, but multi-call read-modify-write
-  sequences need application-level coordination.
+  sequences need application-level coordination. Use `Context.store_incr_u64` /
+  `Context.store_push_u64` for concurrent counters and id lists, and `Context.store_set_raw` /
+  `Context.store_get_raw` for cached response bodies or other opaque text.
 - A `Shutdown` request (from a signal, `Context.request_shutdown()`, the external `Shutdown`
   handle, or a tick hook returning `http.TickAction.Stop`) drains every shard; the run call
   returns `Ok(())` after all shards and the ticker have stopped. The tick hook

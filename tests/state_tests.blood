@@ -199,3 +199,26 @@ test "store_get_many aligns keys, skips missing and invalid entries, and decodes
         assert r.text() == "one|none|two|none"
     }
 }
+
+pub fn h_atomic_store(mut c: vein.Context) {
+    let a: u64 = c.store_incr_u64("atom/count", 2u64)
+    let b: u64 = c.store_incr_u64("atom/count", 3u64)
+    let n1: u64 = c.store_push_u64("atom/ids", 7u64)
+    let n2: u64 = c.store_push_u64("atom/ids", 9u64)
+    c.store_set_raw("atom/raw", "raw\nvalue")
+    let raw: str = c.store_get_raw("atom/raw") ?? "missing"
+    let ids: Vec<u64> = c.store_get<Vec<u64>>("atom/ids") ?? []
+    let out: str = "$a|$b|$n1|$n2|$raw|${ids.len()}"
+    c.write_text(200u16, "text/x-check", out)
+}
+
+test "store_incr_u64, store_push_u64, raw slots and write_text" {
+    let e = vein.new()
+    e.get("/atomic", h_atomic_store)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/atomic")
+        assert r.status == 200
+        assert r.header("Content-Type") == .Some("text/x-check")
+        assert r.text() == "2|5|1|2|raw\nvalue|2"
+    }
+}
