@@ -12,6 +12,16 @@ pub const API_KEY_HEADER_CONFIG: str = "vein.api_key_header"
 
 /// Config key holding the JSON `JwtAuthConfig` for `require_bearer_jwt`.
 pub const JWT_AUTH_CONFIG: str = "vein.jwt"
+/// Per-field JWT config keys installed by `Engine.jwt_auth` so request-time middleware skips
+/// JSON-decoding `JWT_AUTH_CONFIG` on every request.
+pub const JWT_AUTH_ALG_CONFIG: str = "vein.jwt.algorithm"
+pub const JWT_AUTH_SECRET_CONFIG: str = "vein.jwt.secret"
+pub const JWT_AUTH_ISSUER_CONFIG: str = "vein.jwt.issuer"
+pub const JWT_AUTH_AUDIENCE_CONFIG: str = "vein.jwt.audience"
+pub const JWT_AUTH_LEEWAY_CONFIG: str = "vein.jwt.leeway_secs"
+pub const JWT_AUTH_TYP_CONFIG: str = "vein.jwt.required_typ"
+/// Config key holding a hash of the verifying config; namespaces verified-token cache entries.
+pub const JWT_AUTH_CACHE_NS_CONFIG: str = "vein.jwt.cache_ns"
 
 /// One account accepted by `Engine.basic_accounts`.
 @derive(std.Eq, std.Show)
@@ -66,9 +76,9 @@ pub fn require_basic_accounts(mut c: Context) {
         basic_accounts_reject(mut c)
         return
     }
-    let auth: str = c.get_header("Authorization").trim().clone()
-    let lower: str = std.text.ascii_lower_str(auth)
-    if !lower.starts_with("basic ") {
+    let auth_raw: str = c.get_header("Authorization")
+    let auth: str = auth_raw.trim()
+    if !has_scheme_ci(auth, "basic ") {
         basic_accounts_reject(mut c)
         return
     }
@@ -167,6 +177,19 @@ pub fn api_key_guard(mut c: Context) {
 ///     e.jwt_hs256("a-32-byte-or-longer-hmac-secret...", "https://auth.example", "api.example")
 pub fn Engine.jwt_auth(mut e: Engine, config: JwtAuthConfig) {
     e.set_config(JWT_AUTH_CONFIG, std.json.encode(config))
+    e.set_config(JWT_AUTH_ALG_CONFIG, config.algorithm)
+    e.set_config(JWT_AUTH_SECRET_CONFIG, config.secret)
+    e.set_config(JWT_AUTH_ISSUER_CONFIG, config.issuer)
+    e.set_config(JWT_AUTH_AUDIENCE_CONFIG, config.audience)
+    let leeway: str = ""
+    leeway.push_u64(config.leeway_secs)
+    e.set_config(JWT_AUTH_LEEWAY_CONFIG, leeway)
+    e.set_config(JWT_AUTH_TYP_CONFIG, config.required_typ)
+    let material: str = "${config.algorithm}|${config.secret}|${config.issuer}|${config.audience}|${config.leeway_secs}|${config.required_typ}"
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    let mb: Vec<u8> = std.bytes.of_str(material)
+    h.update(mb.view_of())
+    e.set_config(JWT_AUTH_CACHE_NS_CONFIG, hex_encode(h.finish()))
     e.use(require_bearer_jwt)
 }
 
@@ -180,29 +203,130 @@ pub fn Engine.jwt_hs256(mut e: Engine, secret: str, issuer: str, audience: str) 
     })
 }
 
-/// JWT Bearer middleware; see `Engine.jwt_auth`.
-pub fn require_bearer_jwt(mut c: Context) {
-    let raw: str = cfg_get(c, JWT_AUTH_CONFIG) ?? ""
-    if raw.len() == 0u64 {
-        jwt_reject(mut c, "invalid_token")
-        return
-    }
-    let config: JwtAuthConfig = match try std.json.decode<JwtAuthConfig>(raw) {
-        .Ok(v) => v,
-        .Err(_) => {
-            jwt_reject(mut c, "invalid_token")
-            return
+priv fn load_jwt_config(c: Context) -> Option<JwtAuthConfig> {
+    match cfg_get(c, JWT_AUTH_SECRET_CONFIG) {
+        .Some(secret) => {
+            let algorithm: str = cfg_get(c, JWT_AUTH_ALG_CONFIG) ?? "HS256"
+            let issuer: str = cfg_get(c, JWT_AUTH_ISSUER_CONFIG) ?? ""
+            let audience: str = cfg_get(c, JWT_AUTH_AUDIENCE_CONFIG) ?? ""
+            let leeway_text: str = cfg_get(c, JWT_AUTH_LEEWAY_CONFIG) ?? "0"
+            let leeway: u64 = std.num.parse_u64(leeway_text.trim()) ?? 0u64
+            let required_typ: str = cfg_get(c, JWT_AUTH_TYP_CONFIG) ?? ""
+            .Some(JwtAuthConfig { secret, algorithm, issuer, audience, leeway_secs: leeway, required_typ })
+        },
+        .None => {
+            let raw: str = cfg_get(c, JWT_AUTH_CONFIG) ?? ""
+            if raw.len() == 0u64 { return .None }
+            match try std.json.decode<JwtAuthConfig>(raw) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
         },
     }
-    let auth: str = c.get_header("Authorization").trim().clone()
-    let lower: str = std.text.ascii_lower_str(auth)
-    if !lower.starts_with("bearer ") {
+}
+
+/// ASCII case-insensitive prefix test without allocating a lowercased copy of the header.
+priv fn has_scheme_ci(text: str, lower_prefix: str) -> bool {
+    let tb: [u8] = text
+    let pb: [u8] = lower_prefix
+    if tb.len < pb.len { return false }
+    for i in 0..pb.len {
+        let b: u8 = tb[i]
+        let low: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if low != pb[i] { return false }
+    }
+    true
+}
+
+priv fn jwt_cache_get(c: Context, token: str, ns: str, now: i64) -> Option<JwtCachedEntry> {
+    if ns.len() == 0u64 { return .None }
+    std.sync.Shared.with_mutex<JwtVerifyCache, Option<JwtCachedEntry>>(
+        c.jwt_cache,
+        |mut cache: JwtVerifyCache| -> Option<JwtCachedEntry> {
+            let matched: Option<JwtCachedEntry> = match cache.entries.get_view(token) {
+                .Some(e) => {
+                    if e.ns == ns {
+                        Option.Some(e.to_owned())
+                    } else {
+                        Option.None
+                    }
+                },
+                .None => Option.None,
+            }
+            match matched {
+                .Some(entry) => match entry.expires_at {
+                    .Some(at) => {
+                        if now > at {
+                            let _ = cache.entries.remove(token.clone())
+                            Option.None
+                        } else {
+                            Option.Some(entry)
+                        }
+                    },
+                    .None => Option.Some(entry),
+                },
+                .None => Option.None,
+            }
+        },
+    )
+}
+
+priv fn jwt_cache_put(c: Context, token: str, move entry: JwtCachedEntry) {
+    std.sync.Shared.with_mutex<JwtVerifyCache, ()>(c.jwt_cache, |mut cache: JwtVerifyCache| -> () {
+        if cache.entries.len() >= 512u64 {
+            cache.entries.clear()
+        }
+        cache.entries.insert(token.clone(), move entry)
+    })
+}
+
+priv fn jwt_apply_entry(mut c: Context, entry: JwtCachedEntry) {
+    if entry.sub is .Some(sub) {
+        c.set("jwt.sub", sub.clone())
+        c.set("user", sub.clone())
+    }
+    if entry.iss is .Some(iss) {
+        c.set("jwt.iss", iss.clone())
+    }
+    if entry.aud is .Some(aud) {
+        c.set("jwt.aud", aud.clone())
+    }
+    if entry.jti is .Some(jti) {
+        c.set("jwt.jti", jti.clone())
+    }
+    c.set("auth_method", "bearer")
+    c.next()
+}
+
+/// JWT Bearer middleware; see `Engine.jwt_auth`. Successful verifications are memoized by token
+/// in the engine's shared cache (namespaced by the verifying config) so repeated requests with
+/// the same access token skip HMAC verification and claims JSON parsing while still rejecting
+/// expired tokens.
+pub fn require_bearer_jwt(mut c: Context) {
+    let auth_raw: str = c.get_header("Authorization")
+    let auth: str = auth_raw.trim()
+    if !has_scheme_ci(auth, "bearer ") {
         jwt_reject(mut c, "invalid_request")
         return
     }
     let token: str = auth[7u64..].trim().clone()
     if token.len() == 0u64 {
         jwt_reject(mut c, "invalid_request")
+        return
+    }
+    let now: i64 = c.now_unix()
+    let ns_opt: Option<str> = cfg_get(c, JWT_AUTH_CACHE_NS_CONFIG)
+    let ns: str = ns_opt ?? ""
+    if ns.len() > 0u64 {
+        let cached: Option<JwtCachedEntry> = jwt_cache_get(c, token, ns, now)
+        if cached is .Some(entry) {
+            jwt_apply_entry(mut c, entry)
+            return
+        }
+    }
+    let config_opt: Option<JwtAuthConfig> = load_jwt_config(c)
+    let .Some(config) = config_opt else {
+        jwt_reject(mut c, "invalid_token")
         return
     }
     let alg: jwt.Algorithm = match try jwt.Algorithm.parse(config.algorithm.trim()) {
@@ -219,7 +343,7 @@ pub fn require_bearer_jwt(mut c: Context) {
     }
     let policy: jwt.Validation = jwt.Validation {
         allowed_algorithms: jwt.AlgorithmSet.only(alg),
-        now: c.now_unix(),
+        now,
         leeway: config.leeway_secs,
         issuer: if config.issuer.len() > 0u64 { .Some(config.issuer.clone()) } else { .None },
         audience: if config.audience.len() > 0u64 { .Some(config.audience.clone()) } else { .None },
@@ -233,14 +357,9 @@ pub fn require_bearer_jwt(mut c: Context) {
         },
     }
     let claims: jwt.Claims = verified.claims
-    if claims.sub is .Some(sub) {
-        c.set("jwt.sub", sub.clone())
-        c.set("user", sub.clone())
-    }
-    if claims.iss is .Some(iss) {
-        c.set("jwt.iss", iss.clone())
-    }
-    if claims.aud is .Some(aud) {
+    let sub_opt: Option<str> = if claims.sub is .Some(sub) { Option.Some(sub.clone()) } else { Option.None }
+    let iss_opt: Option<str> = if claims.iss is .Some(iss) { Option.Some(iss.clone()) } else { Option.None }
+    let aud_opt: Option<str> = if claims.aud is .Some(aud) {
         let aud_text: str = match aud {
             .Single(s) => s.clone(),
             .Many(xs) => {
@@ -254,13 +373,33 @@ pub fn require_bearer_jwt(mut c: Context) {
                 out
             },
         }
-        c.set("jwt.aud", aud_text)
+        Option.Some(aud_text)
+    } else {
+        Option.None
     }
-    if claims.jti is .Some(jti) {
-        c.set("jwt.jti", jti.clone())
+    let jti_opt: Option<str> = if claims.jti is .Some(jti) { Option.Some(jti.clone()) } else { Option.None }
+    let expires_at: Option<i64> = match claims.exp {
+        .Some(exp) => {
+            let leeway_capped: u64 = std.num.min<u64>(config.leeway_secs, 9_000_000_000u64)
+            let lw: i64 = leeway_capped.to_i64()
+            let max_i64: i64 = 9_223_372_036_854_775_807i64
+            let capped: i64 = if exp > max_i64 - lw { max_i64 } else { exp + lw }
+            Option.Some(capped)
+        },
+        .None => Option.None,
     }
-    c.set("auth_method", "bearer")
-    c.next()
+    let entry: JwtCachedEntry = JwtCachedEntry {
+        ns: ns.clone(),
+        sub: sub_opt,
+        iss: iss_opt,
+        aud: aud_opt,
+        jti: jti_opt,
+        expires_at,
+    }
+    if ns.len() > 0u64 {
+        jwt_cache_put(c, token, entry.clone())
+    }
+    jwt_apply_entry(mut c, entry)
 }
 
 /// Builds the algorithm-pinned verifying key from a `JwtAuthConfig.secret`.

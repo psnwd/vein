@@ -22,14 +22,22 @@ pub struct Context {
     priv shutdown: view std.sync.Shared<std.sync.Mutex<ShutdownFlag>>,
     /// Engine-wide telemetry shared by the metrics/tracing middleware.
     priv telemetry: view std.sync.Shared<std.sync.Mutex<TelemetryState>>,
+    /// Engine-wide lock-free counter backing the request-id middleware.
+    priv request_seq: view std.sync.Shared<std.sync.Atomic<u64>>,
+    /// Shared verified-token cache backing the JWT auth middleware.
+    priv jwt_cache: view std.sync.Shared<std.sync.Mutex<JwtVerifyCache>>,
     /// Wall-clock time sampled by the layer when this request started (Unix epoch nanoseconds).
     priv now_unix_ns: u64,
-    priv config: Map<str, str>,
+    /// Registration-time config snapshot of the matched route (or the engine config for
+    /// unmatched routes). Borrowed, never cloned per request.
+    priv config: view Map<str, str>,
     priv method: http.Method,
     priv req_path: str,
     priv pattern: str,
     priv params: Vec<(str, str)>,
     priv query_pairs: Vec<(str, str)>,
+    /// Whether `query_pairs` came from strict query decoding (malformed escapes reject `Query<T>`).
+    priv query_pairs_strict: bool,
     priv handlers: Vec<fn(mut Context) -> ()>,
     priv index: u64,
     priv status: u16,
@@ -84,13 +92,16 @@ pub fn Context.from_parts(
     store: view std.sync.Shared<std.sync.Mutex<Store>>,
     shutdown: view std.sync.Shared<std.sync.Mutex<ShutdownFlag>>,
     telemetry: view std.sync.Shared<std.sync.Mutex<TelemetryState>>,
+    request_seq: view std.sync.Shared<std.sync.Atomic<u64>>,
+    jwt_cache: view std.sync.Shared<std.sync.Mutex<JwtVerifyCache>>,
     now_unix_ns: u64,
-    move config: Map<str, str>,
+    config: view Map<str, str>,
     method: http.Method,
     move req_path: str,
     move pattern: str,
     move params: Vec<(str, str)>,
     move query_pairs: Vec<(str, str)>,
+    query_pairs_strict: bool,
     move handlers: Vec<fn(mut Context) -> ()>,
 ) -> Context {
     Context {
@@ -98,13 +109,16 @@ pub fn Context.from_parts(
         store,
         shutdown,
         telemetry,
+        request_seq,
+        jwt_cache,
         now_unix_ns,
-        config: move config,
+        config,
         method,
         req_path: move req_path,
         pattern: move pattern,
         params: move params,
         query_pairs: move query_pairs,
+        query_pairs_strict,
         handlers: move handlers,
         index: 0u64,
         status: 200u16,
@@ -134,8 +148,9 @@ priv fn cfg_get(c: Context, key: str) -> Option<str> {
 priv fn set_body_text(mut c: Context, code: u16, content_type: str, text: str) {
     c.status = code
     let _ = c.headers.set("Content-Type", content_type)
-    c.body.clear()
-    c.body.push_bytes(std.bytes.of_str(text))
+    // `of_str` allocates the owned byte buffer; assign it directly instead of copying it into
+    // `c.body` a second time (cache hits and large JSON replies benefit from one fewer copy).
+    c.body = std.bytes.of_str(text)
 }
 
 // ---------------------------------------------------------------------------
@@ -367,9 +382,14 @@ pub fn Context.status(mut c: Context, code: u16) {
     c.status = code
 }
 
-/// Sets (replacing any previous value) response header `name`.
+/// Sets (replacing any previous value) response header `name`. When the header is not present
+/// yet (the common case) this appends directly instead of rebuilding the whole header block.
 pub fn Context.header_set(mut c: Context, name: str, value: str) {
-    let _ = c.headers.set(name, value)
+    if c.headers.get(name) is .None {
+        let _ = c.headers.push(name, value)
+    } else {
+        let _ = c.headers.set(name, value)
+    }
 }
 
 /// Appends response header `name: value` without replacing earlier values (for example a second
@@ -689,6 +709,33 @@ pub fn Context.store_get_many<T: std.Json>(c: Context, keys: Vec<str>) -> Vec<Op
     out
 }
 
+/// Reads the raw stored text for several keys with one store lock acquisition per batch (up to
+/// 32 keys), without JSON decoding. Returned entries align with `keys`; missing keys become
+/// `None`. Useful for handlers that need a mix of JSON and plain-text slots (for example an
+/// authorization record plus a generation counter) without separate lock round trips.
+pub fn Context.store_get_many_raw(c: Context, keys: Vec<str>) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.with_capacity<Option<str>>(keys.len())
+    let mut_i: u64 = 0u64
+    while mut_i < keys.len() {
+        let end: u64 = if mut_i + 32u64 < keys.len() { mut_i + 32u64 } else { keys.len() }
+        let found: Vec<Option<str>> = std.sync.Shared.with_mutex<Store, Vec<Option<str>>>(c.store, |mut s: Store| -> Vec<Option<str>> {
+            let raw_out: Vec<Option<str>> = Vec.with_capacity<Option<str>>(end - mut_i)
+            for i in mut_i..end {
+                match s.slots.get_view(keys[i]) {
+                    .Some(v) => raw_out.push(Option.Some(v.to_owned())),
+                    .None => raw_out.push(Option.None),
+                }
+            }
+            raw_out
+        })
+        for entry in move found {
+            out.push(move entry)
+        }
+        mut_i = end
+    }
+    out
+}
+
 /// Reads `key` from the store, or returns `fallback` when missing or invalid. Pass the fallback
 /// as `move` when it owns data: `c.store_get_or("todos", move TodoList { items: [] })`.
 pub fn Context.store_get_or<T: std.Json>(c: Context, key: str, move fallback: T) -> T {
@@ -702,7 +749,7 @@ pub fn Context.store_get_or<T: std.Json>(c: Context, key: str, move fallback: T)
 /// shared by concurrent multi-threaded shards.
 pub fn Context.store_incr_u64(mut c: Context, key: str, delta: u64) -> u64 {
     std.sync.Shared.with_mutex<Store, u64>(c.store, |mut s: Store| -> u64 {
-        let cur: u64 = match s.slots.get_view(key.clone()) {
+        let cur: u64 = match s.slots.get_view(key) {
             .Some(raw) => std.num.parse_u64(raw.trim().clone()) ?? 0u64,
             .None => 0u64,
         }
@@ -721,7 +768,7 @@ pub fn Context.store_incr_u64(mut c: Context, key: str, delta: u64) -> u64 {
 pub fn Context.store_push_u64(mut c: Context, key: str, value: u64) -> u64 {
     std.sync.Shared.with_mutex<Store, u64>(c.store, |mut s: Store| -> u64 {
         let text: str = "["
-        let len: u64 = match s.slots.get_view(key.clone()) {
+        let len: u64 = match s.slots.get_view(key) {
             .Some(raw_view) => {
                 let raw: str = raw_view.trim().clone()
                 let valid: bool = raw.len() >= 2u64 && raw.starts_with("[") && raw.ends_with("]")
@@ -765,11 +812,46 @@ pub fn Context.store_push_u64(mut c: Context, key: str, value: u64) -> u64 {
 /// with `Context.store_set_raw` for cached bodies and other opaque blobs.
 pub fn Context.store_get_raw(c: Context, key: str) -> Option<str> {
     std.sync.Shared.with_mutex<Store, Option<str>>(c.store, |mut s: Store| -> Option<str> {
-        match s.slots.get_view(key.clone()) {
+        match s.slots.get_view(key) {
             .Some(v) => Option.Some(v.to_owned()),
             .None => Option.None,
         }
     })
+}
+
+/// When the raw store value under `key` starts with `prefix`, writes the remaining bytes as the
+/// response body with status `code` and `content_type` and returns `true`. The body is copied
+/// once directly from the store slot (no intermediate owned string), which keeps versioned
+/// cached responses cheap on the hit path. Returns `false` without touching the response on a
+/// miss or version mismatch.
+pub fn Context.write_store_prefixed(
+    mut c: Context,
+    key: str,
+    prefix: str,
+    code: u16,
+    content_type: str,
+) -> bool {
+    let body: Vec<u8> = []
+    let plen: u64 = prefix.len()
+    let hit: bool = std.sync.Shared.with_mutex<Store, bool>(c.store, |mut s: Store| -> bool {
+        match s.slots.get_view(key) {
+            .Some(raw) => {
+                if raw.len() >= plen && raw[..plen] == prefix {
+                    body = std.bytes.of_str(raw[plen..raw.len()])
+                    true
+                } else {
+                    false
+                }
+            },
+            .None => false,
+        }
+    })
+    if hit {
+        c.status = code
+        let _ = c.headers.set("Content-Type", content_type)
+        c.body = move body
+    }
+    hit
 }
 
 /// Stores `value` as raw text under `key` (no JSON encoding) and marks the store dirty.
@@ -843,8 +925,8 @@ pub fn Context.bind_json<T: std.Json>(mut c: Context) -> Option<T> {
 /// Decodes the query string into `Q`, a struct with `@derive(http.Query)`, without touching the
 /// response; `None` on failure (missing required field, duplicate, malformed escape).
 pub fn Context.should_bind_query<Q: http.Query>(c: Context) -> Option<Q> {
-    let raw: str = std.bytes.to_str(c.req.query()) ?? ""
-    match try http.parse_query<Q>(raw) {
+    if !c.query_pairs_strict { return .None }
+    match try Q.from_query_pairs(c.query_pairs) {
         .Ok(v) => .Some(v),
         .Err(_) => .None,
     }
@@ -895,11 +977,7 @@ pub fn Context.bind_form<Q: http.Query>(mut c: Context) -> Option<Q> {
 /// Decodes the route parameters into `Q` (`@derive(http.Query)`) without touching the response
 ///: parameter names are matched to `Q`'s fields like query keys.
 pub fn Context.should_bind_uri<Q: http.Query>(c: Context) -> Option<Q> {
-    let pairs: Vec<(str, str)> = []
-    for pair in c.params {
-        pairs.push((pair.0.clone(), pair.1.clone()))
-    }
-    match try Q.from_query_pairs(pairs) {
+    match try Q.from_query_pairs(c.params) {
         .Ok(v) => .Some(v),
         .Err(_) => .None,
     }

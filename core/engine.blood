@@ -131,6 +131,10 @@ pub struct Engine {
     priv store: std.sync.Shared<std.sync.Mutex<Store>>,
     priv shutdown: std.sync.Shared<std.sync.Mutex<ShutdownFlag>>,
     priv telemetry: std.sync.Shared<std.sync.Mutex<TelemetryState>>,
+    /// Lock-free request counter for the request-id middleware (shared across Engine handles).
+    priv request_seq: std.sync.Shared<std.sync.Atomic<u64>>,
+    /// Shared verified-JWT cache used by the Bearer auth middleware.
+    priv jwt_cache: std.sync.Shared<std.sync.Mutex<JwtVerifyCache>>,
     priv server_cfg: ServerConfig = ServerConfig {},
     priv cfg: Map<str, str>,
     priv method_not_allowed: bool = false,
@@ -198,6 +202,8 @@ pub fn Engine.new() -> Engine {
         store: std.sync.Shared.new_mutex<Store>(Store { slots: Map.new() }),
         shutdown: std.sync.Shared.new_mutex<ShutdownFlag>(ShutdownFlag { requested: false }),
         telemetry: std.sync.Shared.new_mutex<TelemetryState>(new_telemetry_state()),
+        request_seq: std.sync.Shared.new_atomic<u64>(0u64),
+        jwt_cache: std.sync.Shared.new_mutex<JwtVerifyCache>(JwtVerifyCache { entries: Map.new() }),
         cron_jobs: [],
         cron: std.sync.Shared.new_mutex<CronState>(CronState { next: [] }),
         fairings: [],
@@ -273,6 +279,8 @@ pub fn Engine.share(e: Engine) -> Engine {
         store: std.sync.Shared.share<std.sync.Mutex<Store>>(e.store),
         shutdown: std.sync.Shared.share<std.sync.Mutex<ShutdownFlag>>(e.shutdown),
         telemetry: std.sync.Shared.share<std.sync.Mutex<TelemetryState>>(e.telemetry),
+        request_seq: std.sync.Shared.share<std.sync.Atomic<u64>>(e.request_seq),
+        jwt_cache: std.sync.Shared.share<std.sync.Mutex<JwtVerifyCache>>(e.jwt_cache),
         cron: std.sync.Shared.share<std.sync.Mutex<CronState>>(e.cron),
         server_cfg: e.server_cfg.clone(),
         cfg: e.cfg.clone(),

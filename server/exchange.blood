@@ -144,10 +144,18 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
                 .None => {},
             }
         }
-        let query_pairs: Vec<(str, str)> = http.Form.parse(raw_query)
+        let query_pairs_strict: bool = true
+        let query_pairs: Vec<(str, str)> = match try http.parse_query_pairs(raw_query) {
+            .Ok(v) => v,
+            .Err(_) => {
+                query_pairs_strict = false
+                // Lenient pairs keep `Context.query` usable on malformed escapes while strict
+                // `Query<T>` extractors reject the request.
+                http.Form.parse(raw_query)
+            },
+        }
         let params: Vec<(str, str)> = []
         let handlers: Vec<fn(mut Context) -> ()> = []
-        let config: Map<str, str> = engine.cfg.clone()
         let pattern: str = ""
         let unmatched_status: u16 = 0u16
         let unmatched_allow: str = ""
@@ -156,7 +164,6 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
         if matched {
             let r = engine.route_table[rid.to_u64()]
             pattern = r.path.clone()
-            config = r.config.clone()
             route_kind = r.kind
             for h in r.handlers { handlers.push(h) }
             for i in 0..r.params.len() {
@@ -188,6 +195,8 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
         } else {
             ""
         }
+        // Matched routes use their registration-time config snapshot; unmatched (404/405)
+        // requests use the engine's current config. Borrowed for this request, not cloned.
         let empty_rx: std.bytes.Bytes = std.bytes.Bytes.new()
         let wire: http.WireRequest = req.wire()
         let saved_req: http.Request = std.mem.replace(mut req, http.Request.from_wire(wire, move empty_rx))
@@ -197,13 +206,16 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
             engine.store,
             engine.shutdown,
             engine.telemetry,
+            engine.request_seq,
+            engine.jwt_cache,
             now_unix_ns,
-            move config,
+            request_config_view(engine, matched, rid),
             method,
             move raw_path,
             move pattern,
             move params,
             move query_pairs,
+            query_pairs_strict,
             move handlers,
         )
         c.template_filters = engine.template_filters.clone()
@@ -649,6 +661,16 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
     }
 }
 
+/// Config snapshot for one request: the matched route's registration-time map, or the engine's
+/// current map for unmatched routes. Returns a borrow so no map is cloned per request.
+priv fn request_config_view(e: Engine, matched: bool, rid: u32) -> view Map<str, str> from { e } {
+    if matched {
+        e.route_table[rid.to_u64()].config
+    } else {
+        e.cfg
+    }
+}
+
 /// Publishes SSE events queued by `Context.publish_event` through the layer's `SseHub`.
 priv fn sse_flush_published(e: Engine, mut c: Context) needs { http.SseHub } {
     let events: Vec<PublishedEvent> = c.take_published_events()
@@ -722,7 +744,7 @@ priv fn snapshot_ws_info(c: Context) -> WsOpenInfo {
         query_pairs: move query_pairs,
         headers: snapshot_request_headers(c.req),
         keys: c.keys.clone(),
-        cfg: c.config.clone(),
+        cfg: c.config.to_owned(),
         path_str: c.req_path.clone(),
         pattern: c.pattern.clone(),
     }

@@ -72,12 +72,18 @@ pub layer VeinApp(move engine: Engine): http.App, CronControl needs { std.sys.St
                 .None => {},
             }
         }
-        let query_pairs: Vec<(str, str)> = http.Form.parse(raw_query)
+        let query_pairs_strict: bool = true
+        let query_pairs: Vec<(str, str)> = match try http.parse_query_pairs(raw_query) {
+            .Ok(v) => v,
+            .Err(_) => {
+                query_pairs_strict = false
+                // Lenient pairs keep `Context.query` usable on malformed escapes while strict
+                // `Query<T>` extractors reject the request.
+                http.Form.parse(raw_query)
+            },
+        }
         let params: Vec<(str, str)> = []
         let handlers: Vec<fn(mut Context) -> ()> = []
-        // Matched routes use their registration-time snapshot; unmatched (404/405) requests use
-        // the engine's current config so engine-level middleware like CORS can read its settings.
-        let config: Map<str, str> = engine.cfg.clone()
         let pattern: str = ""
         let unmatched_status: u16 = 0u16
         let unmatched_allow: str = ""
@@ -85,7 +91,6 @@ pub layer VeinApp(move engine: Engine): http.App, CronControl needs { std.sys.St
         if matched {
             let r = engine.route_table[rid.to_u64()]
             pattern = r.path.clone()
-            config = r.config.clone()
             for h in r.handlers { handlers.push(h) }
             for i in 0..r.params.len() {
                 let raw: str = req.param(i) ?? ""
@@ -118,6 +123,8 @@ pub layer VeinApp(move engine: Engine): http.App, CronControl needs { std.sys.St
         } else {
             ""
         }
+        // Matched routes use their registration-time config snapshot; unmatched (404/405)
+        // requests use the engine's current config. Borrowed for this request, not cloned.
         let empty_rx: std.bytes.Bytes = std.bytes.Bytes.new()
         let wire: http.WireRequest = req.wire()
         let saved_req: http.Request = std.mem.replace(mut req, http.Request.from_wire(wire, move empty_rx))
@@ -127,13 +134,16 @@ pub layer VeinApp(move engine: Engine): http.App, CronControl needs { std.sys.St
             engine.store,
             engine.shutdown,
             engine.telemetry,
+            engine.request_seq,
+            engine.jwt_cache,
             now_unix_ns,
-            move config,
+            request_config_view(engine, matched, rid),
             method,
             move raw_path,
             move pattern,
             move params,
             move query_pairs,
+            query_pairs_strict,
             move handlers,
         )
         c.template_filters = engine.template_filters.clone()
@@ -365,6 +375,8 @@ priv fn drop_engine(move e: Engine) {
     std.sync.Shared.release_mutex<ShutdownFlag>(move e.shutdown)
     std.sync.Shared.release_mutex<CronState>(move e.cron)
     drop_telemetry(move e.telemetry)
+    std.sync.Shared.release_atomic<u64>(move e.request_seq)
+    std.sync.Shared.release_mutex<JwtVerifyCache>(move e.jwt_cache)
     vein.ws.Hub.release(e.ws_hub)
 }
 

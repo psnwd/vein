@@ -154,6 +154,9 @@
   `"user"` (the `sub`), `"jwt.sub"`, `"jwt.iss"`, `"jwt.aud"`, `"jwt.jti"`, and
   `"auth_method": "bearer"`. Failures answer `401` with a `WWW-Authenticate: Bearer ...` challenge.
   JWT verification uses the wall-clock time sampled when the request started (`c.now_unix()`).
+  Verified claims are memoized per engine in a bounded cache keyed by token and namespaced by the
+  verifying config (secret, algorithm, issuer, audience, leeway, typ), so repeated requests skip
+  signature/JSON verification while `exp + leeway` is still checked on every request.
 - `e.csrf()` / `e.csrf_with(CsrfConfig { ... })`: double-submit-cookie CSRF protection. Safe
   methods (`GET`/`HEAD`/`OPTIONS`/`TRACE`) ensure a token cookie (readable by JavaScript,
   `SameSite=Lax`) and expose it through `c.csrf_token()`. Unsafe methods must echo the cookie in

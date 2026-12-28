@@ -41,8 +41,14 @@ priv fn accept_q(params: str) -> u64 {
 /// `accept` picks the first offer.
 pub fn negotiate_media(accept: str, offers: [str]) -> Option<str> {
     if offers.len() == 0u64 { return .None }
-    let header: str = std.text.ascii_lower_str(accept.trim().clone())
-    if header.len() == 0u64 { return .Some(offers[0].clone()) }
+    let trimmed: str = accept.trim()
+    if trimmed.len() == 0u64 { return .Some(offers[0].clone()) }
+    // Fast path for the common exact media type or wildcard Accept header (no q-list).
+    if trimmed == "*/*" { return .Some(offers[0].clone()) }
+    for offer in offers {
+        if trimmed.eq_ignore_ascii_case(offer) { return .Some(offer.clone()) }
+    }
+    let header: str = std.text.ascii_lower_str(trimmed)
     let best_offer: Option<str> = .None
     let best_q: i64 = -1i64
     let best_spec: u64 = 999u64

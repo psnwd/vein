@@ -82,6 +82,7 @@ priv fn decimal_u64(n: u64) -> str {
 
 /// Whether `Accept-Encoding` permits gzip (honors explicit `gzip;q=0` and wildcard `*`).
 pub fn accepts_gzip(value: str) -> bool {
+    if value.len() == 0u64 { return false }
     let explicit_gzip: bool = false
     let gzip_q_zero: bool = false
     let wildcard_ok: bool = false

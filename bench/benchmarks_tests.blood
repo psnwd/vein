@@ -175,6 +175,7 @@ pub fn bench_json_decode(mut b: std.perf.Bencher) -> u64 {
 
 priv fn bench_ctx(
     e: Engine,
+    cfg: Map<str, str>,
     method: http.Method,
     target: str,
     move pattern: str,
@@ -203,24 +204,28 @@ priv fn bench_ctx(
         e.store,
         e.shutdown,
         e.telemetry,
+        e.request_seq,
+        e.jwt_cache,
         0u64,
-        Map.new(),
+        cfg,
         method,
         target.clone(),
         pattern,
         move params,
         move query_pairs,
+        true,
         move handlers,
     )
 }
 
 pub fn bench_context_handler(mut b: std.perf.Bencher) -> u64 {
     let e = Engine.new()
+    let cfg: Map<str, str> = Map.new()
     let handlers: Vec<fn(mut Context) -> ()> = [bench_ping]
     let params: Vec<(str, str)> = []
     let acc: u64 = 0u64
     while b.step() {
-        let c: Context = bench_ctx(e, http.Method.Get, "/ping", "/ping", params.clone(), handlers.clone())
+        let c: Context = bench_ctx(e, cfg, http.Method.Get, "/ping", "/ping", params.clone(), handlers.clone())
         c.next()
         acc = acc.wrapping_add(c.status.to_u64()).wrapping_add(c.body.len())
     }
@@ -230,11 +235,12 @@ pub fn bench_context_handler(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_context_middleware(mut b: std.perf.Bencher) -> u64 {
     let e = Engine.new()
+    let cfg: Map<str, str> = Map.new()
     let handlers: Vec<fn(mut Context) -> ()> = [bench_pass, bench_stamp, bench_pass, bench_ping]
     let params: Vec<(str, str)> = []
     let acc: u64 = 0u64
     while b.step() {
-        let c: Context = bench_ctx(e, http.Method.Get, "/ping", "/ping", params.clone(), handlers.clone())
+        let c: Context = bench_ctx(e, cfg, http.Method.Get, "/ping", "/ping", params.clone(), handlers.clone())
         c.next()
         acc = acc.wrapping_add(c.status.to_u64()).wrapping_add(c.body.len())
     }
@@ -244,11 +250,12 @@ pub fn bench_context_middleware(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_context_param_query(mut b: std.perf.Bencher) -> u64 {
     let e = Engine.new()
+    let cfg: Map<str, str> = Map.new()
     let handlers: Vec<fn(mut Context) -> ()> = [bench_pass, bench_user]
     let params: Vec<(str, str)> = [("id", "42")]
     let acc: u64 = 0u64
     while b.step() {
-        let c: Context = bench_ctx(e, http.Method.Get, "/users/42", "/users/:id", params.clone(), handlers.clone())
+        let c: Context = bench_ctx(e, cfg, http.Method.Get, "/users/42", "/users/:id", params.clone(), handlers.clone())
         c.next()
         let extra: str = c.query_or("page", "1")
         acc = acc.wrapping_add(c.status.to_u64()).wrapping_add(c.body.len()).wrapping_add(extra.len())

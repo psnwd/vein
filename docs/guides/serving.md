@@ -236,8 +236,12 @@ How the builder and shared state work:
   (one lock per small batch, JSON decoding outside the lock) instead of calling `store_get` in
   a loop; `store_get`/`store_set` are atomic individually, but multi-call read-modify-write
   sequences need application-level coordination. Use `Context.store_incr_u64` /
-  `Context.store_push_u64` for concurrent counters and id lists, and `Context.store_set_raw` /
-  `Context.store_get_raw` for cached response bodies or other opaque text.
+  `Context.store_push_u64` for concurrent counters and id lists, `Context.store_set_raw` /
+  `Context.store_get_raw` for cached response bodies or other opaque text,
+  `Context.store_get_many_raw` for mixed raw batch reads, and
+  `Context.write_store_prefixed` to serve a version-prefixed cached body directly from its slot.
+  The request-id middleware uses a lock-free shared atomic counter, and the JWT middleware shares
+  a bounded verified-token cache across shards.
 - A `Shutdown` request (from a signal, `Context.request_shutdown()`, the external `Shutdown`
   handle, or a tick hook returning `http.TickAction.Stop`) drains every shard; the run call
   returns `Ok(())` after all shards and the ticker have stopped. The tick hook

@@ -21,6 +21,8 @@ priv struct EngineShared {
     priv store: std.sync.Shared<std.sync.Mutex<Store>>,
     priv shutdown: std.sync.Shared<std.sync.Mutex<ShutdownFlag>>,
     priv telemetry: std.sync.Shared<std.sync.Mutex<TelemetryState>>,
+    priv request_seq: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv jwt_cache: std.sync.Shared<std.sync.Mutex<JwtVerifyCache>>,
     priv cron: std.sync.Shared<std.sync.Mutex<CronState>>,
     priv ws_hub: vein.ws.Hub,
 }
@@ -30,6 +32,8 @@ priv fn EngineShared.new() -> EngineShared {
         store: std.sync.Shared.new_mutex<Store>(Store { slots: Map.new() }),
         shutdown: std.sync.Shared.new_mutex<ShutdownFlag>(ShutdownFlag { requested: false }),
         telemetry: std.sync.Shared.new_mutex<TelemetryState>(new_telemetry_state()),
+        request_seq: std.sync.Shared.new_atomic<u64>(0u64),
+        jwt_cache: std.sync.Shared.new_mutex<JwtVerifyCache>(JwtVerifyCache { entries: Map.new() }),
         cron: std.sync.Shared.new_mutex<CronState>(CronState { next: [] }),
         ws_hub: vein.ws.Hub.new(),
     }
@@ -41,6 +45,8 @@ priv fn EngineShared.share(s: EngineShared) -> EngineShared {
         store: std.sync.Shared.share<std.sync.Mutex<Store>>(s.store),
         shutdown: std.sync.Shared.share<std.sync.Mutex<ShutdownFlag>>(s.shutdown),
         telemetry: std.sync.Shared.share<std.sync.Mutex<TelemetryState>>(s.telemetry),
+        request_seq: std.sync.Shared.share<std.sync.Atomic<u64>>(s.request_seq),
+        jwt_cache: std.sync.Shared.share<std.sync.Mutex<JwtVerifyCache>>(s.jwt_cache),
         cron: std.sync.Shared.share<std.sync.Mutex<CronState>>(s.cron),
         ws_hub: vein.ws.Hub.share(s.ws_hub),
     }
@@ -48,10 +54,12 @@ priv fn EngineShared.share(s: EngineShared) -> EngineShared {
 
 /// Releases one handle set.
 priv fn EngineShared.release(move s: EngineShared) {
-    let EngineShared { store, shutdown, telemetry, cron, ws_hub } = move s
+    let EngineShared { store, shutdown, telemetry, request_seq, jwt_cache, cron, ws_hub } = move s
     std.sync.Shared.release_mutex<Store>(move store)
     std.sync.Shared.release_mutex<ShutdownFlag>(move shutdown)
     drop_telemetry(move telemetry)
+    std.sync.Shared.release_atomic<u64>(move request_seq)
+    std.sync.Shared.release_mutex<JwtVerifyCache>(move jwt_cache)
     std.sync.Shared.release_mutex<CronState>(move cron)
     vein.ws.Hub.release(move ws_hub)
 }
@@ -59,7 +67,7 @@ priv fn EngineShared.release(move s: EngineShared) {
 /// Builds an empty, route-less Engine over `s` with `lifecycle = false` (hooks/store load/flush
 /// are run once by the multi-thread supervisor, not by each shard layer).
 priv fn Engine.from_shared(move s: EngineShared) -> Engine {
-    let EngineShared { store, shutdown, telemetry, cron, ws_hub } = move s
+    let EngineShared { store, shutdown, telemetry, request_seq, jwt_cache, cron, ws_hub } = move s
     Engine {
         route_table: [],
         middleware: [],
@@ -72,6 +80,8 @@ priv fn Engine.from_shared(move s: EngineShared) -> Engine {
         store: move store,
         shutdown: move shutdown,
         telemetry: move telemetry,
+        request_seq: move request_seq,
+        jwt_cache: move jwt_cache,
         server_cfg: ServerConfig {},
         cfg: Map.new(),
         method_not_allowed: false,

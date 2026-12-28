@@ -3,8 +3,8 @@ namespace vein
 
 /// Adds request-ID middleware to the current middleware stack. An incoming `X-Request-ID`
 /// (1..=128 bytes after trimming) is echoed; otherwise the middleware assigns `req-<n>` from a
-/// counter kept in the engine store. The id is set as the `X-Request-ID` response header and
-/// stored under the `"request_id"` context key.
+/// lock-free engine counter shared across server shards. The id is set as the `X-Request-ID`
+/// response header and stored under the `"request_id"` context key.
 pub fn Engine.request_id(mut e: Engine) {
     e.use(request_id_guard)
 }
@@ -15,8 +15,12 @@ pub fn request_id_guard(mut c: Context) {
     let id: str = if incoming.len() > 0u64 && incoming.len() <= 128u64 {
         incoming
     } else {
-        let next: u64 = c.store_get_or<u64>("vein.request_id", move 0u64) + 1u64
-        c.store_set<u64>("vein.request_id", next)
+        let next: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+            c.request_seq,
+            |a: std.sync.Atomic<u64>| -> u64 {
+                std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel) + 1u64
+            },
+        )
         let out: str = "req-"
         out.push_u64(next)
         out

@@ -222,3 +222,43 @@ test "store_incr_u64, store_push_u64, raw slots and write_text" {
         assert r.text() == "2|5|1|2|raw\nvalue|2"
     }
 }
+
+pub fn h_raw_helpers(mut c: vein.Context) {
+    c.store_set_raw("raw/a", "7\nhello")
+    let r1: Vec<Option<str>> = c.store_get_many_raw(["raw/a", "raw/missing"])
+    let first: Option<str> = r1[0].clone()
+    let a: str = first ?? ""
+    let miss: bool = r1[1] is .None
+    let seeded: str = c.store_get_raw("raw/seeded") ?? ""
+    let ok: bool = c.write_store_prefixed("raw/a", "7\n", 200u16, "text/x-raw")
+    if ok { return }
+    c.string(500u16, "$a|$miss|$seeded")
+}
+
+test "store_get_many_raw, Engine.manage_raw and write_store_prefixed" {
+    let e = vein.new()
+    e.manage_raw("raw/seeded", "seed")
+    e.get("/raw", h_raw_helpers)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/raw")
+        assert r.status == 200
+        assert r.header("Content-Type") == .Some("text/x-raw")
+        assert r.text() == "hello"
+    }
+}
+
+test "write_store_prefixed leaves the response untouched on a mismatch" {
+    let e = vein.new()
+    e.get("/raw-miss", h_raw_miss)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/raw-miss")
+        assert r.status == 409
+        assert r.text() == "fallback"
+    }
+}
+
+pub fn h_raw_miss(mut c: vein.Context) {
+    c.store_set_raw("raw/miss", "2\nbody")
+    let ok: bool = c.write_store_prefixed("raw/miss", "1\n", 200u16, "text/plain")
+    if !ok { c.write_text(409u16, "text/plain", "fallback") }
+}

@@ -299,6 +299,9 @@ test "jwt bearer middleware verifies signature, claims, and expiry" {
         let ok = vein.request("GET", "/me", headers: "Authorization: Bearer $good")
         assert ok.status == 200
         assert ok.text() == "user-42|https://auth.test|api.test"
+        let ok2 = vein.request("GET", "/me", headers: "Authorization: Bearer $good")
+        assert ok2.status == 200
+        assert ok2.text() == "user-42|https://auth.test|api.test"
         let bad_sig = vein.request("GET", "/me", headers: "Authorization: Bearer ${good}x")
         assert bad_sig.status == 401
         let exp = vein.request("GET", "/me", headers: "Authorization: Bearer $expired")

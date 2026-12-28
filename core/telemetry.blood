@@ -19,6 +19,25 @@ pub struct TelemetryState {
     priv access_log_seq: u64,
 }
 
+/// One verified Bearer token cached by the JWT middleware. `ns` identifies the verifying config
+/// (secret + algorithm + issuer/audience + validation knobs) so entries can never be reused
+/// under a different policy. `expires_at` is `exp + leeway` in Unix seconds.
+@derive(std.Eq, std.Show)
+pub struct JwtCachedEntry {
+    pub ns: str,
+    pub sub: Option<str> = Option.None,
+    pub iss: Option<str> = Option.None,
+    pub aud: Option<str> = Option.None,
+    pub jti: Option<str> = Option.None,
+    pub expires_at: Option<i64> = Option.None,
+}
+
+/// Bounded in-memory cache of verified JWT claims, shared by all server shards so repeated
+/// requests with the same token skip HMAC verification and claims JSON parsing.
+pub struct JwtVerifyCache {
+    priv entries: Map<str, JwtCachedEntry> = Map.new(),
+}
+
 /// Creates the empty telemetry state stored in `Engine.new`.
 priv fn new_telemetry_state() -> TelemetryState {
     TelemetryState { limiters: Map.new(), windows: Map.new(), access_log_seq: 0u64 }
@@ -92,37 +111,37 @@ priv fn ensure_metrics(mut st: TelemetryState) {
     }
 }
 
-/// Records one completed request in the engine's Prometheus registry.
+/// Records one completed request in the engine's Prometheus registry. Shared metric handles are
+/// taken under the telemetry lock and released before the counter/histogram updates run, so the
+/// shared mutex only guards handle lookup instead of the label hashing and series lookup.
 pub fn Context.metrics_observe(c: Context, method: str, route: str, status: u16, seconds: f64) {
     let status_text: str = ""
     status_text.push_u64(status.to_u64())
-    std.sync.Shared.with_mutex<TelemetryState, ()>(c.telemetry, |mut st: TelemetryState| -> () {
-        ensure_metrics(mut st)
-        let reqs_opt: Option<metrics.CounterVec> = std.mem.replace(mut st.requests, Option.None)
-        match move reqs_opt {
-            .Some(reqs) => {
-                reqs.inc([method.clone(), route.clone(), status_text.clone()]) ?? ()
-                let old_reqs: Option<metrics.CounterVec> = std.mem.replace(mut st.requests, Option.Some(move reqs))
-                match move old_reqs {
-                    .Some(v) => v.close(),
-                    .None => (),
+    let handles: Option<(metrics.CounterVec, metrics.HistogramVec)> =
+        std.sync.Shared.with_mutex<TelemetryState, Option<(metrics.CounterVec, metrics.HistogramVec)>>(
+            c.telemetry,
+            |mut st: TelemetryState| -> Option<(metrics.CounterVec, metrics.HistogramVec)> {
+                ensure_metrics(mut st)
+                match st.requests {
+                    .Some(reqs) => {
+                        let reqs_shared: metrics.CounterVec = metrics.CounterVec.share(reqs)
+                        match st.duration {
+                            .Some(durs) => Option.Some((move reqs_shared, metrics.HistogramVec.share(durs))),
+                            .None => {
+                                reqs_shared.close()
+                                Option.None
+                            },
+                        }
+                    },
+                    .None => Option.None,
                 }
             },
-            .None => (),
-        }
-        let durs_opt: Option<metrics.HistogramVec> = std.mem.replace(mut st.duration, Option.None)
-        match move durs_opt {
-            .Some(durs) => {
-                durs.observe([method.clone(), route.clone()], seconds) ?? ()
-                let old_durs: Option<metrics.HistogramVec> = std.mem.replace(mut st.duration, Option.Some(move durs))
-                match move old_durs {
-                    .Some(v) => v.close(),
-                    .None => (),
-                }
-            },
-            .None => (),
-        }
-    })
+        )
+    let .Some((reqs, durs)) = handles else { return }
+    reqs.inc([method.clone(), route.clone(), status_text.clone()]) ?? ()
+    durs.observe([method.clone(), route.clone()], seconds) ?? ()
+    reqs.close()
+    durs.close()
 }
 
 /// Exports the engine's Prometheus text exposition, or `None` when metrics are unavailable.

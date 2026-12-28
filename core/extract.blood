@@ -194,10 +194,9 @@ impl<T: std.Json> FromRequest for Json<T> {
 
 impl<T: http.Query> FromRequestParts for Query<T> {
     fn from_request_parts(c: Context) -> Result<Query<T>, Rejection> {
-        let raw_query: str = std.bytes.to_str(c.req.query()) ?? ""
-        match try http.parse_query<T>(raw_query) {
-            .Ok(v) => .Ok(Query<T> { value: v }),
-            .Err(_) => .Err(Rejection.bad_request("invalid query")),
+        match c.should_bind_query<T>() {
+            .Some(v) => .Ok(Query<T> { value: v }),
+            .None => .Err(Rejection.bad_request("invalid query")),
         }
     }
 }
@@ -504,6 +503,15 @@ pub fn Engine.manage<T: std.Json>(e: Engine, key: str, value: T) {
     let raw: str = std.json.encode(value)
     std.sync.Shared.with_mutex<Store, ()>(e.store, |mut s: Store| -> () {
         s.slots.insert(key.clone(), raw.clone())
+        s.dirty = true
+    })
+}
+
+/// Stores raw text under `key` at engine setup time (no JSON encoding); read it from handlers
+/// with `Context.store_get_raw` / `Context.store_get_many_raw` / `Context.write_store_prefixed`.
+pub fn Engine.manage_raw(e: Engine, key: str, value: str) {
+    std.sync.Shared.with_mutex<Store, ()>(e.store, |mut s: Store| -> () {
+        s.slots.insert(key.clone(), value.clone())
         s.dirty = true
     })
 }

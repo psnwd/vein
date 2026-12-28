@@ -43,6 +43,16 @@ version heading before tagging a release.
   with an explicit content type, and `vein.csv_string` / `vein.xml_string` render CSV/XML without
   writing a response. `taskapi` uses these for concurrency-safe sequences/id lists and a
   per-project task-generation cache in front of list/filter/export.
+- **Request hot-path and cache helpers**: per-request `Context` config snapshots are borrowed from
+  the matched route instead of cloning the config map; `Context.header_set` appends when a header
+  is absent and `set_body_text` assigns the byte buffer without an extra copy; query bindings reuse
+  the already-parsed query pairs (keeping strict URL-decoding errors), URI bindings borrow the
+  route params, and media negotiation has an allocation-free exact/wildcard fast path. New helpers
+  `Context.store_get_many_raw(keys)`, `Context.write_store_prefixed(key, prefix, code, content_type)`
+  and `Engine.manage_raw(key, text)` support versioned read-through caches that copy cached bodies
+  straight from the store slot. The request-id middleware uses a lock-free shared counter, the JWT
+  middleware memoizes verified tokens in a per-engine cache namespaced by its verifying config,
+  and metrics updates share handles out of the telemetry lock.
 - **Built-in API reference**: opt-in `Engine.api_docs(path = "/docs")` and
   `Engine.api_docs_with(ApiDocsConfig { ... })` (disabled by default) serve a self-contained
   HTML reference at `/docs`, its OpenAPI 3 JSON at `/openapi.json`, and built-in CSS/JS/icon
