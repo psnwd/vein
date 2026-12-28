@@ -57,6 +57,16 @@ pub fn Engine.schema_json(e: Engine, name: str) -> Option<str> {
     e.config("${OPENAPI_SCHEMA_PREFIX}${name}")
 }
 
+/// Returns every registered component schema as `(name, JSON)` pairs in sorted name order.
+pub fn Engine.schema_list(e: Engine) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for name in oa_sorted_config_names(e, OPENAPI_SCHEMA_PREFIX) {
+        let body: str = e.config("${OPENAPI_SCHEMA_PREFIX}${name}") ?? "{}"
+        out.push((name.clone(), body))
+    }
+    out
+}
+
 /// Registers a raw security scheme JSON object under `components.securitySchemes.<name>`.
 pub fn Engine.openapi_security_json(mut e: Engine, name: str, scheme_json: str) {
     e.set_config("${OPENAPI_SECURITY_PREFIX}${name}", scheme_json)

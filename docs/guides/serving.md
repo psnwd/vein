@@ -517,5 +517,6 @@ e.route_deprecated("list_users_v1", "Wed, 31 Dec 2026 23:59:59 GMT", "https://ap
 - `Engine.contract_snapshot()` serializes each route's method, path, version, request/response
   schemas, parameter signatures, security and deprecation to JSON. `Engine.check_contract(json)`
   returns `ContractCheck { compatible, changes }` and flags removed routes, changed schemas or
-  security, removed parameters and newly required parameters. Added routes and optional
-  parameters are compatible.
+  security, removed parameters and newly required parameters. Component schemas are compared
+  recursively: removed nested properties, type/format changes, changed required lists and
+  removed enum values are flagged; added routes and optional parameters are compatible.

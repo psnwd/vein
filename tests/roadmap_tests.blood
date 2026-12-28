@@ -36,6 +36,40 @@ pub struct RoadmapBody {
     @vein.Validate(required, min_len: 1) pub name: str,
 }
 
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct ContractItemV1 {
+    @vein.Validate(required) pub id: u64,
+    @vein.Validate(required, oneof: "open,closed") pub status: str,
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct ContractItemV2 {
+    @vein.Validate(required) pub id: str,
+    @vein.Validate(required, oneof: "open") pub status: str,
+    @vein.Validate(required) pub extra: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct ContractChildV1 {
+    @vein.Validate(required) pub name: str,
+    @vein.Validate(required) pub count: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct ContractEnvelopeV1 {
+    @vein.Validate(required, nested) pub child: ContractChildV1,
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct ContractChildV2 {
+    @vein.Validate(required) pub name: str,
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct ContractEnvelopeV2 {
+    @vein.Validate(required, nested) pub child: ContractChildV2,
+}
+
 test "roadmap: OpenAPI 3.1 output, dialect and typed schema helpers" {
     let e = vein.new()
     e.post_named("roadmap_create", "/items", roadmap_handler)
@@ -173,6 +207,52 @@ test "roadmap: contract snapshots detect breaking changes" {
     assert !missing.compatible
     assert missing.changes[0u64].contains("removed")
     empty.close()
+}
+
+test "roadmap: contract checks nested schemas, required fields and enums" {
+    let base = vein.new()
+    base.schema<ContractItemV1>("ContractItem")
+    base.get_named("roadmap_item", "/item", roadmap_handler)
+    base.route_response_schema("roadmap_item", "ContractItem")
+    let item_baseline: str = base.contract_snapshot()
+    base.close()
+
+    let same = vein.new()
+    same.schema<ContractItemV1>("ContractItem")
+    same.get_named("roadmap_item", "/item", roadmap_handler)
+    same.route_response_schema("roadmap_item", "ContractItem")
+    assert same.check_contract(item_baseline).compatible
+    same.close()
+
+    let changed = vein.new()
+    changed.schema<ContractItemV2>("ContractItem")
+    changed.get_named("roadmap_item", "/item", roadmap_handler)
+    changed.route_response_schema("roadmap_item", "ContractItem")
+    let item_check = changed.check_contract(item_baseline)
+    assert !item_check.compatible
+    let item_joined: str = std.text.join(item_check.changes, " | ")
+    assert item_joined.contains("type changed")
+    assert item_joined.contains("newly required")
+    assert item_joined.contains("enum value removed")
+    changed.close()
+
+    let nested = vein.new()
+    nested.schema<ContractEnvelopeV1>("ContractEnvelope")
+    nested.get_named("roadmap_envelope", "/envelope", roadmap_handler)
+    nested.route_response_schema("roadmap_envelope", "ContractEnvelope")
+    let nested_baseline: str = nested.contract_snapshot()
+    nested.close()
+
+    let nested_changed = vein.new()
+    nested_changed.schema<ContractEnvelopeV2>("ContractEnvelope")
+    nested_changed.get_named("roadmap_envelope", "/envelope", roadmap_handler)
+    nested_changed.route_response_schema("roadmap_envelope", "ContractEnvelope")
+    let nested_check = nested_changed.check_contract(nested_baseline)
+    assert !nested_check.compatible
+    let nested_joined: str = std.text.join(nested_check.changes, " | ")
+    assert nested_joined.contains("property removed")
+    assert nested_joined.contains("count")
+    nested_changed.close()
 }
 
 test "roadmap: tracing captures durations, child spans and outbound propagation" {

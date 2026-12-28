@@ -24,7 +24,9 @@ version heading before tagging a release.
   `Engine.route_api_version`; OpenAPI operations carry `deprecated`, `x-vein-api-version`,
   `x-vein-sunset` and `x-vein-replacement`.
 - **Contract checks**: `Engine.contract_snapshot` captures routes, schemas, parameters, security
-  and deprecation as JSON; `Engine.check_contract` flags removed routes and breaking changes.
+  and deprecation as JSON; `Engine.check_contract` flags removed routes and breaking changes,
+  including nested schema property removal, type/format changes, newly required or no-longer
+  required fields, removed enum values and parameter/security changes.
 - **Reliability primitives**: `vein.RetryPolicy` (exponential backoff, retryable statuses,
   deterministic jitter) and shared `vein.CircuitBreaker` handles with closed/open/half-open
   transitions and probe limits.
