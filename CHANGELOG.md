@@ -11,6 +11,8 @@ version heading before tagging a release.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### Added
 
 - **Supervisor-owned WebSocket cluster node**: `Engine.set_websocket_cluster(bind_port, config, peers)`

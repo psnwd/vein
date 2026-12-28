@@ -42,11 +42,11 @@ and adds one dependency to your package.
 ## Quick start
 
 **1. Add Vein to your package.** Blood has no central registry: packages are fetched from Git
-and pinned in `package.lock`. Pin the newest release tag (currently `v0.1.100`; check
+and pinned in `package.lock`. Pin the newest release tag (currently `v0.2.0`; check
 [Releases](https://github.com/psnwd/vein/releases) for a newer one):
 
 ```sh
-blood pkg add github:psnwd/vein@v0.1.100
+blood pkg add github:psnwd/vein@v0.2.0
 blood pkg lock
 ```
 
@@ -61,7 +61,7 @@ Package {
     name: "my_app"
     deps: [
         Dep { name: "vein",
-              source: .Git { url: "https://github.com/psnwd/vein.git", tag: "v0.1.100" },
+              source: .Git { url: "https://github.com/psnwd/vein.git", tag: "v0.2.0" },
               caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     grants: [
