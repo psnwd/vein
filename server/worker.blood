@@ -129,6 +129,26 @@ pub fn Engine.post_worker_named(mut e: Engine, name: str, path: str, h: fn(mut C
     e.worker_route_named("POST", name, path, h)
 }
 
+/// Named worker-offloaded `PUT` route.
+pub fn Engine.put_worker_named(mut e: Engine, name: str, path: str, h: fn(mut Context) -> ()) {
+    e.worker_route_named("PUT", name, path, h)
+}
+
+/// Named worker-offloaded `PATCH` route.
+pub fn Engine.patch_worker_named(mut e: Engine, name: str, path: str, h: fn(mut Context) -> ()) {
+    e.worker_route_named("PATCH", name, path, h)
+}
+
+/// Named worker-offloaded `DELETE` route.
+pub fn Engine.delete_worker_named(mut e: Engine, name: str, path: str, h: fn(mut Context) -> ()) {
+    e.worker_route_named("DELETE", name, path, h)
+}
+
+/// Named worker-offloaded `HEAD` route.
+pub fn Engine.head_worker_named(mut e: Engine, name: str, path: str, h: fn(mut Context) -> ()) {
+    e.worker_route_named("HEAD", name, path, h)
+}
+
 /// Worker-offloaded route for every method `Engine.any` registers.
 pub fn Engine.any_worker(mut e: Engine, path: str, h: fn(mut Context) -> ()) {
     let before: u64 = e.route_table.len()

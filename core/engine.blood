@@ -155,6 +155,10 @@ pub struct Engine {
     priv ws_session_header: str = "",
     /// Shared Hub backing route WebSocket sessions (rooms, topics, presence, recovery, federation).
     priv ws_hub: vein.ws.Hub = vein.ws.Hub.new(),
+    /// Optional cross-process WebSocket federation node polled by `run_exchange_threads*`.
+    priv ws_cluster_config: Option<vein.ws.ClusterConfig> = Option.None,
+    priv ws_cluster_port: u16 = 0u16,
+    priv ws_cluster_peers: Vec<(u32, u16)> = [],
     /// Whether automatic `OPTIONS` responses list allowed methods for a path.
     priv auto_options: bool = false,
     /// Custom template filters registered with `Engine.template_filter`.
@@ -225,6 +229,9 @@ pub fn Engine.new() -> Engine {
         ws_backpressure: .DisconnectSlowClient,
         ws_session_header: "",
         ws_hub: vein.ws.Hub.new(),
+        ws_cluster_config: Option.None,
+        ws_cluster_port: 0u16,
+        ws_cluster_peers: [],
         auto_options: false,
         template_filters: [],
         openapi_servers: [],
@@ -299,6 +306,9 @@ pub fn Engine.share(e: Engine) -> Engine {
         ws_backpressure: e.ws_backpressure,
         ws_session_header: e.ws_session_header.clone(),
         ws_hub: vein.ws.Hub.share(e.ws_hub),
+        ws_cluster_config: e.ws_cluster_config.clone(),
+        ws_cluster_port: e.ws_cluster_port,
+        ws_cluster_peers: e.ws_cluster_peers.clone(),
         auto_options: e.auto_options,
         template_filters: e.template_filters.clone(),
         openapi_servers: e.openapi_servers.clone(),
@@ -511,6 +521,22 @@ pub fn Engine.set_websocket_session_header(mut e: Engine, header_name: str) {
 /// recovery sessions, federation/ClusterNode). Release with `vein.ws.Hub.release(handle)`.
 pub fn Engine.websocket_hub(e: Engine) -> vein.ws.Hub {
     vein.ws.Hub.share(e.ws_hub)
+}
+
+/// Enables cross-process WebSocket federation for `run_exchange_threads*`. The supervisor thread
+/// binds a `vein.ws.ClusterNode` to loopback `bind_port` (`0` = ephemeral) over the engine's shared
+/// WebSocket `Hub`, connects it to every `(addr_bits, port)` peer (with `ClusterConfig.reconnect_ms`
+/// retrying lost peers), and polls it alongside the shards. Local broadcasts/publishes are
+/// forwarded to peers; remote frames are applied once to this process's connections.
+pub fn Engine.set_websocket_cluster(
+    mut e: Engine,
+    bind_port: u16,
+    config: vein.ws.ClusterConfig,
+    peers: Vec<(u32, u16)>,
+) {
+    e.ws_cluster_config = Option.Some(config.clone())
+    e.ws_cluster_port = bind_port
+    e.ws_cluster_peers = peers.clone()
 }
 
 /// Whether `set_handle_method_not_allowed(true)` is currently enabled.

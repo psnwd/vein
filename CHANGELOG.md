@@ -13,6 +13,16 @@ version heading before tagging a release.
 
 ### Added
 
+- **Supervisor-owned WebSocket cluster node**: `Engine.set_websocket_cluster(bind_port, config, peers)`
+  lets `run_exchange_threads*` / `run_exchange_workers_threads*` bind a `vein.ws.ClusterNode`
+  over the shared WebSocket route Hub, dial peer nodes and poll federation events on the
+  supervisor thread. Local room/topic broadcasts cross process boundaries and remote events
+  apply once with `(origin, seq)` deduplication. The TLS threaded runner currently leaves
+  cluster federation to a cleartext transport.
+- **Named worker route helpers**: `put_worker_named`, `patch_worker_named`,
+  `delete_worker_named` and `head_worker_named` complete the named worker-route builder set
+  alongside `get_worker_named` / `post_worker_named` so an application `http.WorkerHandler`
+  can dispatch by stable `meta.route_id`.
 - **Multi-threaded Exchange serving**: `vein.run_exchange_threads`, `_with`, `_on_signals`,
   `_on_signals_with` and the matching `run_exchange_workers_threads*` entry points serve
   cleartext HTTP, SSE and WebSocket routes on N in-process `VeinExchange` shards over one shared

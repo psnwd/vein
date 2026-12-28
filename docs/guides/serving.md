@@ -271,7 +271,13 @@ How the builder and shared state work:
   queues and wakes each owner reactor. Subscribers on every shard receive frames; the event id
   and `Last-Event-ID` replay log live in the shared store.
 - **WebSocket:** the route `vein.ws.Hub` is shared, so `hub_*` rooms, pub/sub topics, presence,
-  recovery sessions and `ClusterNode` federation span shards. The Hub is partitioned into
+  recovery sessions and `ClusterNode` federation span shards. For multi-process federation,
+  call `e.set_websocket_cluster(bind_port, vein.ws.ClusterConfig { node_id, auth_token, reconnect_ms, ... }, peers)`
+  from the builder (use `vein.ws.ClusterNode` peer `(addr_bits, port)` tuples): the supervisor
+  thread binds the cluster listener on loopback, dials each peer and polls the node alongside
+  the shards, so local broadcasts/publishes cross to peer processes and remote events apply once
+  to local connections. `run_exchange_tls_threads*` currently serves WebSockets without this
+  supervisor cluster node; terminate TLS at a cleartext cluster-enabled transport when needed. The Hub is partitioned into
   `vein.ws.HUB_PARTITIONS` (16) independent locks: connections live in id-selected partitions,
   rooms/topics/presence/sessions in hash-owned partitions, and publishes snapshot targets before
   fanning out to recipient partitions without holding two locks. Shards register reactor wakers
@@ -294,6 +300,7 @@ How the builder and shared state work:
 routes can run on Blood worker threads (`std.tasks.PoolTasks`) while normal routes, SSE and
 WebSocket sessions stay on the reactor. Register worker routes with the same route builder as
 normal routes (`get_worker`, `post_worker`, `put_worker`, `patch_worker`, `delete_worker`,
+and the matching `*_worker_named` variants including `put_worker_named`, `patch_worker_named`,
 `head_worker`, `any_worker`, `worker_route`, and their `*_named` forms):
 
 ```blood

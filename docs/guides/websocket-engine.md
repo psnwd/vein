@@ -252,6 +252,12 @@ loop {
 }
 ```
 
+- In a multi-threaded `Engine` server, the supervisor can own the node for you:
+  `e.set_websocket_cluster(bind_port, ClusterConfig { node_id, auth_token, reconnect_ms, ... }, peers)`
+  binds `ClusterNode` over the engine's shared WebSocket route Hub, connects the `(addr_bits, port)`
+  peers and polls it alongside the shards. This is the supported way to run a multi-process
+  federation mesh without a separate event loop; an ordinary single-process `Engine.websocket_hub`
+  or separate `ClusterNode` loop works for custom servers.
 - `Hub.enable_federation(hub, node_id)` is called by `ClusterNode.bind`; local broadcasts and
   publishes are recorded in a bounded federation outbox (excluded broadcasts are not federated).
 - Peers exchange length-prefixed binary envelopes carrying origin, sequence, target (all / room /

@@ -99,6 +99,9 @@ priv fn Engine.from_shared(move s: EngineShared) -> Engine {
         ws_backpressure: .DisconnectSlowClient,
         ws_session_header: "",
         ws_hub: move ws_hub,
+        ws_cluster_config: Option.None,
+        ws_cluster_port: 0u16,
+        ws_cluster_peers: [],
         auto_options: false,
         template_filters: [],
         openapi_servers: [],
@@ -328,6 +331,31 @@ priv fn mt_bind_listener(addr: u32, port: u16) -> Result<std.os.Fd, u64> needs {
     }
 }
 
+/// Opens the optional cross-process WebSocket federation node over the shared Hub.
+priv fn mt_cluster_open(
+    shared: EngineShared,
+    cfg: Option<vein.ws.ClusterConfig>,
+    bind_port: u16,
+    move peers: Vec<(u32, u16)>,
+) -> Option<vein.ws.ClusterNode> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match cfg {
+        .Some(config) => {
+            let hub: vein.ws.Hub = vein.ws.Hub.share(shared.ws_hub)
+            let res: Result<vein.ws.ClusterNode, std.sys.IoError> = vein.ws.ClusterNode.bind_loopback(bind_port, hub, config)
+            vein.ws.Hub.release(move hub)
+            let node: vein.ws.ClusterNode = match res {
+                .Ok(n) => n,
+                .Err(_) => return Option.None,
+            }
+            for peer in move peers {
+                let _ = vein.ws.ClusterNode.connect_peer(mut node, peer.0, peer.1)
+            }
+            Option.Some(move node)
+        },
+        .None => Option.None,
+    }
+}
+
 /// Runs the ticker/shard tasks/supervisor on the bound shared listener. Takes shared state and
 /// the shutdown handle by read borrow, owns only the listener/watcher/task handles locally, and
 /// always releases them before returning the shard result code (`MT_SHARD_OK` etc.).
@@ -344,6 +372,9 @@ priv fn mt_serve_bound(
     on_tick: |u64, JobQueue| -> http.TickAction,
     watch_signals: bool,
     use_workers: bool,
+    cluster_cfg: Option<vein.ws.ClusterConfig>,
+    cluster_port: u16,
+    move cluster_peers: Vec<(u32, u16)>,
 ) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } {
     let bound: Result<std.os.Fd, u64> = mt_bind_listener(options.addr, port)
     let listener: std.os.Fd = match bound {
@@ -360,6 +391,7 @@ priv fn mt_serve_bound(
     let tick_stop: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(64u64)
     std.sync.Atomic.store(tick_stop, 0u64, std.sync.Ordering.Release)
     let err_code: u64 = scope {
+        let cluster_opt: Option<vein.ws.ClusterNode> = mt_cluster_open(shared, cluster_cfg, cluster_port, cluster_peers)
         // Ticker task: runs on_tick once per due interval while shards are alive. Main task
         // watches signals and shutdown and stops the ticker without calling user code.
         let ticker: std.tasks.Task<u64, std.tasks.NoError> = fork {
@@ -400,6 +432,18 @@ priv fn mt_serve_bound(
             tasks.push_linear(move handle)
         }
         while std.sync.Atomic.load(done, std.sync.Ordering.Acquire) < eff_threads {
+            let cluster_now: Option<vein.ws.ClusterNode> = std.mem.replace<Option<vein.ws.ClusterNode>>(mut cluster_opt, Option.None)
+            match cluster_now {
+                .Some(node) => {
+                    let _ = vein.ws.ClusterNode.poll(mut node, 0u64)
+                    let prev: Option<vein.ws.ClusterNode> = std.mem.replace<Option<vein.ws.ClusterNode>>(mut cluster_opt, Option.Some(move node))
+                    match prev {
+                        .Some(old_node) => vein.ws.ClusterNode.close(move old_node),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
             if watch_signals && watcher_pending(sig_opt) {
                 Shutdown.request(stop)
             }
@@ -422,6 +466,10 @@ priv fn mt_serve_bound(
             }
         }
         let _ticks: u64 = ticker.join_ok()
+        match cluster_opt {
+            .Some(node) => vein.ws.ClusterNode.close(move node),
+            .None => {},
+        }
         code
     }
     let _ = std.sync.Atomic.into_inner<u64>(move tick_stop)
@@ -485,7 +533,7 @@ priv fn run_exchange_threads_core(
         let _boot: () = run_startup_hooks(e_main)
         let stop: Shutdown = Engine.shutdown_handle(e_main)
         let tick_jobs: JobQueue = Engine.job_queue(e_main)
-        let served_code: u64 = mt_serve_bound(shared, stop, eff_threads, options, port, pipe_cfg, has_sse, build, tick_jobs, on_tick, watch_signals, use_workers)
+        let served_code: u64 = mt_serve_bound(shared, stop, eff_threads, options, port, pipe_cfg, has_sse, build, tick_jobs, on_tick, watch_signals, use_workers, e_main.ws_cluster_config.clone(), e_main.ws_cluster_port, e_main.ws_cluster_peers.clone())
         JobQueue.release(move tick_jobs)
         Shutdown.release(move stop)
         err_code = served_code
