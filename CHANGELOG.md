@@ -111,7 +111,9 @@ version heading before tagging a release.
 
 - Updated Blood dependencies and toolchain to 0.0.25.
 - **README and docs**: the main README now shows a visual request-pipeline overview and a short
-  feature card grid; the detailed capability checklist moved to `docs/reference/features.md`.
+  feature card grid, a compact collapsible quick-start manifest, a self-contained API sample,
+  grouped documentation cards, refreshed examples and test notes, and a pre-alpha callout near the
+  top. The detailed capability checklist moved to `docs/reference/features.md`.
 
 ### Fixed
 

@@ -19,11 +19,12 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> |
-  <a href="docs/README.md">Docs</a> |
-  <a href="docs/guides/cookbook.md">Cookbook</a> |
-  <a href="examples/README.md">Examples</a> |
-  <a href="docs/reference/llm-guide.md">LLM guide</a>
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-is-inside">Features</a> ·
+  <a href="docs/README.md">Docs</a> ·
+  <a href="examples/README.md">Examples</a> ·
+  <a href="docs/guides/cookbook.md">Cookbook</a> ·
+  <a href="#built-for-ai-agents">AI agents</a>
 </p>
 
 Vein keeps a small, direct API: a router with `:params` and `*wildcards`, groups, middleware
@@ -32,6 +33,9 @@ things a real service tends to need: typed extractors and validation, sessions a
 templates, streaming and SSE, WebSockets, built-in middleware, TLS and HTTP/2, and both
 in-memory and live test helpers. It is written in idiomatic Blood, lives in one `vein` namespace,
 and adds one dependency to your package.
+
+> **Pre-alpha:** Vein and Blood are early and evolving. The TLS, crypto and HTTP/2 pieces used by
+> `pkg/http` and `pkg/tls` are unaudited, so do not expose them to hostile production traffic yet.
 
 ## Quick start
 
@@ -44,9 +48,11 @@ blood pkg add github:psnwd/vein@v0.1.100
 blood pkg lock
 ```
 
-To track unreleased changes instead, use `blood pkg add github:psnwd/vein --branch main`.
-`blood pkg add` prints the `Dep` and `Grant` lines below; the same manifest can be written by
-hand (see [Getting started](docs/getting-started.md)):
+`blood pkg add` prints the `Dep` and `Grant` lines for your manifest. To track unreleased
+changes instead, use `blood pkg add github:psnwd/vein --branch main`.
+
+<details>
+<summary><strong>Full <code>package.blood</code> manifest</strong> (for hand-written manifests)</summary>
 
 ```blood
 Package {
@@ -66,10 +72,14 @@ Package {
 }
 ```
 
+See [Getting started](docs/getting-started.md) for capabilities and grants in detail.
+
+</details>
+
 **2. Write a server.**
 
 ```blood
-namespace hello
+namespace my_app
 
 @derive(std.Json)
 pub struct Pong { pub message: str }
@@ -91,24 +101,36 @@ pub fn main() -> u8 {
 **3. Run it.**
 
 ```sh
-blood run vein.examples.hello.main      # serves /ping on :8080 (PORT overrides)
-blood test                             # 319 framework and example tests
+blood run my_app.main                   # your server on :8080 (PORT overrides)
+curl http://127.0.0.1:8080/ping         # {"message":"pong"}
+
+blood test                              # in this repo: 319 framework and example tests
 ```
 
-## A taste of the API
+## The API at a glance
 
 Typed input, validation, auth, SSE and WebSockets use the same small set of ideas: derive a
 struct, write a plain function, register it.
 
 ```blood
+@derive(std.Json)
+pub struct User {
+    pub id: u64,
+    pub name: str,
+}
+
 @derive(std.Json, http.Query, vein.Validate)
 pub struct NewUser {
     @vein.Validate(required, min_len: 2, max_len: 40) pub name: str,
     @vein.Validate(required, min: 1, max: 120) pub age: u64 = 18u64,
 }
 
+fn get_user(mut c: vein.Context) {
+    c.json(200u16, User { id: 7u64, name: "Ada".clone() })
+}
+
 fn create_user(mut c: vein.Context) {
-    let .Some(user) = c.bind_validated<NewUser>() else { return }   // 400 on bad input
+    let .Some(user) = c.bind_validated<NewUser>() else { return }   // rejects bad input
     c.json(201u16, user)
 }
 
@@ -190,28 +212,50 @@ One namespace, one dependency, and a direct request path. The main pieces:
 
 ## Documentation
 
-Full guides live in [`docs/`](docs/README.md):
+Start with the short path, then open the guide for the area you are building:
 
-| Guide | What it covers |
-|---|---|
-| [Getting started](docs/getting-started.md) | Project layout, dependency setup, first server |
-| [Feature overview](docs/reference/features.md) | Full capability checklist, moved from this README |
-| [Routing](docs/guides/routing.md) | Methods, params, constraints, groups, hosts, named routes, mounting |
-| [Context, state and binding basics](docs/guides/context.md) | Request accessors, response helpers, middleware flow, shared and typed state |
-| [Request binding](docs/guides/binding.md) | Content-type binding, `@derive(vein.Form)`, validation |
-| [Extractors and rejections](docs/guides/extractors.md) | `FromRequestParts` / `FromRequest`, built-in extractors, rejections, content negotiation |
-| [Errors, lifecycle and config](docs/guides/errors-lifecycle-config.md) | Catchers, startup and shutdown hooks, TOML/JSON/YAML/XML/`.env` config, profiles, `VEIN_*` env |
-| [Uploads and files](docs/guides/uploads-and-files.md) | Multipart parts, streaming uploads to disk, `c.file` and attachments |
-| [Cookies and sessions](docs/guides/cookies-and-sessions.md) | Cookie attributes, signed, encrypted and ring cookies, sessions |
-| [Templates and renderers](docs/guides/templates-and-renderers.md) | Layouts, partials, loops, structure formats, file templates |
-| [Middleware](docs/guides/middleware.md) | Every built-in middleware and how to write your own |
-| [Serving and transports](docs/guides/serving.md) | `run*`, `run_exchange*`, multi-threaded shards (`run_exchange_threads*`), worker routes (`run_exchange_workers*`), `ServerConfig`, shutdown, TLS, Unix sockets, HTTP/2 |
-| [API reference page](docs/guides/api-reference.md) | Opt-in built-in `/docs` page and OpenAPI JSON, config, caching and security |
-| [Streaming, SSE and WebSockets](docs/guides/streaming.md) | Chunked streams, SSE rooms and replay, WebSocket routes, proxying, Exchange testing |
-| [Testing](docs/guides/testing.md) | In-memory clients, Exchange helpers, live server/SSE/WebSocket testkit |
-| [Cookbook](docs/guides/cookbook.md) | Copy-paste recipes for common API tasks |
-| [Examples](docs/reference/examples.md) | All example programs and benchmarks |
-| [Brand and logo](docs/reference/brand.md) | Master SVGs and PNGs, palette, clear space, favicons and app icons |
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <h3>Learn</h3>
+      <ul>
+        <li><a href="docs/getting-started.md"><strong>Getting started</strong></a><br>Project layout, dependency setup, first server</li>
+        <li><a href="docs/guides/routing.md"><strong>Routing</strong></a><br>Params, constraints, groups, hosts, named routes, mounts</li>
+        <li><a href="docs/guides/context.md"><strong>Context, state and helpers</strong></a><br>Request accessors, responses, store, idempotency, config</li>
+        <li><a href="docs/guides/binding.md"><strong>Request binding</strong></a><br>JSON, forms, multipart, XML/YAML/TOML and validation</li>
+        <li><a href="docs/guides/extractors.md"><strong>Extractors and rejections</strong></a><br>Typed extraction, wrappers and content negotiation</li>
+        <li><a href="docs/guides/errors-lifecycle-config.md"><strong>Errors, lifecycle and config</strong></a><br>Catchers, hooks, fairings, config files and profiles</li>
+      </ul>
+    </td>
+    <td width="33%" valign="top">
+      <h3>Build</h3>
+      <ul>
+        <li><a href="docs/guides/uploads-and-files.md"><strong>Uploads and files</strong></a><br>Multipart parts, saved uploads and downloads</li>
+        <li><a href="docs/guides/cookies-and-sessions.md"><strong>Cookies and sessions</strong></a><br>Signed, encrypted and key-ring cookies, sessions</li>
+        <li><a href="docs/guides/templates-and-renderers.md"><strong>Templates and renderers</strong></a><br>Layouts, partials, loops and structured formats</li>
+        <li><a href="docs/guides/middleware.md"><strong>Middleware</strong></a><br>Built-in stack and your own <code>fn(mut Context)</code></li>
+        <li><a href="docs/guides/streaming.md"><strong>Streaming, SSE and WebSockets</strong></a><br>Chunked and lazy streams, SSE rooms, WebSocket routes</li>
+        <li><a href="docs/guides/websocket-engine.md"><strong>WebSocket engine</strong></a><br>Frames, hub, presence, recovery and federation</li>
+      </ul>
+    </td>
+    <td width="33%" valign="top">
+      <h3>Ship and explore</h3>
+      <ul>
+        <li><a href="docs/guides/serving.md"><strong>Serving and transports</strong></a><br>Threads, workers, shutdown, TLS, HTTP/2, Unix sockets</li>
+        <li><a href="docs/guides/api-reference.md"><strong>API reference page</strong></a><br>Built-in <code>/docs</code> and OpenAPI JSON</li>
+        <li><a href="docs/guides/testing.md"><strong>Testing</strong></a><br>In-memory clients and live loopback testkit</li>
+        <li><a href="docs/guides/cookbook.md"><strong>Cookbook</strong></a><br>Copy-paste recipes for common API tasks</li>
+        <li><a href="docs/reference/features.md"><strong>Feature overview</strong></a><br>Full capability checklist</li>
+        <li><a href="docs/reference/examples.md"><strong>Examples</strong></a><br>Runnable programs and micro-benchmarks</li>
+        <li><a href="docs/reference/brand.md"><strong>Brand and logo</strong></a><br>SVG masters, palette and icons</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <a href="docs/README.md"><strong>Browse all documentation</strong></a>
+</p>
 
 ## Built for AI agents
 
@@ -228,19 +272,27 @@ Vein ships a guide and a skill so coding assistants can start without reading ev
 
 ## Examples
 
-Runnable programs live in [`examples/`](examples/README.md), one folder each:
+Runnable programs live in [`examples/`](examples/README.md), one folder each. Every example is
+small enough to read in one sitting, and [`notes_api`](examples/notes_api/main.blood) is the
+full production-shaped walkthrough:
 
 | Example | Shows |
 |---|---|
 | [hello](examples/hello/main.blood) | JSON and text routes, path params, custom 404, graceful drain on signals |
-| [todo](examples/todo/main.blood) | REST CRUD on the shared store |
+| [todo](examples/todo/main.blood) | REST CRUD on the shared store with unique IDs and atomic updates |
 | [notes_api](examples/notes_api/main.blood) | **Full API example**: extractors, validation, rejections, catchers, lifecycle and typed state, auth, negotiation, observability |
 | [templates](examples/templates/main.blood) | Layouts, partials, loops, escaping, static CSS |
 | [auth](examples/auth/main.blood) | Basic auth, Bearer, API keys, login |
-| [sessions](examples/sessions/main.blood) | Cookie sessions with guarded groups |
+| [sessions](examples/sessions/main.blood) | Cookie sessions with guarded groups and random session IDs |
 | [uploads](examples/uploads/main.blood) | Multipart uploads, listing, downloads |
 | [stream](examples/stream/main.blood) | SSE, WebSocket echo, chunked streaming, `/shutdown` |
 | [tls](examples/tls/main.blood) | HTTPS with TLS 1.3 (`pkg/tls`, pre-alpha) |
+
+```sh
+blood run vein.examples.hello.main       # smallest JSON server
+blood run vein.examples.notes_api.main   # full API example
+blood run vein.examples.stream.main      # SSE, WebSocket and chunked streams
+```
 
 See [`examples/README.md`](examples/README.md) for curl walkthroughs and expected output.
 
@@ -253,6 +305,15 @@ blood lint               # style and lint advice
 blood bench -k context   # micro-benchmarks in bench/benchmarks.blood
 ```
 
-Some work is deferred or blocked outside this package (async handlers, socket-level request
-streaming, generic composable layers, HTTP/3, and similar). Blood's TLS and crypto packages used by
-`pkg/http` and `pkg/tls` are early pre-alpha and unaudited.
+The suite covers in-memory routing and binding, middleware, sessions, templates, streaming,
+SSE and WebSockets, threaded and worker serving, TLS federation, transaction and concurrency
+examples, and the live loopback testkit.
+
+<details>
+<summary><strong>Scope and deferred work</strong></summary>
+
+Some capabilities are deferred or blocked outside this package: async handlers, socket-level
+request streaming, generic composable layers, HTTP/3, and similar. Blood's TLS and crypto
+packages used by `pkg/http` and `pkg/tls` are early pre-alpha and unaudited.
+
+</details>
