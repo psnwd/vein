@@ -1,0 +1,35 @@
+<section class="page-heading">
+  <div>
+    <h1>{{ title }}</h1>
+    <p class="lede">{{ description }}</p>
+  </div>
+  <p class="page-stats"><strong>{{ count }}</strong> of {{ total_count }} entries</p>
+</section>
+
+<section class="filter-bar" aria-label="Filter notes">
+  <form class="search-form" method="get" action="/notes">
+    <label class="sr-only" for="q">Search notes</label>
+    <input id="q" name="q" type="search" value="{{ q }}" placeholder="Search titles, summaries and bodies">
+    {{#if active_tag}}<input type="hidden" name="tag" value="{{ active_tag }}">{{/if}}
+    <button class="button" type="submit">Search</button>
+  </form>
+  {{#if has_filters}}<a class="text-link" href="/notes">Clear filters</a>{{/if}}
+</section>
+
+<nav class="tag-filter" aria-label="Tags">
+  <a class="tag{{#if all_tags_active}} is-active{{/if}}" href="/notes">All</a>
+  {{#each tags}}<a class="tag{{#if active}} is-active{{/if}}" href="/notes?tag={{ name }}">#{{ name }}</a>{{/each}}
+</nav>
+
+{{#if q}}<p class="result-note">Entries matching “{{ q }}”</p>{{/if}}
+
+{{#if entries}}
+<div class="entry-list">
+  {{#each entries}}{{> partials/entry_card}}{{/each}}
+</div>
+{{else}}
+<div class="empty-state">
+  <h2>No entries found</h2>
+  <p>Try a different search term or <a href="/notes">clear the filters</a>.</p>
+</div>
+{{/if}}

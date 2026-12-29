@@ -1,31 +1,136 @@
 namespace vein.examples.templates.tests
 
-test "templates example: layout, partial, escaping, list and static asset" {
-    let e = vein.examples.templates.app("/pub")
+test "templates example: html journal pages, filters, forms and static assets" {
+    let e: vein.Engine = provide { std.sys.Host } {
+        vein.examples.templates.app("/pub", "examples/templates/templates")
+    }
     provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
         std.sys.Fs.make_dir_all("/pub")?
         std.sys.write_text("/pub/style.css", "body{color:#222}")?
+        std.sys.write_text("/pub/app.js", "console.log('ok')")?
+        std.sys.write_text("/pub/favicon.svg", "<svg></svg>")?
 
-        let home = vein.get("/?name=%3Cb%3EGrace%3C/b%3E")
+        let home = vein.get("/")
         assert home.status == 200
         assert home.header("Content-Type") == .Some("text/html; charset=utf-8")
-        let html: str = home.text()
-        assert html.starts_with("<!doctype html>")
-        assert html.contains("<title>Vein Templates</title>")
-        assert html.contains("<nav><a href=\"/\">Home</a>")
-        assert html.contains("Hello &lt;b&gt;Grace&lt;/b&gt;, 2 items.")
-        assert html.contains("<li>Write handlers (done: yes)</li>")
-        assert html.contains("<li>Add a layout (done: no)</li>")
+        let home_html: str = home.text()
+        assert home_html.starts_with("<!doctype html>")
+        assert home_html.contains("<title>Home | Field Notes</title>")
+        assert home_html.contains("Notes on a calmer web.")
+        assert home_html.contains("/assets/style.css")
+        assert home_html.contains("/assets/app.js")
+        assert home_html.contains("templates-without-a-bundler")
+        assert home_html.contains("forms-without-the-framework-fatigue")
+        assert home_html.contains("A small guide to tags")
+        assert home_html.contains("href=\"/notes?tag=templates\"")
+        assert home_html.contains("class=\"nav-link is-active\"")
+
+        let all_notes = vein.get("/notes")
+        assert all_notes.status == 200
+        assert all_notes.text().contains("Templates without a bundler")
+        assert all_notes.text().contains("Static assets that stay simple")
+        assert all_notes.text().contains("Forms without the framework fatigue")
+        assert all_notes.text().contains("A calm 404 page")
+        assert all_notes.text().contains("A small guide to tags")
+        assert all_notes.text().contains("of 5 entries")
+
+        let by_tag = vein.get("/notes?tag=forms")
+        assert by_tag.status == 200
+        assert by_tag.text().contains("Forms without the framework fatigue")
+        assert !by_tag.text().contains("A calm 404 page")
+
+        let by_query = vein.get("/notes?q=calm")
+        assert by_query.status == 200
+        assert by_query.text().contains("A calm 404 page")
+        assert !by_query.text().contains("Templates without a bundler")
+
+        let empty = vein.get("/notes?q=zzzz-no-match")
+        assert empty.status == 200
+        assert empty.text().contains("No entries found")
+
+        let detail = vein.get("/notes/templates-without-a-bundler")
+        assert detail.status == 200
+        assert detail.text().contains("Templates without a bundler")
+        assert detail.text().contains("Vein templates are plain HTML files loaded from disk.")
+        assert detail.text().contains("Related notes")
+        assert detail.text().contains("Forms without the framework fatigue")
+        assert detail.header("Content-Type") == .Some("text/html; charset=utf-8")
 
         let about = vein.get("/about")
         assert about.status == 200
-        assert about.text().contains("&lt;escaped&gt; &amp; safe")
-        assert about.text().contains("<strong>trusted raw HTML</strong>")
+        let about_html: str = about.text()
+        assert about_html.contains("File-based templates")
+        assert about_html.contains("&lt;em&gt;escaped by default&lt;/em&gt;")
+        assert about_html.contains("<em>escaped by default</em>")
+        assert about_html.contains("2026-12-29 09:30")
+        assert about_html.contains(">AL<")
+
+        let missing_entry = vein.get("/notes/does-not-exist")
+        assert missing_entry.status == 404
+        assert missing_entry.header("Content-Type") == .Some("text/html; charset=utf-8")
+        assert missing_entry.text().contains("That page is not in the journal.")
+        assert missing_entry.text().contains("/notes/does-not-exist")
+
+        let missing_route = vein.get("/nope/at/all")
+        assert missing_route.status == 404
+        assert missing_route.text().contains("That page is not in the journal.")
+        assert missing_route.text().contains("/nope/at/all")
+
+        let form = vein.get("/notes/new")
+        assert form.status == 200
+        assert form.text().contains("action=\"/notes\"")
+        assert form.text().contains("name=\"title\"")
+        assert form.text().contains("name=\"tags\"")
+        assert form.text().contains("href=\"/notes/new\"")
+
+        let invalid = vein.request(
+            "POST", "/notes",
+            headers: "Content-Type: application/x-www-form-urlencoded",
+            body: "title=&body=&author=Ada+Lovelace&tags=html",
+        )
+        assert invalid.status == 422
+        assert invalid.text().contains("Title and body are required.")
+        assert invalid.text().contains("value=\"Ada Lovelace\"")
+        assert invalid.text().contains("value=\"html\"")
+
+        let created = vein.request(
+            "POST", "/notes",
+            headers: "Content-Type: application/x-www-form-urlencoded",
+            body: "title=Composing+small+HTML+pieces&summary=A+short+summary&body=Notes+about+small+pieces+%3Cscript%3Ealert%281%29%3C%2Fscript%3E&author=Grace+Hopper&tags=html%2C+components%2C+html",
+        )
+        assert created.status == 303
+        assert created.header("Location") == .Some("/notes/composing-small-html-pieces")
+
+        let created_page = vein.get("/notes/composing-small-html-pieces")
+        assert created_page.status == 200
+        assert created_page.text().contains("Composing small HTML pieces")
+        assert created_page.text().contains("A short summary")
+        assert created_page.text().contains("Notes about small pieces &lt;script&gt;alert(1)&lt;/script&gt;")
+        assert !created_page.text().contains("<script>alert(1)</script>")
+        assert created_page.text().contains("href=\"/notes?tag=components\"")
+        assert created_page.text().contains("1 min read")
+
+        let duplicate = vein.request(
+            "POST", "/notes",
+            headers: "Content-Type: application/x-www-form-urlencoded",
+            body: "title=Composing+small+HTML+pieces&body=Another+entry+with+the+same+title.",
+        )
+        assert duplicate.status == 303
+        assert duplicate.header("Location") == .Some("/notes/composing-small-html-pieces-2")
+
+        let created_list = vein.get("/notes")
+        assert created_list.text().contains("Composing small HTML pieces")
+        assert created_list.text().contains("of 7 entries")
 
         let css = vein.get("/assets/style.css")
         assert css.status == 200
         assert css.text() == "body{color:#222}"
-        let js_like = css.header("Content-Type") ?? ""
-        assert js_like.contains("text/css")
+        assert (css.header("Content-Type") ?? "").contains("text/css")
+        let js = vein.get("/assets/app.js")
+        assert js.status == 200
+        assert js.text() == "console.log('ok')"
+        let favicon = vein.get("/assets/favicon.svg")
+        assert favicon.status == 200
+        assert favicon.text() == "<svg></svg>"
     }
 }

@@ -19,7 +19,7 @@ Most servers listen on `:8080`; set `PORT=:9000` (or `127.0.0.1:9000`) to overri
 | `hello/` | `vein.examples.hello.main` | `tests.blood` | Minimal engine, JSON/text responses, path params, custom 404, signal-driven graceful drain |
 | `todo/` | `vein.examples.todo.main` | `tests.blood` | REST CRUD on the shared store, manual validation, groups |
 | `notes_api/` | `vein.examples.notes_api.main` | `tests.blood` | **Complete API pattern**: typed extractors, validation/rejections, catchers, lifecycle + typed state, auth middleware, content negotiation, observability stack |
-| `templates/` | `vein.examples.templates.main` | `tests.blood` | Layout + partial + loop/conditional templates, HTML escaping, static CSS under `/assets` |
+| `templates/` | `vein.examples.templates.main` | `tests.blood` | **Complete server-rendered site**: file-based HTML templates, layouts, partials, macros, custom filter, search/tag filters, validated HTML form, related entries, styled 404, CSS/JS/SVG assets |
 | `auth/` | `vein.examples.auth.main` | `tests.blood` | Basic-auth group, Bearer middleware, API-key middleware, login |
 | `sessions/` | `vein.examples.sessions.main` | `tests.blood` | Cookie sessions over the shared store: login, guarded group, logout |
 | `uploads/` | `vein.examples.uploads.main` | `tests.blood` | Multipart uploads to disk, listing, inline vs attachment download |
@@ -82,13 +82,54 @@ curl $BASE/metrics                                              # Prometheus tex
 Expected request-id / security headers on every response include `X-Request-Id`,
 `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`.
 
+## `templates/` walkthrough (HTML journal)
+
+`templates` is the reference for a multi-page server-rendered site. It loads real HTML files from
+`examples/templates/templates/` with `Engine.load_templates`, wraps every page in
+`layouts/base.html`, and serves CSS, JavaScript and an SVG favicon from `public/` under `/assets`.
+
+- **Pages**: `GET /` (dashboard with featured and recent entries), `GET /notes` (search with `?q=`
+  and tag filters with `?tag=`), `GET /notes/:slug` (detail with related entries),
+  `GET /notes/new` (form), `POST /notes` (validated create), `GET /about` and HTML `404` pages.
+- **Template features**: layouts, partials, `#each`, `#if`, escaping by default, raw
+  `{{{ body }}}`, built-in `date` and `default` filters, a custom `initials` filter
+  (`e.template_filter`), and macros defined inside a partial.
+- **Editorial layout**: a type-led "Field Notes" journal with flat ink on cool paper, one forest
+  accent, info-panel highlights, entry rows, a public-domain archive gallery, and print-style
+  labels without card grids or decorative ornaments.
+- **Motion**: staggered load-in for the hero, scroll-driven reveals where supported, a slow
+  image drift on the archive lead, and a `prefers-reduced-motion` fallback.
+- **State and validation**: the journal starts from seeded entries in the shared store;
+  submitting the form appends to the store, preserves input on `422`, and redirects (`303`) to
+  the new `/notes/<slug>` page with a deduplicated slug.
+- **Assets**: `public/style.css` (responsive cool-paper/ink theme, paper and ink color modes),
+  `public/app.js` (mobile navigation and theme toggle), `public/favicon.svg`, and four CC0 archive
+  images in `public/images/` with a `credits.json` manifest and credit lines on the about page and
+  footer.
+
+Try it:
+
+```sh
+blood run vein.examples.templates.main
+curl http://localhost:8080/
+curl http://localhost:8080/notes
+curl "http://localhost:8080/notes?tag=templates"
+curl "http://localhost:8080/notes?q=forms"
+curl http://localhost:8080/notes/new
+curl -i -X POST http://localhost:8080/notes \
+  --data-urlencode "title=Web components" \
+  --data-urlencode "body=Notes about composing small HTML pieces." \
+  --data-urlencode "tags=html, components"
+```
+
 ## Other examples at a glance
 
 - **`hello/`**: `GET /ping` (JSON), `GET /hello/:name`, `GET /missing` (custom 404
   `{"message":"no such route"}`).
 - **`todo/`**: `GET/POST /todos`, `GET/PATCH/DELETE /todos/:id`; create with `{"title":"x"}`,
   patch with `{"done":true}`; blank title -> 422, non-numeric id -> 400.
-- **`templates/`**: `GET /`, `GET /?name=Grace`, `GET /about`, `GET /assets/style.css`.
+- **`templates/`**: `GET /`, `GET /notes`, `GET /notes?tag=html`, `GET /notes?q=forms`,
+  `GET /notes/<slug>`, `GET /notes/new`, `POST /notes`, `GET /about`, `GET /assets/style.css`.
 - **`auth/`**: `curl -u admin:s3cret /admin/stats`; `POST /login` trades credentials for a
   demo Bearer token; `/me` needs Bearer; `/secret` needs `X-Api-Key: key-42`.
 - **`sessions/`**: `curl -c cookies.txt -X POST /login -H 'Content-Type: application/json'

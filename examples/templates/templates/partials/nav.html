@@ -1,0 +1,13 @@
+<header class="site-header">
+  <div class="nav-shell">
+    <a class="wordmark" href="/">{{ site_name }}</a>
+    <button class="nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="site-nav">Menu</button>
+    <nav id="site-nav" class="site-nav" aria-label="Primary">
+      <a class="nav-link{{#if nav_home}} is-active{{/if}}" href="/">Home</a>
+      <a class="nav-link{{#if nav_notes}} is-active{{/if}}" href="/notes">Notes</a>
+      <a class="nav-link{{#if nav_about}} is-active{{/if}}" href="/about">About</a>
+      <button class="nav-link theme-toggle" type="button" data-theme-toggle>Theme</button>
+      <a class="nav-action" href="/notes/new">New entry</a>
+    </nav>
+  </div>
+</header>

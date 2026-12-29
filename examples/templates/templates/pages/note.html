@@ -1,0 +1,31 @@
+<article class="note-page">
+  <header class="note-header">
+    <p class="note-kicker"><a href="/notes">Notes</a> <span>{{ entry_created | date:"%Y-%m-%d" }}</span></p>
+    <h1>{{ entry_title }}</h1>
+    <p class="lede">{{ entry_summary }}</p>
+    <div class="note-meta">
+      <span>{{ entry_author }}</span>
+      <span>{{ read_minutes }} min read</span>
+      <span>{{ entry_created | date:"%Y-%m-%d" }}</span>
+    </div>
+    <ul class="tag-list" aria-label="Tags">
+      {{#each entry_tags}}<li><a class="tag" href="/notes?tag={{ this }}">#{{ this }}</a></li>{{/each}}
+    </ul>
+  </header>
+  <div class="note-body">{{ entry_body }}</div>
+  <footer class="note-footer">
+    <a class="text-link" href="/notes">Back to notes</a>
+    <a class="button" href="/notes/new">Write another</a>
+  </footer>
+</article>
+
+{{#if related}}
+<section class="section related">
+  <div class="section-heading">
+    <h2>Related notes</h2>
+  </div>
+  <div class="entry-list">
+    {{#each related}}{{> partials/entry_card}}{{/each}}
+  </div>
+</section>
+{{/if}}

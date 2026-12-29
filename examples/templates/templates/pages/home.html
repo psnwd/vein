@@ -1,0 +1,71 @@
+<section class="hero">
+  <div class="hero-copy">
+    <h1>Notes on a calmer web.</h1>
+    <p class="lede">{{ site_tagline }}</p>
+    <div class="hero-actions">
+      <a class="button" href="/notes">Read the notes</a>
+      <a class="text-link" href="/about">How it is built</a>
+    </div>
+  </div>
+  <aside class="issue-panel" aria-label="Featured notes">
+    <p class="panel-title">In this issue</p>
+    <ol class="issue-list">
+      {{#each featured}}
+      <li>
+        <a href="/notes/{{ slug }}">
+          <strong>{{ title }}</strong>
+          <span>{{ summary }}</span>
+        </a>
+      </li>
+      {{/each}}
+    </ol>
+  </aside>
+</section>
+
+<section class="section archive">
+  <div class="section-heading">
+    <h2>From the archive</h2>
+    <p class="archive-note">Field notebooks, sketches and natural-history plates in the public domain.</p>
+  </div>
+  <div class="archive-grid">
+    <figure class="archive-lead">
+      <img src="/assets/images/blurry-shot-field-notes-notebook.webp" width="1024" height="683" alt="A dark pocket notebook labeled Field Notes resting on papers with a red pencil" loading="lazy" decoding="async">
+      <figcaption>A pocket notebook and a red pencil on a writing desk. CC0 via Rawpixel.</figcaption>
+    </figure>
+    <div class="archive-column">
+      <figure>
+        <img src="/assets/images/sketchbook-1828-containing-three-double.webp" width="1024" height="299" alt="A pencil landscape sketch of a rocky shoreline from an 1828 sketchbook" loading="lazy" decoding="async">
+        <figcaption>Pencil landscape study from an 1828 sketchbook. CC0 via Rawpixel.</figcaption>
+      </figure>
+      <figure>
+        <img src="/assets/images/book-consisting-10-drawings-from.webp" width="1024" height="442" alt="An open album page with a painted botanical branch of fruit and leaves" loading="lazy" decoding="async">
+        <figcaption>Botanical album page, ink and colour on paper. CC0 via Rawpixel.</figcaption>
+      </figure>
+    </div>
+    <figure class="archive-gecko">
+      <img src="/assets/images/gecko-illustration-by-tonge.jpg" width="1920" height="1272" alt="A black-and-white natural history illustration of geckos with handwritten notes" loading="lazy" decoding="async">
+      <figcaption>Gecko study, natural history illustration by Tonge. CC0 via Wikimedia Commons.</figcaption>
+    </figure>
+  </div>
+  <p class="archive-credit">Archive images are CC0 or public domain. Full sources are on the <a href="/about">about page</a>.</p>
+</section>
+
+<section class="section">
+  <div class="section-heading">
+    <h2>Latest notes</h2>
+    <a class="text-link" href="/notes">All {{ entry_count }} entries</a>
+  </div>
+  <div class="entry-list">
+    {{#each recent}}{{> partials/entry_card}}{{/each}}
+  </div>
+</section>
+
+<section class="section">
+  <div class="section-heading">
+    <h2>Browse by tag</h2>
+    <a class="text-link" href="/notes/new">Write a note</a>
+  </div>
+  <ul class="tag-cloud">
+    {{#each tags}}<li><a class="tag" href="/notes?tag={{ name }}">#{{ name }}</a></li>{{/each}}
+  </ul>
+</section>

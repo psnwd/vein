@@ -1,0 +1,44 @@
+<section class="page-heading">
+  <div>
+    <h1>{{ title }}</h1>
+    <p class="lede">{{ description }}</p>
+  </div>
+</section>
+
+{{#if error}}
+<div class="alert" role="alert">
+  <strong>Could not save this entry.</strong>
+  <span>{{ error }}</span>
+</div>
+{{/if}}
+
+<form class="note-form" method="post" action="/notes">
+  <div class="form-grid">
+    <div class="field field-wide">
+      <label for="title">Title</label>
+      <input id="title" name="title" type="text" value="{{ form_title }}" placeholder="A clear, specific headline" required maxlength="120">
+    </div>
+    <div class="field">
+      <label for="author">Author</label>
+      <input id="author" name="author" type="text" value="{{ form_author }}" placeholder="Ada Lovelace">
+    </div>
+    <div class="field">
+      <label for="tags">Tags</label>
+      <input id="tags" name="tags" type="text" value="{{ form_tags }}" placeholder="templates, html, blood">
+      <small>Comma-separated. Lowercase slugs are generated for you.</small>
+    </div>
+    <div class="field field-wide">
+      <label for="summary">Summary</label>
+      <input id="summary" name="summary" type="text" value="{{ form_summary }}" placeholder="One sentence shown on cards and in search">
+    </div>
+    <div class="field field-wide">
+      <label for="body">Body</label>
+      <textarea id="body" name="body" rows="10" placeholder="Write the note...">{{ form_body }}</textarea>
+      <small>Plain text, escaped by the template engine when rendered.</small>
+    </div>
+  </div>
+  <div class="form-actions">
+    <button class="button" type="submit">Publish entry</button>
+    <a class="text-link" href="/notes">Cancel</a>
+  </div>
+</form>

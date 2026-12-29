@@ -1,0 +1,50 @@
+<section class="page-heading">
+  <div>
+    <h1>{{ title }}</h1>
+    <p class="lede">{{ description }}</p>
+  </div>
+</section>
+
+<section class="about-grid">
+  <div class="prose">
+    <h2>File-based templates</h2>
+    <p>Pages live in <code>examples/templates/templates/pages</code>, layouts in <code>layouts</code>, and reusable fragments in <code>partials</code>. <code>Engine.load_templates</code> registers each file by its relative path minus the extension.</p>
+    <h2>Layouts, partials and macros</h2>
+    <p>Every page uses <code>layouts/base</code> through <code>Engine.template_layout</code>. Entry rows are a partial rendered inside loops, and each row uses a local macro for tag links.</p>
+    <h2>Escaped by default</h2>
+    <p>User-supplied text such as {{ sample_html }} is escaped. Trusted markup opts in with triple braces: {{{ sample_html }}}.</p>
+    <h2>Static assets</h2>
+    <p>The stylesheet, small script and favicon are served from <code>/assets</code> by <code>e.static_dir</code>. No bundler is required.</p>
+    <h2>Forms and state</h2>
+    <p><code>POST /notes</code> binds an <code>application/x-www-form-urlencoded</code> body, validates required fields, preserves input on error, and appends the new entry to the shared store.</p>
+  </div>
+  <aside class="about-aside">
+    <section class="callout">
+      <h2>Custom filter</h2>
+      <div class="author-row">
+        <span class="initials" aria-hidden="true">{{ sample_author | initials }}</span>
+        <div>
+          <strong>{{ sample_author }}</strong>
+          <span>{{ sample_time | date:"%Y-%m-%d %H:%M" }} UTC</span>
+        </div>
+      </div>
+      <p><code>initials</code> is a Blood function registered with <code>e.template_filter("initials", initials)</code>.</p>
+    </section>
+    <section class="callout">
+      <h2>Template features in this demo</h2>
+      <ul class="checklist">
+        {{#each cards}}<li><strong>{{ title }}</strong><span>{{ body }}</span></li>{{/each}}
+      </ul>
+    </section>
+  </aside>
+</section>
+
+<section class="section credits">
+  <h2>Archive image credits</h2>
+  <ul class="credit-list">
+    <li><a href="https://www.rawpixel.com/image/3337301/free-photo-image-office-work-book-and-pen-accounting">“blurry shot Field Notes notebook”</a>, CC0, via Rawpixel.</li>
+    <li><a href="https://www.rawpixel.com/image/7487199/image-art-house-nature">“Sketchbook 1828 containing three double”</a>, CC0, via Rawpixel.</li>
+    <li><a href="https://www.rawpixel.com/image/7638581/image-paper-flowers-book">“Book consisting 10 drawings”</a>, CC0, via Rawpixel.</li>
+    <li><a href="https://commons.wikimedia.org/w/index.php?curid=129514313">“Gecko Illustration by Tonge”</a> by Internet Archive Book Images, CC0, via Wikimedia Commons.</li>
+  </ul>
+</section>

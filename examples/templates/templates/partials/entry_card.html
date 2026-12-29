@@ -1,0 +1,11 @@
+{{#macro tag_pill}}<a class="tag" href="/notes?tag={{ name }}">#{{ name }}</a>{{/macro}}
+<article class="entry-card">
+  <h3><a href="/notes/{{ slug }}">{{ title }}</a></h3>
+  <div class="entry-meta">
+    <span>{{ author }}</span>
+    <span>{{ created_at | date:"%Y-%m-%d" }}</span>
+    <span>{{ read_minutes }} min read</span>
+    <span class="entry-tags" aria-label="Tags">{{#each tags}}{{@tag_pill name=this}}{{/each}}</span>
+  </div>
+  <p class="entry-summary">{{ summary }}</p>
+</article>
