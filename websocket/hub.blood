@@ -22,7 +22,7 @@ pub struct PreparedMessage {
 }
 
 pub fn prepare_message(opcode: Opcode, payload: [u8]) -> PreparedMessage {
-    PreparedMessage { frame: encode_frame(true, false, opcode, payload, Option.None) }
+    PreparedMessage { frame: encode_frame(FrameEncodeOptions {}, opcode, payload, Option.None) }
 }
 
 pub fn prepare_text(text: str) -> PreparedMessage {

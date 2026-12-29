@@ -231,7 +231,12 @@ OpenAPI / JSON Schema: `e.schema<T>("Name")`, `e.schema_json("Name")`, `e.openap
 `e.route_header_param(name, OpenApiParam)`, `e.openapi_security(name, OpenApiSecurityScheme)`,
 `e.openapi_security_json(name, json)`, `e.openapi_server(url, description = "")`,
 `e.openapi_tag(name, description = "")`, `vein.openapi_path(pattern)`,
-`vein.json_schema_of<T>()`.
+`vein.json_schema_of<T>()`, `vein.openapi_30_schema(json)` (OpenAPI 3.0 downgrade helper).
+Contracts: `e.contract_snapshot()`, `e.check_contract(json)` are directional for request vs
+response schemas and understand `$ref`, `oneOf`/`anyOf`/`allOf` and readOnly/writeOnly.
+Atomic limiter stores: `vein.RateLimitStore.check_and_increment`, `vein.rate_limit_store_check`,
+`vein.RateLimitStorePolicy`, `vein.RateLimitFailurePolicy`; `RateLimitBackend` implements the
+store contract and `Engine.rate_limit_shared` uses it.
 
 `ServerConfig`: `max_conns`, `drain_ms`, `tick_ms`, `max_body`, `max_chunked_wire`, `idle_ms`,
 `read_progress_ms`, `write_ms`, `linger_ms`, `linger_max_bytes`, `max_requests`,

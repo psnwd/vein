@@ -55,9 +55,16 @@ pub fn Hub.publish_binary_ns(hub: Hub, space: str, topic: str, data: [u8], now_m
     Hub.publish_binary(hub, namespaced_key(space, topic), data, now_ms)
 }
 
-/// Joins presence room `room` inside `namespace`.
-pub fn Hub.presence_join_ns(hub: Hub, id: u64, space: str, room: str, user: str, status: str) -> bool {
-    Hub.presence_join(hub, id, namespaced_key(space, room), user, status)
+/// Identity fields for `Hub.presence_join_ns`.
+@derive(std.Eq, std.Show)
+pub struct PresenceProfile {
+    pub user: str = "",
+    pub status: str = "online",
+}
+
+/// Joins presence room `room` inside `namespace` with `profile` metadata.
+pub fn Hub.presence_join_ns(hub: Hub, id: u64, space: str, room: str, profile: PresenceProfile) -> bool {
+    Hub.presence_join(hub, id, namespaced_key(space, room), profile.user, profile.status)
 }
 
 /// Updates presence metadata for connection `id` in room `room` inside `namespace`.

@@ -69,8 +69,12 @@ the working knowledge needed to write or change Vein code without reading every 
 - API contracts and versioning: `group_versioned`, `api_version`, `version_headers`,
   `require_api_version`, `route_deprecated`, `contract_snapshot` and `check_contract`.
 - Reliability: `RetryPolicy` exponential backoff and shared `CircuitBreaker` handles; shareable
-  fixed-window limits via `RateLimitBackend` + `Engine.rate_limit_shared`; WebSocket namespace
-  helpers `Hub.*_ns`.
+  fixed-window limits via `RateLimitBackend` + `Engine.rate_limit_shared`, or atomic external
+  stores via `RateLimitStore.check_and_increment` + `rate_limit_store_check`; WebSocket
+  namespace helpers `Hub.*_ns`.
+- Contract checks are directional for requests vs responses and understand `$ref`, `oneOf`/
+  `anyOf`/`allOf`, and `readOnly`/`writeOnly`; `Engine.openapi()` downgrades nullable schemas for
+  OpenAPI 3.0.3 (prefer `Engine.openapi_31()` for full JSON Schema 2020-12).
 - OpenTelemetry: `c.traceparent()` / `tracestate()` / `trace_headers()` /
   `inject_trace_context(...)`, child spans with `trace_start_child` / `trace_finish_child`, and
   `Engine.flush_otlp(exporter)` for OTLP/HTTP export.

@@ -213,6 +213,7 @@ test "roadmap: contract checks nested schemas, required fields and enums" {
     let base = vein.new()
     base.schema<ContractItemV1>("ContractItem")
     base.get_named("roadmap_item", "/item", roadmap_handler)
+    base.route_request_schema("roadmap_item", "ContractItem")
     base.route_response_schema("roadmap_item", "ContractItem")
     let item_baseline: str = base.contract_snapshot()
     base.close()
@@ -220,6 +221,7 @@ test "roadmap: contract checks nested schemas, required fields and enums" {
     let same = vein.new()
     same.schema<ContractItemV1>("ContractItem")
     same.get_named("roadmap_item", "/item", roadmap_handler)
+    same.route_request_schema("roadmap_item", "ContractItem")
     same.route_response_schema("roadmap_item", "ContractItem")
     assert same.check_contract(item_baseline).compatible
     same.close()
@@ -227,6 +229,7 @@ test "roadmap: contract checks nested schemas, required fields and enums" {
     let changed = vein.new()
     changed.schema<ContractItemV2>("ContractItem")
     changed.get_named("roadmap_item", "/item", roadmap_handler)
+    changed.route_request_schema("roadmap_item", "ContractItem")
     changed.route_response_schema("roadmap_item", "ContractItem")
     let item_check = changed.check_contract(item_baseline)
     assert !item_check.compatible
@@ -388,4 +391,142 @@ test "roadmap: WebSocket namespaces isolate rooms and topics" {
     assert vein.ws.Hub.room_members_ns(hub, "tenant-b", "lobby").len() == 1u64
     let _ = vein.ws.Hub.remove(hub, id)
     vein.ws.Hub.release(hub)
+}
+
+@derive(std.Json, std.Eq, std.Show, vein.Validate)
+pub struct NullableBody {
+    @vein.Validate(required) pub name: Option<str> = .None,
+    @vein.Validate(required, min: 1) pub count: Option<u64> = .None,
+}
+
+test "roadmap: OpenAPI 3.0 downgrades nullable and composite JSON Schema constructs" {
+    let e = vein.new()
+    e.schema<NullableBody>("NullableBody")
+    let doc30: str = e.openapi()
+    assert doc30.contains("\"NullableBody\"")
+    assert !doc30.contains("\"type\":[\"string\",\"null\"]")
+    assert doc30.contains("\"type\":\"string\"")
+    assert doc30.contains("\"nullable\":true")
+    let doc31: str = e.openapi_31()
+    assert doc31.contains("\"type\":[\"string\",\"null\"]")
+    e.close()
+
+    let any_of: str = vein.openapi_30_schema("{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}")
+    assert any_of == "{\"type\":\"string\",\"nullable\":true}"
+    let type_array: str = vein.openapi_30_schema("{\"type\":[\"string\",\"null\"],\"minLength\":2}")
+    assert type_array.contains("\"type\":\"string\"")
+    assert type_array.contains("\"nullable\":true")
+    let const_schema: str = vein.openapi_30_schema("{\"const\":\"open\"}")
+    assert const_schema.contains("\"enum\":[\"open\"]")
+    let exclusive: str = vein.openapi_30_schema("{\"type\":\"number\",\"exclusiveMinimum\":3}")
+    assert exclusive.contains("\"minimum\":3")
+    assert exclusive.contains("\"exclusiveMinimum\":true")
+}
+
+test "roadmap: contract checks are directional and cover composite and ref schemas" {
+    // Request adding a required field is breaking; the same change in a response is additive.
+    let req_v1: str = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}"
+    let req_v2: str = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"email\":{\"type\":\"string\"}},\"required\":[\"name\",\"email\"]}"
+    let base_req = vein.new()
+    base_req.set_config("vein.openapi.schema.DirReq", req_v1)
+    base_req.post_named("dir_route", "/dir", roadmap_handler)
+    base_req.route_request_schema("dir_route", "DirReq")
+    let base_req_snap: str = base_req.contract_snapshot()
+    base_req.close()
+
+    let new_req = vein.new()
+    new_req.set_config("vein.openapi.schema.DirReq", req_v2)
+    new_req.post_named("dir_route", "/dir", roadmap_handler)
+    new_req.route_request_schema("dir_route", "DirReq")
+    let req_check = new_req.check_contract(base_req_snap)
+    assert !req_check.compatible
+    let req_joined: str = std.text.join(req_check.changes, " | ")
+    assert req_joined.contains("newly required")
+    new_req.close()
+
+    let base_resp = vein.new()
+    base_resp.set_config("vein.openapi.schema.DirResp", req_v1)
+    base_resp.get_named("dir_route", "/dir", roadmap_handler)
+    base_resp.route_response_schema("dir_route", "DirResp")
+    let base_resp_snap: str = base_resp.contract_snapshot()
+    base_resp.close()
+
+    let new_resp = vein.new()
+    new_resp.set_config("vein.openapi.schema.DirResp", req_v2)
+    new_resp.get_named("dir_route", "/dir", roadmap_handler)
+    new_resp.route_response_schema("dir_route", "DirResp")
+    assert new_resp.check_contract(base_resp_snap).compatible
+    new_resp.close()
+
+    // Response enum widening is breaking; response removing a previously required field is breaking.
+    let resp_v1: str = "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"open\"]},\"count\":{\"type\":\"integer\"}},\"required\":[\"status\",\"count\"]}"
+    let resp_v2: str = "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"closed\"]},\"count\":{\"type\":\"integer\"}},\"required\":[\"status\"]}"
+    let base_r = vein.new()
+    base_r.set_config("vein.openapi.schema.DirResp2", resp_v1)
+    base_r.get_named("dir_resp2", "/dir2", roadmap_handler)
+    base_r.route_response_schema("dir_resp2", "DirResp2")
+    let base_r_snap: str = base_r.contract_snapshot()
+    base_r.close()
+    let new_r = vein.new()
+    new_r.set_config("vein.openapi.schema.DirResp2", resp_v2)
+    new_r.get_named("dir_resp2", "/dir2", roadmap_handler)
+    new_r.route_response_schema("dir_resp2", "DirResp2")
+    let resp_check = new_r.check_contract(base_r_snap)
+    assert !resp_check.compatible
+    let resp_joined: str = std.text.join(resp_check.changes, " | ")
+    assert resp_joined.contains("enum value added")
+    assert resp_joined.contains("no longer required")
+    new_r.close()
+
+    // Composite request schema losing an accepted anyOf branch is breaking.
+    let comp_v1: str = "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}"
+    let comp_v2: str = "{\"anyOf\":[{\"type\":\"string\"}]}"
+    let base_c = vein.new()
+    base_c.set_config("vein.openapi.schema.DirComp", comp_v1)
+    base_c.post_named("dir_comp", "/comp", roadmap_handler)
+    base_c.route_request_schema("dir_comp", "DirComp")
+    let base_c_snap: str = base_c.contract_snapshot()
+    base_c.close()
+    let new_c = vein.new()
+    new_c.set_config("vein.openapi.schema.DirComp", comp_v2)
+    new_c.post_named("dir_comp", "/comp", roadmap_handler)
+    new_c.route_request_schema("dir_comp", "DirComp")
+    let comp_check = new_c.check_contract(base_c_snap)
+    assert !comp_check.compatible
+    assert std.text.join(comp_check.changes, " | ").contains("anyOf branch removed")
+    new_c.close()
+
+    // Changing a component $ref target is detected.
+    let ref_v1: str = "{\"$$ref\":\"#/components/schemas/A\"}"
+    let ref_v2: str = "{\"$$ref\":\"#/components/schemas/B\"}"
+    let base_f = vein.new()
+    base_f.set_config("vein.openapi.schema.DirRef", ref_v1)
+    base_f.get_named("dir_ref", "/ref", roadmap_handler)
+    base_f.route_response_schema("dir_ref", "DirRef")
+    let base_f_snap: str = base_f.contract_snapshot()
+    base_f.close()
+    let new_f = vein.new()
+    new_f.set_config("vein.openapi.schema.DirRef", ref_v2)
+    new_f.get_named("dir_ref", "/ref", roadmap_handler)
+    new_f.route_response_schema("dir_ref", "DirRef")
+    let ref_check = new_f.check_contract(base_f_snap)
+    assert !ref_check.compatible
+    assert std.text.join(ref_check.changes, " | ").contains("reference changed")
+    new_f.close()
+
+    // readOnly changes are ignored for requests and writeOnly changes are ignored for responses.
+    let ro_v1: str = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"readOnly\":true},\"secret\":{\"type\":\"string\",\"writeOnly\":true}}}"
+    let ro_v2: str = "{\"type\":\"object\",\"properties\":{\"secret\":{\"type\":\"string\",\"writeOnly\":true}}}"
+    let base_o = vein.new()
+    base_o.set_config("vein.openapi.schema.DirRead", ro_v1)
+    base_o.post_named("dir_read", "/read", roadmap_handler)
+    base_o.route_request_schema("dir_read", "DirRead")
+    let base_o_snap: str = base_o.contract_snapshot()
+    base_o.close()
+    let new_o = vein.new()
+    new_o.set_config("vein.openapi.schema.DirRead", ro_v2)
+    new_o.post_named("dir_read", "/read", roadmap_handler)
+    new_o.route_request_schema("dir_read", "DirRead")
+    assert new_o.check_contract(base_o_snap).compatible
+    new_o.close()
 }

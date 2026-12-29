@@ -212,3 +212,281 @@ test "production: tracing preserves parent-child span identity" {
         assert r.header("tracestate") == .Some("vendor=abc")
     }
 }
+
+// ---------------------------------------------------------------------------
+// Hardening: atomic store adapter, bounded limiter eviction, OTLP flush,
+// WebSocket failure isolation, template recursion and rate-limit adapter policy
+// ---------------------------------------------------------------------------
+
+pub fn pr_otlp_hello(mut c: vein.Context) {
+    c.string(200u16, "ok")
+}
+
+@derive(Copy)
+priv struct PrFailingStore {}
+
+impl vein.RateLimitStore for PrFailingStore {
+    fn check_and_increment(
+        store: PrFailingStore,
+        key: str,
+        max_requests: u64,
+        window_secs: u64,
+        now_ms: u64,
+    ) -> Result<vein.RateLimitDecision, vein.RateLimitStoreError> {
+        let _ = store
+        let _ = key
+        let _ = max_requests
+        let _ = window_secs
+        let _ = now_ms
+        .Err(vein.RateLimitStoreError { detail: "store unavailable" })
+    }
+}
+
+@derive(Copy)
+priv struct PrSlowStore {}
+
+impl vein.RateLimitStore for PrSlowStore {
+    fn check_and_increment(
+        store: PrSlowStore,
+        key: str,
+        max_requests: u64,
+        window_secs: u64,
+        now_ms: u64,
+    ) -> Result<vein.RateLimitDecision, vein.RateLimitStoreError> {
+        let _ = store
+        let _ = key
+        let _ = max_requests
+        let _ = window_secs
+        let _ = now_ms
+        let start: u64 = std.perf.now_ns()
+        while std.perf.now_ns() - start < 3_000_000u64 {}
+        .Ok(vein.RateLimitDecision { allowed: true, remaining: 1u64, retry_after_ms: 0u64 })
+    }
+}
+
+priv fn pr_text_frames(batch: Vec<u8>) -> u64 {
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    let total: u64 = batch.len()
+    while pos < total {
+        match vein.ws.parse_frame(batch[pos..total], .Unmasked, 0u64, .Allow) {
+            .Complete { frame, consumed } => {
+                if frame.opcode is .Text { count += 1u64 }
+                pos += consumed
+            },
+            _ => break,
+        }
+    }
+    count
+}
+
+test "production: rate limit store adapter contract, fail policy and timeout" {
+    let backend = vein.RateLimitBackend.new()
+    let first = vein.rate_limit_store_check(backend, "adapter-key", 2u64, 60u64, 1000u64, vein.RateLimitStorePolicy {})
+    assert first.allowed
+    assert first.remaining == 1u64
+    let second = vein.rate_limit_store_check(backend, "adapter-key", 2u64, 60u64, 1001u64, vein.RateLimitStorePolicy {})
+    assert second.allowed
+    assert second.remaining == 0u64
+    let third = vein.rate_limit_store_check(backend, "adapter-key", 2u64, 60u64, 1002u64, vein.RateLimitStorePolicy {})
+    assert !third.allowed
+    vein.RateLimitBackend.release(move backend)
+
+    let open = vein.rate_limit_store_check(
+        PrFailingStore {},
+        "k",
+        1u64,
+        5u64,
+        1000u64,
+        vein.RateLimitStorePolicy { on_error: .FailOpen, timeout_ms: 50u64, max_retry_after_ms: 10_000u64 },
+    )
+    assert open.allowed
+    let closed = vein.rate_limit_store_check(
+        PrFailingStore {},
+        "k",
+        1u64,
+        5u64,
+        1000u64,
+        vein.RateLimitStorePolicy { on_error: .FailClosed, timeout_ms: 50u64, max_retry_after_ms: 4_000u64 },
+    )
+    assert !closed.allowed
+    assert closed.retry_after_ms == 4_000u64
+
+    let slow_open = vein.rate_limit_store_check(
+        PrSlowStore {},
+        "k",
+        1u64,
+        5u64,
+        1000u64,
+        vein.RateLimitStorePolicy { on_error: .FailOpen, timeout_ms: 1u64, max_retry_after_ms: 10_000u64 },
+    )
+    assert slow_open.allowed
+    let slow_closed = vein.rate_limit_store_check(
+        PrSlowStore {},
+        "k",
+        1u64,
+        5u64,
+        1000u64,
+        vein.RateLimitStorePolicy { on_error: .FailClosed, timeout_ms: 1u64, max_retry_after_ms: 2_000u64 },
+    )
+    assert !slow_closed.allowed
+    assert slow_closed.retry_after_ms == 2_000u64
+}
+
+test "production: rate limit backend evicts one oldest bucket instead of clearing quotas" {
+    let backend = vein.RateLimitBackend.new()
+    let victim = backend.check("victim", 2u64, 60u64, 1000u64)
+    assert victim.allowed
+    let keep_first = backend.check("keep", 2u64, 60u64, 2000u64)
+    assert keep_first.allowed
+    let keep_second = backend.check("keep", 2u64, 60u64, 2000u64)
+    assert keep_second.allowed
+    for i in 0..4094u64 {
+        let key: str = "filler-$i"
+        let decision = backend.check(key, 1u64, 60u64, 3000u64)
+        assert decision.allowed
+    }
+    // 4096 entries are resident: the new key evicts the oldest (victim), not every quota.
+    let trigger = backend.check("new-key", 1u64, 60u64, 4000u64)
+    assert trigger.allowed
+    let kept = backend.check("keep", 2u64, 60u64, 4001u64)
+    assert !kept.allowed
+    assert kept.retry_after_ms == 57_999u64
+    let recreated = backend.check("victim", 2u64, 60u64, 4002u64)
+    assert recreated.allowed
+    assert recreated.remaining == 1u64
+    vein.RateLimitBackend.release(move backend)
+}
+
+test "production: flush_otlp exports spans and records failed batches as dropped" {
+    let e = vein.new()
+    e.tracing("prod-otlp")
+    e.get("/otlp-hello", pr_otlp_hello)
+    let app = vein.Engine.share(e)
+    let ok_cfg = http.ClientStubConfig.empty().with_route(
+        http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/v1/traces" }, 200u16, "{}")
+    )
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, http.Client.Stub(move ok_cfg) } {
+        provide { vein.VeinApp(move app) } {
+            assert vein.get("/otlp-hello").status == 200u16
+        }
+        let queued_before = vein.Engine.span_batch_stats(e)
+        let .Some(stats_before) = queued_before else { assert false; return }
+        assert stats_before.queued == 1u64
+        let exporter = otel.http.Exporter.new(otel.http.Config { protocol: .Json })
+        let result: Result<otel.BatchStats, vein.OtlpError> = vein.Engine.flush_otlp(mut e, mut exporter)
+        let .Ok(stats) = result else { assert false; return }
+        assert stats.exported == 1u64
+        assert stats.queued == 0u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    let fail_app = vein.Engine.share(e)
+    let fail_cfg = http.ClientStubConfig.empty().with_route(
+        http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/v1/traces" }, 500u16, "collector down")
+    )
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, http.Client.Stub(move fail_cfg) } {
+        provide { vein.VeinApp(move fail_app) } {
+            assert vein.get("/otlp-hello").status == 200u16
+        }
+        let exporter = otel.http.Exporter.new(otel.http.Config { protocol: .Json, max_retries: 0u32 })
+        let result: Result<otel.BatchStats, vein.OtlpError> = vein.Engine.flush_otlp(mut e, mut exporter)
+        assert result is .Err(vein.OtlpError.Http { .. })
+        let stats_after = vein.Engine.span_batch_stats(e)
+        let .Some(stats) = stats_after else { assert false; return }
+        assert stats.export_errors == 1u64
+        assert stats.dropped == 1u64
+        assert stats.queued == 0u64
+        assert vein.Engine.take_spans(e).len() == 0u64
+    }
+    vein.close(move e)
+}
+
+test "production: slow websocket client is isolated while healthy members keep receiving" {
+    let hub: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub)
+    let slow_cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig {
+        ping_interval_ms: 0u64,
+        max_queue_messages: 1u64,
+        max_queue_bytes: 0u64,
+        backpressure: .DisconnectSlowClient,
+    }
+    let fast_cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig { ping_interval_ms: 0u64 }
+    let slow: u64 = vein.ws.Hub.open(hub, slow_cfg, 0u64)
+    let fast: u64 = vein.ws.Hub.open(hub, fast_cfg, 0u64)
+    assert vein.ws.Hub.join_room(hub, slow, "room")
+    assert vein.ws.Hub.join_room(hub, fast, "room")
+    let first = vein.ws.Hub.broadcast_text_room(hub, "room", "one", 1u64)
+    assert first.enqueued == 2u64
+    let second = vein.ws.Hub.broadcast_text_room(hub, "room", "two", 2u64)
+    assert second.enqueued == 1u64
+    assert second.disconnected == 1u64
+    assert !vein.ws.Hub.has_connection(hub, slow)
+    assert vein.ws.Hub.has_connection(hub, fast)
+    assert vein.ws.Hub.room_members(hub, "room").len() == 1u64
+    let frames: Vec<u8> = vein.ws.Hub.next_outbound(hub, fast, 0u64)
+    assert pr_text_frames(frames) == 2u64
+    assert vein.ws.Hub.stats(hub).slow_client_disconnects == 1u64
+}
+
+test "production: websocket room, topic and presence cleanup is exact after disconnects" {
+    let hub: vein.ws.Hub = vein.ws.Hub.new()
+    defer vein.ws.Hub.release(move hub)
+    let cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig { ping_interval_ms: 0u64 }
+    let ids: Vec<u64> = []
+    for i in 0..24u64 {
+        let id: u64 = vein.ws.Hub.open(hub, cfg, 0u64)
+        let room: str = if i % 2u64 == 0u64 { "even" } else { "odd" }
+        assert vein.ws.Hub.join_room(hub, id, room)
+        assert vein.ws.Hub.subscribe(hub, id, "events")
+        assert vein.ws.Hub.presence_join(hub, id, "lobby", "user-$i", "online")
+        ids.push(id)
+    }
+    let before = vein.ws.Hub.stats(hub)
+    assert before.active_connections == 24u64
+    assert before.rooms == 2u64
+    assert before.topics == 1u64
+    assert before.presence_rooms == 1u64
+    // Remove every even connection and verify every membership index shrinks consistently.
+    for i in 0..24u64 {
+        if i % 2u64 == 0u64 {
+            assert vein.ws.Hub.remove(hub, ids[i])
+        }
+    }
+    let midway = vein.ws.Hub.stats(hub)
+    assert midway.active_connections == 12u64
+    assert midway.rooms == 1u64
+    assert midway.topics == 1u64
+    assert midway.presence_rooms == 1u64
+    assert vein.ws.Hub.room_members(hub, "even").len() == 0u64
+    assert vein.ws.Hub.room_members(hub, "odd").len() == 12u64
+    assert vein.ws.Hub.presence_members(hub, "lobby").len() == 12u64
+    for i in 0..24u64 {
+        if i % 2u64 == 1u64 {
+            assert vein.ws.Hub.remove(hub, ids[i])
+        }
+    }
+    let after = vein.ws.Hub.stats(hub)
+    assert after.active_connections == 0u64
+    assert after.total_closed == 24u64
+    assert after.rooms == 0u64
+    assert after.topics == 0u64
+    assert after.presence_rooms == 0u64
+    assert vein.ws.Hub.presence_members(hub, "lobby").len() == 0u64
+}
+
+test "production: recursive templates and partials fail cleanly without unbounded work" {
+    let e = vein.new()
+    e.template("loop", "{{> loop}}")
+    e.get("/loop", pr_template_loop)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let r = vein.get("/loop")
+        assert r.status == 500u16
+        assert r.text() == "template error in loop"
+    }
+}
+
+pub fn pr_template_loop(mut c: vein.Context) {
+    let d = vein.TemplateData.new()
+    c.render_template(200u16, "loop", d)
+}

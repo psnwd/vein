@@ -47,7 +47,7 @@ fn srv_read_head(fd: std.os.Fd) -> Option<(str, std.bytes.Bytes)> needs { std.sy
 
 fn srv_read_frame(fd: std.os.Fd, mut inbox: std.bytes.Bytes) -> Option<vein.ws.Frame> needs { std.sys.Net } {
     loop {
-        let res: vein.ws.FrameParse = vein.ws.parse_frame(inbox.view_of(), false, 0u64, true)
+        let res: vein.ws.FrameParse = vein.ws.parse_frame(inbox.view_of(), .Unmasked, 0u64, .Allow)
         match res {
             .Complete { frame, consumed } => {
                 inbox.consume(consumed)
@@ -82,7 +82,7 @@ fn srv_echo_client(port: u16, done: std.sync.Shared<std.sync.Mutex<u32>>) -> boo
     let mask: [u8; 4] = srv_client_mask()
 
     // Text echo.
-    let text_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Text, b"hello", Option.Some(mask))
+    let text_wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Text, b"hello", Option.Some(mask))
     if !srv_send(fd, text_wire.view_of()) { srv_done_set(done); return false }
     let reply_opt = srv_read_frame(fd, mut inbox)
     let .Some(reply) = reply_opt else { srv_done_set(done); return false }
@@ -92,7 +92,7 @@ fn srv_echo_client(port: u16, done: std.sync.Shared<std.sync.Mutex<u32>>) -> boo
     }
 
     // Binary echo on the same connection.
-    let bin_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Binary, [1u8, 2u8, 3u8], Option.Some(mask))
+    let bin_wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Binary, [1u8, 2u8, 3u8], Option.Some(mask))
     if !srv_send(fd, bin_wire.view_of()) { srv_done_set(done); return false }
     let bin_inbox: std.bytes.Bytes = std.bytes.Bytes.new()
     let bin_opt = srv_read_frame(fd, mut bin_inbox)
@@ -103,7 +103,7 @@ fn srv_echo_client(port: u16, done: std.sync.Shared<std.sync.Mutex<u32>>) -> boo
     }
 
     // Ping -> automatic pong.
-    let ping_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Ping, b"hb", Option.Some(mask))
+    let ping_wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Ping, b"hb", Option.Some(mask))
     if !srv_send(fd, ping_wire.view_of()) { srv_done_set(done); return false }
     let pong_inbox: std.bytes.Bytes = std.bytes.Bytes.new()
     let pong_opt = srv_read_frame(fd, mut pong_inbox)
@@ -115,7 +115,7 @@ fn srv_echo_client(port: u16, done: std.sync.Shared<std.sync.Mutex<u32>>) -> boo
 
     // Close handshake echo.
     let close_payload: Vec<u8> = vein.ws.close_payload(Option.Some(1000u16), "bye")
-    let close_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Close, close_payload.view_of(), Option.Some(mask))
+    let close_wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Close, close_payload.view_of(), Option.Some(mask))
     if !srv_send(fd, close_wire.view_of()) { srv_done_set(done); return false }
     let close_inbox: std.bytes.Bytes = std.bytes.Bytes.new()
     let close_opt = srv_read_frame(fd, mut close_inbox)
@@ -246,7 +246,7 @@ fn srv_deflate_client(port: u16, done: std.sync.Shared<std.sync.Mutex<u32>>) -> 
     let payload: Vec<u8> = std.bytes.of_str(text)
     let comp: Vec<u8> = vein.ws.deflate_compress(payload.view_of())
     let mask: [u8; 4] = srv_client_mask()
-    let wire: Vec<u8> = vein.ws.encode_frame(true, true, .Text, comp.view_of(), Option.Some(mask))
+    let wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions { rsv1: true }, .Text, comp.view_of(), Option.Some(mask))
     if !srv_send(fd, wire.view_of()) { srv_done_set(done); return false }
     let reply_opt = srv_read_frame(fd, mut inbox)
     let .Some(reply) = reply_opt else { srv_done_set(done); return false }

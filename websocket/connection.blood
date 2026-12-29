@@ -91,7 +91,9 @@ pub struct Connection {
 
 pub fn Connection.new(id: u64, config: ConnectionConfig, now_ms: u64) -> Connection {
     let max_payload: u64 = if config.max_frame > 0u64 { config.max_frame } else { config.max_message }
-    let parser: FrameParser = FrameParser.new(config.expect_masked, config.deflate, max_payload)
+    let expect_rule: MaskRule = if config.expect_masked { .Masked } else { .Unmasked }
+    let rsv1_rule: Rsv1Rule = if config.deflate { .Allow } else { .Reject }
+    let parser: FrameParser = FrameParser.new(expect_rule, rsv1_rule, max_payload)
     let assembler: MessageAssembler = MessageAssembler.new(config.max_message, config.deflate)
     let outbound: OutboundQueue = OutboundQueue.new(config.max_queue_messages, config.max_queue_bytes, config.backpressure)
     Connection {

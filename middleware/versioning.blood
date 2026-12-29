@@ -171,6 +171,9 @@ pub struct ContractSnapshot {
 }
 
 /// Result of comparing the current route table with a `ContractSnapshot` baseline.
+@derive(Copy, std.Eq)
+priv enum VcDirection { Request, Response }
+
 @derive(std.Eq, std.Show)
 pub struct ContractCheck {
     pub compatible: bool = true,
@@ -284,9 +287,80 @@ priv fn vc_list_contains(items: Vec<str>, needle: str) -> bool {
     false
 }
 
-priv fn vc_schema_diff(base_json: str, cur_json: str, path: str) -> Vec<str> {
+priv fn vc_json_flag(v: std.json.Value, name: str) -> bool {
+    match vc_obj_field(v, name) {
+        .Some(field) => match field {
+            .Bool { value } => value,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn vc_find_object_value(obj_opt: Option<std.json.Value>, name: str) -> Option<std.json.Value> {
+    match obj_opt {
+        .Some(obj) => match obj {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    if keys.get(i) == name {
+                        return .Some(values.get(i).clone())
+                    }
+                }
+                .None
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn vc_prop_names(v: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
-    if base_json == cur_json { return out }
+    match vc_obj_field(v, "properties") {
+        .Some(props) => match props {
+            .Object { keys, values: _ } => {
+                for i in 0..keys.len() {
+                    out.push(keys.get(i).clone())
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn vc_sorted_unique(items: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = vc_sort_strings(items)
+    let out: Vec<str> = []
+    for item in sorted {
+        if out.len() == 0u64 || out[out.len() - 1u64] != item {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+priv fn vc_branch_encodings(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match vc_obj_field(v, key) {
+        .Some(field) => match field {
+            .List { items } => {
+                for i in 0..items.len() {
+                    out.push(vc_value_encode(items.get(i)))
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    vc_sorted_unique(out)
+}
+
+priv fn vc_schema_diff_dir(base_json: str, cur_json: str, path: str, direction: VcDirection, depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if base_json == cur_json || depth > 32u64 { return out }
     let base: std.json.Value = match try std.json.Value.parse(base_json) {
         .Ok(v) => v,
         .Err(_) => {
@@ -310,7 +384,26 @@ priv fn vc_schema_diff(base_json: str, cur_json: str, path: str) -> Vec<str> {
                     return out
                 },
             }
-            // type / format / constraints
+            // $ref targets must not silently change; referenced component shapes are compared
+            // separately, and composite schemas are compared below.
+            let b_ref: Option<std.json.Value> = vc_obj_field(base, "$$ref")
+            let c_ref: Option<std.json.Value> = vc_obj_field(cur, "$$ref")
+            match b_ref {
+                .Some(br) => {
+                    let be: str = vc_value_encode(br)
+                    match c_ref {
+                        .Some(cr) => if vc_value_encode(cr) != be {
+                            out.push("${path}: reference changed (${be} -> ${vc_value_encode(cr)})")
+                        },
+                        .None => out.push("${path}: reference removed"),
+                    }
+                },
+                .None => match c_ref {
+                    .Some(cr) => out.push("${path}: reference added (${vc_value_encode(cr)})"),
+                    .None => {},
+                },
+            }
+            // type / format
             let base_type: Option<std.json.Value> = vc_obj_field(base, "type")
             let cur_type: Option<std.json.Value> = vc_obj_field(cur, "type")
             match base_type {
@@ -323,7 +416,10 @@ priv fn vc_schema_diff(base_json: str, cur_json: str, path: str) -> Vec<str> {
                         .None => out.push("${path}: type constraint removed"),
                     }
                 },
-                .None => {},
+                .None => match cur_type {
+                    .Some(ct) => out.push("${path}: type constraint added (${vc_value_encode(ct)})"),
+                    .None => {},
+                },
             }
             let base_fmt: Option<std.json.Value> = vc_obj_field(base, "format")
             let cur_fmt: Option<std.json.Value> = vc_obj_field(cur, "format")
@@ -337,83 +433,145 @@ priv fn vc_schema_diff(base_json: str, cur_json: str, path: str) -> Vec<str> {
                         .None => out.push("${path}: format constraint removed"),
                     }
                 },
-                .None => {},
+                .None => match cur_fmt {
+                    .Some(cf) => out.push("${path}: format constraint added (${vc_value_encode(cf)})"),
+                    .None => {},
+                },
             }
-            // required fields: adding or removing required entries can break clients
+            // required direction: request gains obligations; response loses guarantees.
             let base_req: Vec<str> = vc_string_list(base, "required")
             let cur_req: Vec<str> = vc_string_list(cur, "required")
-            for req in base_req {
-                if !vc_list_contains(cur_req, req) {
-                    out.push("${path}.${req}: no longer required")
+            if direction is .Response {
+                for req in base_req {
+                    if !vc_list_contains(cur_req, req) {
+                        out.push("${path}.${req}: no longer required")
+                    }
+                }
+            } else {
+                for req in cur_req {
+                    if !vc_list_contains(base_req, req) {
+                        out.push("${path}.${req}: newly required")
+                    }
                 }
             }
-            for req in cur_req {
-                if !vc_list_contains(base_req, req) {
-                    out.push("${path}.${req}: newly required")
-                }
-            }
-            // enum: removing a value is breaking
-            let base_enum: Vec<std.json.Value> = []
-            let mut_base_enum: Vec<std.json.Value> = base_enum
+            // enum direction: shrinking a request enum breaks old clients, widening a response
+            // enum can break clients that switch on the allowed values.
+            let base_enum: Vec<str> = []
+            let mut_base_enum: Vec<str> = base_enum
             match vc_obj_field(base, "enum") {
                 .Some(ev) => match ev {
                     .List { items } => {
-                        for i in 0..items.len() { mut_base_enum.push(items.get(i).clone()) }
+                        for i in 0..items.len() { mut_base_enum.push(vc_value_encode(items.get(i).clone())) }
                     },
                     _ => {},
                 },
                 .None => {},
             }
-            if mut_base_enum.len() > 0u64 {
-                let cur_enum: Vec<str> = []
-                match vc_obj_field(cur, "enum") {
-                    .Some(ev) => match ev {
-                        .List { items } => {
-                            for i in 0..items.len() { cur_enum.push(vc_value_encode(items.get(i))) }
-                        },
-                        _ => {},
+            let cur_enum: Vec<str> = []
+            let mut_cur_enum: Vec<str> = cur_enum
+            match vc_obj_field(cur, "enum") {
+                .Some(ev) => match ev {
+                    .List { items } => {
+                        for i in 0..items.len() { mut_cur_enum.push(vc_value_encode(items.get(i).clone())) }
                     },
-                    .None => {},
-                }
-                for item in mut_base_enum {
-                    let enc: str = vc_value_encode(item)
-                    if !vc_list_contains(cur_enum, enc) {
-                        out.push("${path}: enum value removed ($enc)")
+                    _ => {},
+                },
+                .None => {},
+            }
+            if mut_base_enum.len() > 0u64 || mut_cur_enum.len() > 0u64 {
+                if mut_cur_enum.len() == 0u64 {
+                    if direction is .Request {
+                        for item in mut_base_enum { out.push("${path}: enum value removed ($item)") }
+                    } else {
+                        out.push("${path}: enum constraint removed")
+                    }
+                } else if mut_base_enum.len() == 0u64 {
+                    if direction is .Request {
+                        out.push("${path}: enum constraint added")
+                    }
+                } else {
+                    if direction is .Request {
+                        for item in mut_base_enum {
+                            if !vc_list_contains(mut_cur_enum, item) {
+                                out.push("${path}: enum value removed ($item)")
+                            }
+                        }
+                    } else {
+                        for item in mut_cur_enum {
+                            if !vc_list_contains(mut_base_enum, item) {
+                                out.push("${path}: enum value added ($item)")
+                            }
+                        }
                     }
                 }
             }
-            // properties: removed properties break, shared properties recurse, added optional ones pass
-            let base_props: Option<std.json.Value> = vc_obj_field(base, "properties")
-            let cur_props: Option<std.json.Value> = vc_obj_field(cur, "properties")
-            match base_props {
+            // Composite schema branches.
+            let combinators: [str; 3] = ["oneOf", "anyOf", "allOf"]
+            for key in combinators {
+                let b_branches: Vec<str> = vc_branch_encodings(base, key)
+                let c_branches: Vec<str> = vc_branch_encodings(cur, key)
+                if b_branches.len() == 0u64 && c_branches.len() == 0u64 { continue }
+                if key == "allOf" {
+                    if direction is .Request {
+                        for branch in c_branches {
+                            if !vc_list_contains(b_branches, branch) {
+                                out.push("${path}: allOf branch added")
+                            }
+                        }
+                        for branch in b_branches {
+                            if !vc_list_contains(c_branches, branch) {
+                                out.push("${path}: allOf branch removed")
+                            }
+                        }
+                    } else {
+                        for branch in b_branches {
+                            if !vc_list_contains(c_branches, branch) {
+                                out.push("${path}: allOf branch removed")
+                            }
+                        }
+                        for branch in c_branches {
+                            if !vc_list_contains(b_branches, branch) {
+                                out.push("${path}: allOf branch added")
+                            }
+                        }
+                    }
+                } else {
+                    for branch in b_branches {
+                        if !vc_list_contains(c_branches, branch) {
+                            if direction is .Request {
+                                out.push("${path}: ${key} branch removed")
+                            }
+                        }
+                    }
+                    for branch in c_branches {
+                        if !vc_list_contains(b_branches, branch) {
+                            if direction is .Response {
+                                out.push("${path}: ${key} branch added")
+                            }
+                        }
+                    }
+                }
+            }
+            // properties: removed fields break both directions; shared fields recurse with
+            // readOnly ignored for requests and writeOnly ignored for responses.
+            let base_props_opt: Option<std.json.Value> = vc_obj_field(base, "properties")
+            let cur_props_opt: Option<std.json.Value> = vc_obj_field(cur, "properties")
+            match base_props_opt {
                 .Some(bp) => {
                     match bp {
                         .Object { keys: pkeys, values: pvals } => {
                             let n: u64 = std.num.min<u64>(pkeys.len(), pvals.len())
                             for i in 0..n {
                                 let pname: str = pkeys.get(i).clone()
-                                let cur_prop: Option<std.json.Value> = match cur_props {
-                                    .Some(cp) => match cp {
-                                        .Object { keys: ckeys, values: cvals } => {
-                                            let cn: u64 = std.num.min<u64>(ckeys.len(), cvals.len())
-                                            let found: Option<std.json.Value> = .None
-                                            for j in 0..cn {
-                                                if ckeys.get(j) == pname {
-                                                    found = .Some(cvals.get(j).clone())
-                                                    break
-                                                }
-                                            }
-                                            found
-                                        },
-                                        _ => .None,
-                                    },
-                                    .None => .None,
-                                }
+                                let b_prop_value: std.json.Value = pvals.get(i).clone()
+                                if direction is .Request && vc_json_flag(b_prop_value, "readOnly") { continue }
+                                if direction is .Response && vc_json_flag(b_prop_value, "writeOnly") { continue }
+                                let cur_prop: Option<std.json.Value> = vc_find_object_value(cur_props_opt, pname)
                                 match cur_prop {
                                     .Some(cprop) => {
-                                        let bj: str = vc_value_encode(pvals.get(i))
+                                        let bj: str = vc_value_encode(b_prop_value)
                                         let cj: str = vc_value_encode(cprop)
-                                        let sub: Vec<str> = vc_schema_diff(bj, cj, "${path}.${pname}")
+                                        let sub: Vec<str> = vc_schema_diff_dir(bj, cj, "${path}.${pname}", direction, depth + 1u64)
                                         for msg in sub { out.push(msg.clone()) }
                                     },
                                     .None => out.push("${path}.${pname}: property removed"),
@@ -425,7 +583,7 @@ priv fn vc_schema_diff(base_json: str, cur_json: str, path: str) -> Vec<str> {
                 },
                 .None => {},
             }
-            // arrays: compare item schema recursively
+            // arrays
             let base_items: Option<std.json.Value> = vc_obj_field(base, "items")
             let cur_items: Option<std.json.Value> = vc_obj_field(cur, "items")
             match base_items {
@@ -433,15 +591,22 @@ priv fn vc_schema_diff(base_json: str, cur_json: str, path: str) -> Vec<str> {
                     .Some(ci) => {
                         let bj: str = vc_value_encode(bi)
                         let cj: str = vc_value_encode(ci)
-                        let sub: Vec<str> = vc_schema_diff(bj, cj, "${path}[]")
+                        let sub: Vec<str> = vc_schema_diff_dir(bj, cj, "${path}[]", direction, depth + 1u64)
                         for msg in sub { out.push(msg.clone()) }
                     },
                     .None => out.push("${path}: array item schema removed"),
                 },
                 .None => {},
             }
-            // other constraint-bearing keys: any change is conservative breaking
-            let constraints: [str; 10] = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength", "pattern", "minItems", "maxItems", "additionalProperties"]
+            // constraint-bearing and keyword-bearing keys: any change is conservative breaking.
+            let constraints: [str; 25] = [
+                "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+                "minLength", "maxLength", "pattern", "minItems", "maxItems",
+                "additionalProperties", "minProperties", "maxProperties", "uniqueItems",
+                "const", "not", "if", "then", "else", "patternProperties",
+                "dependentRequired", "dependentSchemas", "propertyNames", "contains",
+                "readOnly", "writeOnly",
+            ]
             for key in constraints {
                 let b_opt: Option<std.json.Value> = vc_obj_field(base, key)
                 let c_opt: Option<std.json.Value> = vc_obj_field(cur, key)
@@ -469,6 +634,37 @@ priv fn vc_schema_diff(base_json: str, cur_json: str, path: str) -> Vec<str> {
         },
     }
     out
+}
+
+priv fn vc_schema_diff(base_json: str, cur_json: str, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for msg in move vc_schema_diff_dir(base_json, cur_json, path, .Request, 0u64) {
+        if !vc_list_contains(out, msg) { out.push(msg) }
+    }
+    for msg in move vc_schema_diff_dir(base_json, cur_json, path, .Response, 0u64) {
+        if !vc_list_contains(out, msg) { out.push(msg) }
+    }
+    out
+}
+
+priv fn vc_route_uses_schema(routes: Vec<RouteContract>, schemas: Vec<ContractSchema>, name: str, as_request: bool) -> bool {
+    for r in routes {
+        let field_name: str = if as_request { r.request_schema.clone() } else { r.response_schema.clone() }
+        if field_name.len() == 0u64 { continue }
+        if field_name == name { return true }
+        let body_opt: Option<str> = .None
+        for s in schemas {
+            if s.name == field_name {
+                body_opt = .Some(s.json.clone())
+                break
+            }
+        }
+        match body_opt {
+            .Some(body) => if body.contains("#/components/schemas/${name}\"") { return true },
+            .None => {},
+        }
+    }
+    false
 }
 
 /// Compares the current route table with a snapshot from `Engine.contract_snapshot`. Flags
@@ -519,7 +715,18 @@ pub fn Engine.check_contract(e: Engine, baseline_json: str) -> ContractCheck {
             continue
         }
         if cur.json != b.json {
-            for msg in vc_schema_diff(b.json, cur.json, "schema ${b.name}") {
+            let used_request: bool = vc_route_uses_schema(baseline.routes, baseline.schemas, b.name, true)
+                || vc_route_uses_schema(current_routes, current_schemas, b.name, true)
+            let used_response: bool = vc_route_uses_schema(baseline.routes, baseline.schemas, b.name, false)
+                || vc_route_uses_schema(current_routes, current_schemas, b.name, false)
+            let diff: Vec<str> = if used_request && !used_response {
+                vc_schema_diff_dir(b.json, cur.json, "schema ${b.name}", .Request, 0u64)
+            } else if used_response && !used_request {
+                vc_schema_diff_dir(b.json, cur.json, "schema ${b.name}", .Response, 0u64)
+            } else {
+                vc_schema_diff(b.json, cur.json, "schema ${b.name}")
+            }
+            for msg in diff {
                 changes.push(msg.clone())
             }
         }

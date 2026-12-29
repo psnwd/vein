@@ -14,6 +14,91 @@ pub struct RateLimitDecision {
     pub retry_after_ms: u64 = 0u64,
 }
 
+/// Error returned by a distributed `RateLimitStore` adapter when the backing store cannot
+/// complete an atomic check-and-increment.
+@derive(std.Eq, std.Show)
+pub struct RateLimitStoreError {
+    pub detail: str = "",
+}
+
+/// Policy applied when a `RateLimitStore` call fails or exceeds its timeout budget.
+@derive(std.Eq, std.Show, Copy)
+pub enum RateLimitFailurePolicy {
+    /// Treat the request as allowed (keep serving during an outage).
+    FailOpen,
+    /// Treat the request as denied with `Retry-After`.
+    FailClosed,
+}
+
+/// Timeout and failure policy for `rate_limit_store_check`.
+@derive(std.Eq, std.Show, Copy)
+pub struct RateLimitStorePolicy {
+    pub on_error: RateLimitFailurePolicy = .FailClosed,
+    /// Maximum time the adapter call may take before its result is discarded.
+    pub timeout_ms: u64 = 500u64,
+    /// Upper bound for `retry_after_ms` when failing closed.
+    pub max_retry_after_ms: u64 = 60_000u64,
+}
+
+/// Explicit atomic distributed store contract: implementations must perform the fixed-window
+/// check and increment atomically at the supplied `now_ms` (so all instances share one clock
+/// convention). The engine's in-memory `RateLimitBackend` implements this contract for shared
+/// handles; external adapters can implement it for a database or coordination service and use
+/// `rate_limit_store_check` for timeout and fail-open/fail-closed handling.
+pub trait RateLimitStore {
+    fn check_and_increment(
+        store: Self,
+        key: str,
+        max_requests: u64,
+        window_secs: u64,
+        now_ms: u64,
+    ) -> Result<RateLimitDecision, RateLimitStoreError>;
+}
+
+/// Runs one atomic `RateLimitStore.check_and_increment` call and applies `policy` on errors or
+/// when the call exceeds `policy.timeout_ms`. `now_ms` is passed through unchanged so the store,
+/// not the local engine clock, owns window boundaries.
+pub fn rate_limit_store_check<S: RateLimitStore + ?Discard>(
+    store: S,
+    key: str,
+    max_requests: u64,
+    window_secs: u64,
+    now_ms: u64,
+    policy: RateLimitStorePolicy,
+) -> RateLimitDecision {
+    let started: u64 = std.perf.now_ns()
+    let result: Result<RateLimitDecision, RateLimitStoreError> = RateLimitStore.check_and_increment<S>(
+        store,
+        key.clone(),
+        max_requests,
+        window_secs,
+        now_ms,
+    )
+    let elapsed_ms: u64 = std.perf.now_ns().saturating_sub(started) / 1_000_000u64
+    if elapsed_ms > policy.timeout_ms {
+        return rate_limit_store_fallback(policy, window_secs)
+    }
+    match result {
+        .Ok(decision) => decision,
+        .Err(_) => rate_limit_store_fallback(policy, window_secs),
+    }
+}
+
+priv fn rate_limit_store_fallback(policy: RateLimitStorePolicy, window_secs: u64) -> RateLimitDecision {
+    match policy.on_error {
+        .FailOpen => RateLimitDecision { allowed: true, remaining: 0u64, retry_after_ms: 0u64 },
+        .FailClosed => {
+            let full: u64 = window_secs.saturating_mul(1000u64)
+            let bounded: u64 = if full > policy.max_retry_after_ms { policy.max_retry_after_ms } else { full }
+            RateLimitDecision {
+                allowed: false,
+                remaining: 0u64,
+                retry_after_ms: if bounded == 0u64 { 1u64 } else { bounded },
+            }
+        },
+    }
+}
+
 @derive(std.Json, std.Eq, std.Show)
 pub struct SharedLimitRecord {
     pub key: str = "",
@@ -68,7 +153,22 @@ pub fn RateLimitBackend.check(backend: RateLimitBackend, key: str, max_requests:
     let window_ms: u64 = safe_secs.saturating_mul(1000u64)
     std.sync.Shared.with_mutex<RateLimitBackendState, RateLimitDecision>(backend.state, |mut st: RateLimitBackendState| -> RateLimitDecision {
         if st.entries.len() >= 4096u64 && !st.entries.contains(key) {
-            st.entries.clear()
+            // Evict the oldest window instead of clearing every bucket, so a burst of new keys
+            // cannot reset active quotas for unrelated clients.
+            let victim: str = ""
+            let oldest_start: u64 = std.u64.MAX
+            for existing_key in st.entries.keys_view() {
+                match st.entries.get_view(existing_key) {
+                    .Some(entry) => if entry.window_start_ms < oldest_start {
+                        oldest_start = entry.window_start_ms
+                        victim = existing_key.clone()
+                    },
+                    .None => {},
+                }
+            }
+            if victim.len() > 0u64 {
+                let _ = st.entries.remove(victim)
+            }
         }
         let existing: Option<SharedLimitEntry> = st.entries.remove(key.clone())
         let entry: SharedLimitEntry = match move existing {
@@ -91,6 +191,18 @@ pub fn RateLimitBackend.check(backend: RateLimitBackend, key: str, max_requests:
         st.entries.insert(key.clone(), next)
         RateLimitDecision { allowed: true, remaining: rem, retry_after_ms: 0u64 }
     })
+}
+
+impl RateLimitStore for RateLimitBackend {
+    fn check_and_increment(
+        store: RateLimitBackend,
+        key: str,
+        max_requests: u64,
+        window_secs: u64,
+        now_ms: u64,
+    ) -> Result<RateLimitDecision, RateLimitStoreError> {
+        .Ok(RateLimitBackend.check(store, key, max_requests, window_secs, now_ms))
+    }
 }
 
 /// Exports all bucket entries as deterministic JSON. Save or send this to another instance and

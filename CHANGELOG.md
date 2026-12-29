@@ -11,6 +11,29 @@ version heading before tagging a release.
 
 ## [Unreleased]
 
+### Added
+
+- **Contract compatibility hardening**: `Engine.check_contract` now treats request and response
+  schemas directionally and compares `$ref`, `oneOf`/`anyOf`/`allOf`, nullable/composite
+  keywords, and `readOnly`/`writeOnly` properties.
+- **OpenAPI 3.0 schema downgrade**: `Engine.openapi()` converts JSON Schema 2020-12 nullable,
+  const and exclusive-bound constructs for OpenAPI 3.0.3; `vein.openapi_30_schema(json)` exposes
+  the converter.
+- **Atomic rate-limit store contract**: `vein.RateLimitStore.check_and_increment`,
+  `vein.rate_limit_store_check(..., RateLimitStorePolicy)` with timeout and fail-open/fail-closed
+  handling; `RateLimitBackend` implements the store contract.
+- **Production tests**: OTLP/HTTP export success and failure stats, WebSocket slow-client
+  isolation and room/topic/presence cleanup, rate-limit bucket eviction, store adapter policy,
+  and template recursion guards.
+
+### Fixed
+
+- Rate-limit bucket tables now evict the oldest bucket at capacity instead of clearing every
+  active quota.
+- CSRF token generation now mixes `Context.random_bytes` plus the optional secret and counters.
+- Corrected `Engine.flush_otlp` documentation to match `otel.http.Exporter` retry/drop semantics.
+- Added the referenced `TODO_LATER.md` file and updated example commands to package entry points.
+
 ## [0.2.1] - 2026-12-29
 
 ### Added

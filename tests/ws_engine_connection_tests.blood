@@ -5,7 +5,7 @@ namespace vein.tests
 
 priv fn client_frame(fin: bool, rsv1: bool, opcode: vein.ws.Opcode, payload: [u8]) -> Vec<u8> {
     let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
-    vein.ws.encode_frame(fin, rsv1, opcode, payload, Option.Some(mask))
+    vein.ws.encode_frame(vein.ws.FrameEncodeOptions { fin: fin, rsv1: rsv1 }, opcode, payload, Option.Some(mask))
 }
 
 test "ws queue: bounded limits and all backpressure policies" {
@@ -102,7 +102,7 @@ test "ws connection: text/binary messages, ping/pong and outbound frames" {
     assert vein.ws.Connection.send_text(mut conn, "reply", 30u64) is .Enqueued
     assert vein.ws.Connection.send_binary(mut conn, b"\x01\x02", 30u64) is .Enqueued
     let batch: Vec<u8> = vein.ws.Connection.next_outbound(mut conn, 0u64)
-    match vein.ws.parse_frame(batch.view_range(0u64, 7u64), false, 0u64, false) {
+    match vein.ws.parse_frame(batch.view_range(0u64, 7u64), .Unmasked, 0u64, .Reject) {
         .Complete { frame, consumed } => {
             assert consumed == 7u64
             assert frame.opcode is .Text
@@ -120,7 +120,7 @@ test "ws connection: text/binary messages, ping/pong and outbound frames" {
         _ => assert false,
     }
     let pong_out: Vec<u8> = vein.ws.Connection.next_outbound(mut conn, 0u64)
-    match vein.ws.parse_frame(pong_out.view_of(), false, 0u64, false) {
+    match vein.ws.parse_frame(pong_out.view_of(), .Unmasked, 0u64, .Reject) {
         .Complete { frame, .. } => {
             assert frame.opcode is .Pong
             assert (std.bytes.to_str(frame.payload.view_of()) ?? "") == "beat"
@@ -168,7 +168,7 @@ test "ws connection: fragmented messages across feeds" {
     assert messages == 1u64
     assert pings == 1u64
     let out: Vec<u8> = vein.ws.Connection.next_outbound(mut conn, 0u64)
-    match vein.ws.parse_frame(out.view_of(), false, 0u64, false) {
+    match vein.ws.parse_frame(out.view_of(), .Unmasked, 0u64, .Reject) {
         .Complete { frame, .. } => assert frame.opcode is .Pong,
         _ => assert false,
     }
@@ -191,7 +191,7 @@ test "ws connection: close handshake, timeouts and protocol errors close cleanly
     }
     assert vein.ws.Connection.state(c1) is .Closing
     let close_out: Vec<u8> = vein.ws.Connection.next_outbound(mut c1, 0u64)
-    match vein.ws.parse_frame(close_out.view_of(), false, 0u64, false) {
+    match vein.ws.parse_frame(close_out.view_of(), .Unmasked, 0u64, .Reject) {
         .Complete { frame, .. } => {
             assert frame.opcode is .Close
             let asm: vein.ws.MessageAssembler = vein.ws.MessageAssembler.new(1024u64, false)
@@ -229,7 +229,7 @@ test "ws connection: close handshake, timeouts and protocol errors close cleanly
     assert vein.ws.Connection.state(c3) is .Closing
     assert vein.ws.Connection.close_code(c3) == 1007u16
     let err_close: Vec<u8> = vein.ws.Connection.next_outbound(mut c3, 0u64)
-    match vein.ws.parse_frame(err_close.view_of(), false, 0u64, false) {
+    match vein.ws.parse_frame(err_close.view_of(), .Unmasked, 0u64, .Reject) {
         .Complete { frame, .. } => {
             assert frame.opcode is .Close
             let code: u16 = (frame.payload[0u64].to_u16() << 8u16) | frame.payload[1u64].to_u16()
@@ -254,7 +254,7 @@ test "ws connection: heartbeat ping/pong deadline, idle and max lifetime" {
     assert vein.ws.Connection.tick(mut c1, 100u64).len() == 0u64
     assert vein.ws.Connection.pings_sent(c1) == 1u64
     let ping_out: Vec<u8> = vein.ws.Connection.next_outbound(mut c1, 0u64)
-    match vein.ws.parse_frame(ping_out.view_of(), false, 0u64, false) {
+    match vein.ws.parse_frame(ping_out.view_of(), .Unmasked, 0u64, .Reject) {
         .Complete { frame, .. } => assert frame.opcode is .Ping,
         _ => assert false,
     }
@@ -337,7 +337,7 @@ test "ws connection: slow client queue policies and deflate send/receive" {
     assert vein.ws.Connection.send_text(mut c3, text, 0u64) is .Enqueued
     let out: Vec<u8> = vein.ws.Connection.next_outbound(mut c3, 0u64)
     assert (out[0u64] & 0x40u8) != 0u8
-    match vein.ws.parse_frame(out.view_of(), false, 0u64, true) {
+    match vein.ws.parse_frame(out.view_of(), .Unmasked, 0u64, .Allow) {
         .Complete { frame, .. } => {
             assert frame.rsv1
             let dec_opt: Option<Vec<u8>> = vein.ws.deflate_decompress(frame.payload.view_of(), 4096u64)
@@ -385,7 +385,7 @@ test "ws hub: registry, rooms, broadcast, prepared messages and shared handles" 
     assert report.enqueued == 3u64
     assert report.dropped == 0u64
     let o1: Vec<u8> = vein.ws.Hub.next_outbound(hub, c1, 0u64)
-    match vein.ws.parse_frame(o1.view_of(), false, 0u64, false) {
+    match vein.ws.parse_frame(o1.view_of(), .Unmasked, 0u64, .Reject) {
         .Complete { frame, .. } => {
             assert frame.opcode is .Text
             assert vein.ws.Message.text(vein.ws.Message { opcode: .Text, payload: frame.payload }) == "all"
@@ -414,7 +414,7 @@ test "ws hub: registry, rooms, broadcast, prepared messages and shared handles" 
     let rp = vein.ws.Hub.broadcast_prepared(hub, prepared, 130u64)
     assert rp.recipients == 3u64
     let p3: Vec<u8> = vein.ws.Hub.next_outbound(hub, c3, 0u64)
-    match vein.ws.parse_frame(p3.view_of(), false, 0u64, false) {
+    match vein.ws.parse_frame(p3.view_of(), .Unmasked, 0u64, .Reject) {
         .Complete { frame, .. } => assert vein.ws.Message.text(vein.ws.Message { opcode: .Text, payload: frame.payload }) == "prepared",
         _ => assert false,
     }
@@ -501,7 +501,7 @@ test "ws hub: broadcast backpressure disconnects slow clients and reports drops"
     assert vein.ws.Hub.close_connection(hub, c2, 1001u16, "shutdown", 70u64)
     assert vein.ws.Hub.connection_state(hub, c2) is .Some(.Closing)
     let close_batch: Vec<u8> = vein.ws.Hub.next_outbound(hub, c2, 0u64)
-    match vein.ws.parse_frame(close_batch.view_of(), false, 0u64, false) {
+    match vein.ws.parse_frame(close_batch.view_of(), .Unmasked, 0u64, .Reject) {
         .Complete { frame, .. } => assert frame.opcode is .Close,
         _ => assert false,
     }
@@ -538,7 +538,7 @@ test "ws hub: partitioned registry fans out across partitions and cleans owned r
         let out: Vec<u8> = vein.ws.Hub.next_outbound(hub, id, 0u64)
         let pos: u64 = 0u64
         while pos < out.len() {
-            match vein.ws.parse_frame(out[pos..out.len()], false, 0u64, true) {
+            match vein.ws.parse_frame(out[pos..out.len()], .Unmasked, 0u64, .Allow) {
                 .Complete { frame: _, consumed } => {
                     frames_seen += 1u64
                     pos += consumed

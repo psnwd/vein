@@ -5,8 +5,8 @@ Each example is a self-contained folder with a `main.blood` program and, where p
 programs in the nested `vein.examples` workspace package. Run them from the `vein` package root:
 
 ```sh
-blood run examples/hello/main.blood        # or: blood run vein.examples.hello.main
-blood run examples/notes_api/main.blood    # full production-shaped JSON API
+blood run vein.examples.hello.main
+blood run vein.examples.notes_api.main     # full production-shaped JSON API
 blood test                                 # runs all example tests with the framework tests
 ```
 
@@ -51,7 +51,7 @@ Most servers listen on `:8080`; set `PORT=:9000` (or `127.0.0.1:9000`) to overri
 Try it:
 
 ```sh
-blood run examples/notes_api/main.blood
+blood run vein.examples.notes_api.main
 BASE=http://localhost:8080
 TOKEN='Authorization: Bearer demo-token'
 
@@ -157,7 +157,7 @@ In a browser the hidden `_csrf` field and cookie are sent automatically. `DELETE
 - **`stream/`**: `curl -N $BASE/events/demo` (SSE tick), `curl -N $BASE/stream` (chunked),
   `ws://localhost:8080/ws/demo` (echo), `curl $BASE/shutdown` (graceful stop).
 - **`tls/`**: build a test CA + `localhost` leaf (commands in `tls/main.blood`), then
-  `TLS_CERT=cert.pem TLS_KEY=key.pem PORT=8443 blood run examples/tls/main.blood` and
+  `TLS_CERT=cert.pem TLS_KEY=key.pem PORT=8443 blood run vein.examples.tls.main` and
   `curl --cacert ca.pem https://localhost:8443/ping`.
 
 The workspace grants host capabilities only to this nested `vein.examples` package, so projects

@@ -154,8 +154,8 @@ pub fn encode_data_message(opcode: Opcode, data: [u8], deflate: bool, min_size: 
     if deflate && data.len > 0u64 && data.len >= min_size {
         let comp: Vec<u8> = deflate_compress(data)
         if comp.len() < data.len {
-            return encode_frame(true, true, opcode, comp.view_of(), Option.None)
+            return encode_frame(FrameEncodeOptions { rsv1: true }, opcode, comp.view_of(), Option.None)
         }
     }
-    encode_frame(true, false, opcode, data, Option.None)
+    encode_frame(FrameEncodeOptions {}, opcode, data, Option.None)
 }

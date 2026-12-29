@@ -12,8 +12,8 @@ test "ws protocol: encode and parse frames across 7/16/64-bit payload lengths" {
             payload.push_byte((i % 251u64).to_u8())
             i += 1u64
         }
-        let wire: Vec<u8> = vein.ws.encode_frame(true, false, .Binary, payload.view_of(), Option.None)
-        let parsed = vein.ws.parse_frame(wire.view_of(), false, 0u64, false)
+        let wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Binary, payload.view_of(), Option.None)
+        let parsed = vein.ws.parse_frame(wire.view_of(), .Unmasked, 0u64, .Reject)
         match parsed {
             .Complete { frame, consumed } => {
                 assert consumed == wire.len()
@@ -33,10 +33,10 @@ test "ws protocol: encode and parse frames across 7/16/64-bit payload lengths" {
 
 test "ws protocol: masked client frames unmask and incremental parser consumes partial input" {
     let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
-    let wire: Vec<u8> = vein.ws.encode_frame(true, false, .Text, b"Hello", Option.Some(mask))
+    let wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Text, b"Hello", Option.Some(mask))
     assert wire[0u64] == 0x81u8
     assert wire[1u64] == 0x85u8
-    let parser: vein.ws.FrameParser = vein.ws.FrameParser.new(true, false, 1024u64)
+    let parser: vein.ws.FrameParser = vein.ws.FrameParser.new(.Masked, .Reject, 1024u64)
     vein.ws.FrameParser.feed(mut parser, wire.view_range(0u64, 2u64))
     assert vein.ws.FrameParser.next_frame(mut parser) is .Incomplete
     vein.ws.FrameParser.feed(mut parser, wire.view_range(2u64, wire.len()))
@@ -55,43 +55,43 @@ test "ws protocol: masked client frames unmask and incremental parser consumes p
 test "ws protocol: parser rejects invalid frames" {
     // RSV2, unknown opcode, fragmented control, control too long, mask mismatch.
     let rsv2: Vec<u8> = [0xA1u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
-    assert vein.ws.parse_frame(rsv2.view_of(), true, 0u64, true) is .Error { error: .ReservedBits }
+    assert vein.ws.parse_frame(rsv2.view_of(), .Masked, 0u64, .Allow) is .Error { error: .ReservedBits }
     let bad_op: Vec<u8> = [0x83u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
-    assert vein.ws.parse_frame(bad_op.view_of(), true, 0u64, false) is .Error { error: .UnknownOpcode }
+    assert vein.ws.parse_frame(bad_op.view_of(), .Masked, 0u64, .Reject) is .Error { error: .UnknownOpcode }
     let frag_ping: Vec<u8> = [0x09u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
-    assert vein.ws.parse_frame(frag_ping.view_of(), true, 0u64, false) is .Error { error: .ControlFrameFragmented }
+    assert vein.ws.parse_frame(frag_ping.view_of(), .Masked, 0u64, .Reject) is .Error { error: .ControlFrameFragmented }
     let big_ping: Vec<u8> = [0x89u8, 0xFEu8, 0x00u8, 0x7Eu8]
-    assert vein.ws.parse_frame(big_ping.view_of(), true, 0u64, false) is .Error { error: .ControlFrameTooLong }
+    assert vein.ws.parse_frame(big_ping.view_of(), .Masked, 0u64, .Reject) is .Error { error: .ControlFrameTooLong }
     let unmasked: Vec<u8> = [0x81u8, 0x00u8]
-    assert vein.ws.parse_frame(unmasked.view_of(), true, 0u64, false) is .Error { error: .MaskMismatch }
+    assert vein.ws.parse_frame(unmasked.view_of(), .Masked, 0u64, .Reject) is .Error { error: .MaskMismatch }
     let masked_server: Vec<u8> = [0x81u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
-    assert vein.ws.parse_frame(masked_server.view_of(), false, 0u64, false) is .Error { error: .MaskMismatch }
+    assert vein.ws.parse_frame(masked_server.view_of(), .Unmasked, 0u64, .Reject) is .Error { error: .MaskMismatch }
     // Non-minimal lengths (126 encoding of 1, 127 encoding of 65535).
     let nonmin16: Vec<u8> = [0x82u8, 126u8, 0u8, 1u8, 0x41u8]
-    assert vein.ws.parse_frame(nonmin16.view_of(), false, 0u64, false) is .Error { error: .NonMinimalLength }
+    assert vein.ws.parse_frame(nonmin16.view_of(), .Unmasked, 0u64, .Reject) is .Error { error: .NonMinimalLength }
     let nonmin64: Vec<u8> = [0x82u8, 127u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0x41u8]
-    assert vein.ws.parse_frame(nonmin64.view_of(), false, 0u64, false) is .Error { error: .NonMinimalLength }
+    assert vein.ws.parse_frame(nonmin64.view_of(), .Unmasked, 0u64, .Reject) is .Error { error: .NonMinimalLength }
     // 64-bit MSB set and payload over limit.
     let msb: Vec<u8> = [0x82u8, 127u8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
-    assert vein.ws.parse_frame(msb.view_of(), false, 0u64, false) is .Error { error: .LengthOverflow }
-    let too_big_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Binary, b"0123456789", Option.None)
-    assert vein.ws.parse_frame(too_big_wire.view_of(), false, 4u64, false) is .Error { error: .PayloadTooLarge }
+    assert vein.ws.parse_frame(msb.view_of(), .Unmasked, 0u64, .Reject) is .Error { error: .LengthOverflow }
+    let too_big_wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Binary, b"0123456789", Option.None)
+    assert vein.ws.parse_frame(too_big_wire.view_of(), .Unmasked, 4u64, .Reject) is .Error { error: .PayloadTooLarge }
     // Invalid UTF-8 in an unfragmented text frame.
-    let bad_text: Vec<u8> = vein.ws.encode_frame(true, false, .Text, [0xFFu8, 0xFEu8], Option.None)
-    assert vein.ws.parse_frame(bad_text.view_of(), false, 0u64, false) is .Error { error: .InvalidUtf8 }
+    let bad_text: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Text, [0xFFu8, 0xFEu8], Option.None)
+    assert vein.ws.parse_frame(bad_text.view_of(), .Unmasked, 0u64, .Reject) is .Error { error: .InvalidUtf8 }
     // Invalid close payloads: 1-byte payload, forbidden 1005 code, bad reason UTF-8.
-    let one_byte: Vec<u8> = vein.ws.encode_frame(true, false, .Close, [0x03u8], Option.None)
-    assert vein.ws.parse_frame(one_byte.view_of(), false, 0u64, false) is .Error { error: .InvalidClosePayload }
+    let one_byte: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Close, [0x03u8], Option.None)
+    assert vein.ws.parse_frame(one_byte.view_of(), .Unmasked, 0u64, .Reject) is .Error { error: .InvalidClosePayload }
     let forbidden_close: Vec<u8> = vein.ws.encode_close_frame(Option.Some(1005u16), "")
-    assert vein.ws.parse_frame(forbidden_close.view_of(), false, 0u64, false) is .Error { error: .InvalidCloseCode }
-    let bad_reason: Vec<u8> = vein.ws.encode_frame(true, false, .Close, [0x03u8, 0xE8u8, 0xFFu8], Option.None)
-    assert vein.ws.parse_frame(bad_reason.view_of(), false, 0u64, false) is .Error { error: .InvalidUtf8 }
+    assert vein.ws.parse_frame(forbidden_close.view_of(), .Unmasked, 0u64, .Reject) is .Error { error: .InvalidCloseCode }
+    let bad_reason: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Close, [0x03u8, 0xE8u8, 0xFFu8], Option.None)
+    assert vein.ws.parse_frame(bad_reason.view_of(), .Unmasked, 0u64, .Reject) is .Error { error: .InvalidUtf8 }
     // RSV1 requires extension permission and never applies to control frames.
-    let rsv1_text: Vec<u8> = vein.ws.encode_frame(true, true, .Text, b"x", Option.None)
-    assert vein.ws.parse_frame(rsv1_text.view_of(), false, 0u64, false) is .Error { error: .ReservedBits }
-    assert vein.ws.parse_frame(rsv1_text.view_of(), false, 0u64, true) is .Complete { .. }
-    let rsv1_ping: Vec<u8> = vein.ws.encode_frame(true, true, .Ping, b"x", Option.None)
-    assert vein.ws.parse_frame(rsv1_ping.view_of(), false, 0u64, true) is .Error { error: .ReservedBits }
+    let rsv1_text: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions { rsv1: true }, .Text, b"x", Option.None)
+    assert vein.ws.parse_frame(rsv1_text.view_of(), .Unmasked, 0u64, .Reject) is .Error { error: .ReservedBits }
+    assert vein.ws.parse_frame(rsv1_text.view_of(), .Unmasked, 0u64, .Allow) is .Complete { .. }
+    let rsv1_ping: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions { rsv1: true }, .Ping, b"x", Option.None)
+    assert vein.ws.parse_frame(rsv1_ping.view_of(), .Unmasked, 0u64, .Allow) is .Error { error: .ReservedBits }
 }
 
 test "ws protocol: message assembler handles fragmentation, interleaved control frames and errors" {
@@ -169,7 +169,7 @@ test "ws protocol: permessage-deflate negotiation, compression and decompression
     }
     let wire: Vec<u8> = vein.ws.encode_data_message(.Text, data.view_of(), true, 16u64)
     assert (wire[0u64] & 0x40u8) != 0u8 // RSV1 set: compressed
-    match vein.ws.parse_frame(wire.view_of(), false, 0u64, true) {
+    match vein.ws.parse_frame(wire.view_of(), .Unmasked, 0u64, .Allow) {
         .Complete { frame, .. } => {
             assert frame.rsv1
             assert frame.opcode is .Text
@@ -186,7 +186,7 @@ test "ws protocol: permessage-deflate negotiation, compression and decompression
     }
     // Small messages stay uncompressed when min_size is not met.
     let small: Vec<u8> = vein.ws.encode_data_message(.Text, b"hi", true, 16u64)
-    let parsed_small = vein.ws.parse_frame(small.view_of(), false, 0u64, true)
+    let parsed_small = vein.ws.parse_frame(small.view_of(), .Unmasked, 0u64, .Allow)
     match parsed_small {
         .Complete { frame, .. } => assert !frame.rsv1,
         _ => assert false,

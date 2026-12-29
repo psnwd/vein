@@ -19,6 +19,27 @@ pub const CLOSE_TOO_BIG: u16 = 1009u16
 pub const CLOSE_INTERNAL_ERROR: u16 = 1011u16
 pub const CLOSE_NO_STATUS: u16 = 1005u16
 
+/// Whether incoming frames must carry the client mask bit.
+@derive(Copy, std.Eq, std.Show)
+pub enum MaskRule {
+    Unmasked,
+    Masked,
+}
+
+/// Whether RSV1 is permitted on data frames (permessage-deflate).
+@derive(Copy, std.Eq, std.Show)
+pub enum Rsv1Rule {
+    Reject,
+    Allow,
+}
+
+/// Frame header options for `encode_frame` and `encode_frame_into`.
+@derive(Copy, std.Eq, std.Show)
+pub struct FrameEncodeOptions {
+    pub fin: bool = true,
+    pub rsv1: bool = false,
+}
+
 @derive(Copy, std.Eq, std.Show)
 pub enum Opcode {
     Continuation,
@@ -149,14 +170,13 @@ fn read_u16_be(data: [u8], at: u64) -> u16 {
 /// server frames pass `.None`, client frames pass `.Some(key)`).
 pub fn encode_frame_into(
     mut out: Vec<u8>,
-    fin: bool,
-    rsv1: bool,
+    options: FrameEncodeOptions,
     opcode: Opcode,
     payload: [u8],
     mask_key: Option<[u8; 4]>,
 ) {
-    let b0: u8 = (if fin { 0x80u8 } else { 0x00u8 })
-        | (if rsv1 { 0x40u8 } else { 0x00u8 })
+    let b0: u8 = (if options.fin { 0x80u8 } else { 0x00u8 })
+        | (if options.rsv1 { 0x40u8 } else { 0x00u8 })
         | opcode_to_u8(opcode)
     out.push_byte(b0)
     let masked: bool = match mask_key {
@@ -201,9 +221,9 @@ pub fn encode_frame_into(
 }
 
 /// Encodes one frame into a fresh byte vector.
-pub fn encode_frame(fin: bool, rsv1: bool, opcode: Opcode, payload: [u8], mask_key: Option<[u8; 4]>) -> Vec<u8> {
+pub fn encode_frame(options: FrameEncodeOptions, opcode: Opcode, payload: [u8], mask_key: Option<[u8; 4]>) -> Vec<u8> {
     let out: Vec<u8> = []
-    encode_frame_into(mut out, fin, rsv1, opcode, payload, mask_key)
+    encode_frame_into(mut out, options, opcode, payload, mask_key)
     out
 }
 
@@ -212,7 +232,9 @@ pub fn encode_frame(fin: bool, rsv1: bool, opcode: Opcode, payload: [u8], mask_k
 /// `expect_masked` enforces the RFC role rule (client frames are masked, server frames are not),
 /// `max_payload` rejects oversized frames when non-zero, and `allow_rsv1` permits RSV1 on data
 /// frames (permessage-deflate); RSV1 on control frames and RSV2/RSV3 are always rejected.
-pub fn parse_frame(rx: [u8], expect_masked: bool, max_payload: u64, allow_rsv1: bool) -> FrameParse {
+pub fn parse_frame(rx: [u8], expect: MaskRule, max_payload: u64, rsv1_rule: Rsv1Rule) -> FrameParse {
+    let expect_masked: bool = expect is .Masked
+    let allow_rsv1: bool = rsv1_rule is .Allow
     if rx.len < 2u64 { return FrameParse.Incomplete }
     let b0: u8 = rx[0u64]
     let b1: u8 = rx[1u64]
@@ -315,11 +337,11 @@ pub struct FrameParser {
     max_payload: u64,
 }
 
-pub fn FrameParser.new(expect_masked: bool, allow_rsv1: bool, max_payload: u64) -> FrameParser {
+pub fn FrameParser.new(expect: MaskRule, rsv1_rule: Rsv1Rule, max_payload: u64) -> FrameParser {
     FrameParser {
         buffer: std.bytes.Bytes.new(),
-        expect_masked,
-        allow_rsv1,
+        expect_masked: expect is .Masked,
+        allow_rsv1: rsv1_rule is .Allow,
         max_payload,
     }
 }
@@ -345,7 +367,9 @@ pub fn FrameParser.set_max_payload(mut p: FrameParser, max_payload: u64) {
 }
 
 pub fn FrameParser.next_frame(mut p: FrameParser) -> FrameParse {
-    let res: FrameParse = parse_frame(p.buffer.view_of(), p.expect_masked, p.max_payload, p.allow_rsv1)
+    let expect_rule: MaskRule = if p.expect_masked { .Masked } else { .Unmasked }
+    let rsv1_rule: Rsv1Rule = if p.allow_rsv1 { .Allow } else { .Reject }
+    let res: FrameParse = parse_frame(p.buffer.view_of(), expect_rule, p.max_payload, rsv1_rule)
     match res {
         .Complete { frame, consumed } => {
             p.buffer.consume(consumed)
@@ -374,12 +398,12 @@ pub fn close_payload(code: Option<u16>, reason: str) -> Vec<u8> {
 /// Encoded close frame (server-side, unmasked).
 pub fn encode_close_frame(code: Option<u16>, reason: str) -> Vec<u8> {
     let payload: Vec<u8> = close_payload(code, reason)
-    encode_frame(true, false, .Close, payload.view_of(), Option.None)
+    encode_frame(FrameEncodeOptions {}, .Close, payload.view_of(), Option.None)
 }
 
 /// Encoded ping/pong frame (server-side, unmasked).
 pub fn encode_control_frame(opcode: Opcode, payload: [u8]) -> Vec<u8> {
-    encode_frame(true, false, opcode, payload, Option.None)
+    encode_frame(FrameEncodeOptions {}, opcode, payload, Option.None)
 }
 
 /// Completed data message decoded by [[MessageAssembler]] (for text, `payload` is validated UTF-8).

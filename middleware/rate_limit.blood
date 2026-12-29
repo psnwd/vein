@@ -158,7 +158,12 @@ priv fn rate_limit_token_check(c: Context, rps: u64, burst: u64, scope: str, slo
     let now: u64 = std.perf.now_ns()
     std.sync.Shared.with_mutex<TelemetryState, ratelimit.Decision>(c.telemetry, |mut st: TelemetryState| -> ratelimit.Decision {
         if st.limiters.len() >= 4096u64 && !st.limiters.contains(bucket_key) {
-            st.limiters.clear()
+            // Drop one deterministic victim rather than clearing every limiter bucket.
+            for existing_key in st.limiters.keys_view() {
+                let victim: str = existing_key.clone()
+                let _ = st.limiters.remove(victim)
+                break
+            }
         }
         let existing: Option<ratelimit.Limiter> = st.limiters.remove(bucket_key.clone())
         match move existing {
@@ -186,7 +191,21 @@ priv fn rate_limit_window_check(c: Context, algorithm: str, max_requests: u64, s
     let now: u64 = std.perf.now_ns()
     std.sync.Shared.with_mutex<TelemetryState, (bool, u64)>(c.telemetry, |mut st: TelemetryState| -> (bool, u64) {
         if st.windows.len() >= 4096u64 && !st.windows.contains(bucket_key) {
-            st.windows.clear()
+            // Evict the window with the oldest start timestamp so other quotas stay intact.
+            let victim: str = ""
+            let oldest_start: u64 = std.u64.MAX
+            for existing_key in st.windows.keys_view() {
+                match st.windows.get_view(existing_key) {
+                    .Some(window_state) => if window_state.start_ns < oldest_start {
+                        oldest_start = window_state.start_ns
+                        victim = existing_key.clone()
+                    },
+                    .None => {},
+                }
+            }
+            if victim.len() > 0u64 {
+                let _ = st.windows.remove(victim)
+            }
         }
         let existing: Option<RateWindowState> = st.windows.remove(bucket_key.clone())
         let state: RateWindowState = match move existing {
@@ -251,8 +270,9 @@ priv fn rate_limit_reject(mut c: Context, retry_ns: u64) {
 
 /// Rate-limit middleware; see `Engine.rate_limit`.
 ///
-/// State lives in the engine-wide telemetry table (bounded to 4096 limiter buckets; the table is
-/// cleared when full so unique spoofed client keys cannot grow memory without bound). A route
+/// State lives in the engine-wide telemetry table (bounded to 4096 limiter buckets; the oldest
+/// bucket is evicted when full so unique spoofed client keys cannot grow memory without bound
+/// while unrelated active quotas keep their counters). A route
 /// snapshot can carry several limiter specs; they are checked in registration order and the first
 /// denial answers `429`. When no specs are configured (`Engine.rate_limit_*` was not used), the
 /// guard falls back to the legacy single-limiter config keys.

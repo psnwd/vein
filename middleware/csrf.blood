@@ -28,7 +28,8 @@ pub struct CsrfConfig {
 /// under the `"csrf_token"` context key (read it with `Context.csrf_token`). Unsafe methods
 /// (`POST`, `PUT`, `PATCH`, `DELETE`, ...) must present the same token in the configured header
 /// (or form field); otherwise the request is answered `403` with
-/// `{"error":"invalid csrf token"}`.
+/// `{"error":"invalid csrf token"}`. Call `Engine.seed_entropy` in `main` so new tokens use the
+/// seeded generator instead of only clock and counter material.
 ///
 ///     e.csrf()
 ///     e.get("/form", form_page)        // handler renders c.csrf_token() into a hidden field
@@ -96,12 +97,18 @@ priv fn csrf_current_config(c: Context) -> CsrfConfig {
     }
 }
 
-/// Generates a fresh 64-hex-character token from the request clock, a store counter, and the
-/// configured secret. No ambient randomness service is needed inside middleware.
+/// Generates a fresh 64-hex-character token from the engine's seeded generator (call
+/// `Engine.seed_entropy` in `main` for CSPRNG-backed tokens), the request clock, a store counter,
+/// and the configured secret. No ambient randomness service is needed inside middleware.
 priv fn csrf_new_token(mut c: Context, secret: str) -> str {
     let next: u64 = c.store_incr_u64("vein.csrf.counter", 1u64)
-    let material: str = "${c.now_unix_ns()}:$next:${std.perf.now_ns()}:$secret"
-    let digest: [u8; 32] = std.hash.blake3(std.bytes.of_str(material).view_of())
+    let raw: Vec<u8> = c.random_bytes(32u64)
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    let material: str = "vein-csrf|$next|${c.now_unix_ns()}|${std.perf.now_ns()}|$secret"
+    let material_bytes: Vec<u8> = std.bytes.of_str(material)
+    h.update(material_bytes.view_of())
+    h.update(raw.view_of())
+    let digest: [u8; 32] = h.finish()
     std.enc.hex_32(digest)
 }
 

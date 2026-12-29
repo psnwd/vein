@@ -159,7 +159,8 @@ request bodies before handlers and binding read them. Other built-ins: `etag` / 
 `last_modified` with `c.set_last_modified`, `cache_control` / `cache_policy` and
 `response_cache` for response caching, `rate_limit_with` for API-key / user / session / route /
 header buckets, `rate_limit_fixed` / `rate_limit_sliding` for window-based limits,
-`rate_limit_shared` with `RateLimitBackend` for shareable fixed windows,
+`rate_limit_shared` with `RateLimitBackend` for shareable fixed windows (or `RateLimitStore` with
+`rate_limit_store_check` for atomic external stores),
 `allowed_hosts` for Host allowlists, `maintenance` / `maintenance_with` for 503 mode, and
 `structured_logger_with` for sampling and field redaction (`user`, `client_ip`, `user_agent`,
 `path`, `request_id`). `e.auto_options()` adds automatic `OPTIONS` + `Allow` replies;

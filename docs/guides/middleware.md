@@ -110,14 +110,19 @@
   `e.rate_limit_sliding(max_requests, window_secs, key_source = "ip")` adds a sliding-window
   limiter that weights the previous window and the current window. Window limiters accept the
   same key sources, share the telemetry table, use the same `429` `Retry-After` response and
-  are capped at 4096 buckets. Limiter settings are part of route config, so register routes
-  before changing the limiter.
+  are capped at 4096 buckets (the oldest bucket is evicted when full rather than clearing all
+  counters). Limiter settings are part of route config, so register routes before changing the
+  limiter.
 - `Engine.set_rate_limit_backend(move backend)` + `e.rate_limit_shared(max_requests, window_secs,
   key_source = "ip")`: shared fixed-window limiter backed by `vein.RateLimitBackend`. Share a
   handle with `RateLimitBackend.share` across engines in one process, or synchronize counters
   across processes with `RateLimitBackend.snapshot()` / `RateLimitBackend.merge(json)` from a
   background task. If no backend is attached the limiter fails open. Snapshot merging is
-  best-effort; strict global limits need one writer or frequent sync.
+  best-effort; strict global limits need one writer or frequent sync, or an explicit
+  `vein.RateLimitStore` implementation with atomic `check_and_increment` plus
+  `vein.rate_limit_store_check(..., RateLimitStorePolicy { on_error, timeout_ms,
+  max_retry_after_ms })` for fail-open/fail-closed handling. `RateLimitBackend` implements the
+  same store contract for shared in-process handles.
 - `e.version_headers()`, `e.require_api_version([...])`, `e.group_versioned(...)` and
   `e.route_deprecated(...)`: API version/deprecation headers and request-version validation; see
   [Serving](serving.md#api-versioning-and-contract-checks).
@@ -147,7 +152,8 @@
 - `e.rate_limit(requests_per_second, burst)` / `e.rate_limit_global(...)`: token-bucket rate
   limiting backed by `pkg/ratelimit`, keyed by `c.real_client_ip()` (or one global bucket).
   Rejected requests get `429`, `Retry-After`, and `{"error":"rate limit exceeded"}`. Limiter state
-  lives in the engine's shared telemetry table and is capped at 4096 buckets (cleared when full).
+  lives in the engine's shared telemetry table and is capped at 4096 buckets (the oldest bucket
+  is evicted when full).
   When no trusted proxy is configured `c.real_client_ip()` returns `""`, so forwarding headers
   cannot be rotated to open fresh buckets; all such requests share the limiter's `"unknown"`
   bucket. Configure `set_trusted_proxies` when (and only when) the server sits behind proxies that
@@ -171,7 +177,9 @@
   methods (`GET`/`HEAD`/`OPTIONS`/`TRACE`) ensure a token cookie (readable by JavaScript,
   `SameSite=Lax`) and expose it through `c.csrf_token()`. Unsafe methods must echo the cookie in
   the configured header (`X-CSRF-Token` by default) or form field (`_csrf`); otherwise they get
-  `403` `{"error":"invalid csrf token"}`.
+  `403` `{"error":"invalid csrf token"}`. New tokens mix `Context.random_bytes`, the request
+  clock, a store counter and the optional `secret`; call `Engine.seed_entropy` in `main` so the
+  generator is CSPRNG-backed.
 - `e.set_trusted_proxies("127.0.0.1,10.0.0.0/8")` - configures trusted proxy IPs/CIDRs (IPv4 and
   IPv6, or `"*"`). `c.real_client_ip()` walks `X-Forwarded-For` right to left and returns the first
   address that is not a trusted proxy, so client-spoofed leftmost entries are ignored (falling
@@ -200,7 +208,8 @@
   `c.trace_finish_child(...)`. `Engine.take_spans` / `Context.take_spans` drain spans,
   `Engine.span_batch_stats()` reports batching counters, and
   `Engine.flush_otlp(mut exporter)` exports buffered spans via `otel.http.Exporter` (returns
-  the batch stats or `vein.OtlpError`, and leaves spans buffered on failure).
+  the batch stats or `vein.OtlpError`; failed batches are counted as dropped/export errors after
+  the exporter's own retries, matching `otel.http.Exporter`).
 - `e.cors_with(CorsConfig { ... })`: full CORS policy: `allow_origins`, `allow_methods`
   (default `GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS`, or `["*"]`), `allow_headers` (default
   echoes `Access-Control-Request-Headers`, fallback `Content-Type, Authorization`; `["*"]` echoes),

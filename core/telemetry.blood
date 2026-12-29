@@ -349,7 +349,9 @@ pub enum OtlpError {
 }
 
 /// Flushes the engine's buffered OTel spans to an OTLP/HTTP endpoint using `exporter`.
-/// Spans stay buffered on export failure so a later retry can resend them.
+/// The exporter retries transient failures according to its configuration; a batch that still
+/// fails is removed from the queue and recorded as dropped plus one export error, matching the
+/// `otel.http.Exporter` contract. A later flush sends remaining or newly recorded spans.
 ///
 ///     let exporter = otel.http.Exporter.new(otel.http.Config {})
 ///     let stats = vein.Engine.flush_otlp(move e, move exporter)?

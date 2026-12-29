@@ -8,7 +8,7 @@ priv fn wfe_collect_texts(batch: Vec<u8>) -> Vec<str> {
     let pos: u64 = 0u64
     let total: u64 = batch.len()
     while pos < total {
-        let parsed: vein.ws.FrameParse = vein.ws.parse_frame(batch[pos..total], false, 0u64, true)
+        let parsed: vein.ws.FrameParse = vein.ws.parse_frame(batch[pos..total], .Unmasked, 0u64, .Allow)
         match parsed {
             .Complete { frame, consumed } => {
                 if frame.opcode is .Text {
@@ -311,7 +311,7 @@ priv fn wfe_raw_handshake(fd: std.os.Fd) -> Option<std.bytes.Bytes> needs { std.
 
 priv fn wfe_raw_read_frame(fd: std.os.Fd, mut inbox: std.bytes.Bytes) -> Option<vein.ws.Frame> needs { std.sys.Net } {
     loop {
-        match vein.ws.parse_frame(inbox.view_of(), false, 0u64, true) {
+        match vein.ws.parse_frame(inbox.view_of(), .Unmasked, 0u64, .Allow) {
             .Complete { frame, consumed } => {
                 inbox.consume(consumed)
                 return .Some(frame)
@@ -595,7 +595,7 @@ priv fn wfe_tls_wait_header(move stream: tls.io.Stream, mut inbox: std.bytes.Byt
 
 priv fn wfe_tls_read_frame(move stream: tls.io.Stream, mut inbox: std.bytes.Bytes) -> (tls.io.Stream, Option<vein.ws.Frame>) needs { std.sys.Net, std.sys.Clock } {
     loop (cur: tls.io.Stream = stream, left: u64 = 3000u64) {
-        match vein.ws.parse_frame(inbox.view_of(), false, 0u64, true) {
+        match vein.ws.parse_frame(inbox.view_of(), .Unmasked, 0u64, .Allow) {
             .Complete { frame, consumed } => {
                 inbox.consume(consumed)
                 break (cur, Option.Some(move frame))
@@ -645,7 +645,7 @@ priv fn wfe_tls_client_exchange(port: u16, done: std.sync.Shared<std.sync.Mutex<
     let hdr_len: u64 = end + 4u64
     if hdr_len < inbox.len() { inbox.consume(hdr_len) } else { inbox.clear() }
     let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
-    let text_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Text, b"hello", Option.Some(mask))
+    let text_wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Text, b"hello", Option.Some(mask))
     let (s3, sent2) = wfe_tls_write(move s2, text_wire.view_of())
     if !sent2 {
         tls.io.Stream.close(move s3)
@@ -660,7 +660,7 @@ priv fn wfe_tls_client_exchange(port: u16, done: std.sync.Shared<std.sync.Mutex<
     }
     let echo_ok: bool = reply.opcode is .Text && ((std.bytes.to_str(reply.payload.view_of()) ?? "") == "echo:hello")
     let close_payload: Vec<u8> = vein.ws.close_payload(Option.Some(1000u16), "bye")
-    let close_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Close, close_payload.view_of(), Option.Some(mask))
+    let close_wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Close, close_payload.view_of(), Option.Some(mask))
     let (s5, sent3) = wfe_tls_write(move s4, close_wire.view_of())
     if !sent3 {
         tls.io.Stream.close(move s5)
@@ -1170,7 +1170,7 @@ test "ws tls route: Engine.run_exchange_tls serves WebSocket upgrades over TLS 1
             let hdr_len: u64 = end + 4u64
             if hdr_len < inbox.len() { inbox.consume(hdr_len) } else { inbox.clear() }
             let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
-            let text_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Text, b"hello", Option.Some(mask))
+            let text_wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Text, b"hello", Option.Some(mask))
             let (s3, sent2) = wfe_tls_write(move s2, text_wire.view_of())
             if !sent2 {
                 tls.io.Stream.close(move s3)
@@ -1183,7 +1183,7 @@ test "ws tls route: Engine.run_exchange_tls serves WebSocket upgrades over TLS 1
             }
             let echo_ok: bool = reply.opcode is .Text && ((std.bytes.to_str(reply.payload.view_of()) ?? "") == "echo:hello")
             let close_payload: Vec<u8> = vein.ws.close_payload(Option.Some(1001u16), "bye")
-            let close_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Close, close_payload.view_of(), Option.Some(mask))
+            let close_wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Close, close_payload.view_of(), Option.Some(mask))
             let (s5, sent3) = wfe_tls_write(move s4, close_wire.view_of())
             if !sent3 {
                 tls.io.Stream.close(move s5)
@@ -1262,8 +1262,8 @@ test "ws tls route: frames sent just before a TLS close reach other sessions" {
             assert s_ready.opcode is .Text && ((std.bytes.to_str(s_ready.payload.view_of()) ?? "") == "ready")
 
             let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
-            let one_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Text, b"one", Option.Some(mask))
-            let two_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Text, b"two", Option.Some(mask))
+            let one_wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Text, b"one", Option.Some(mask))
+            let two_wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Text, b"two", Option.Some(mask))
             let both: Vec<u8> = []
             both.push_bytes(one_wire.view_of())
             both.push_bytes(two_wire.view_of())
@@ -1393,7 +1393,7 @@ priv fn wfe_tls_threads_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bo
     }
     let (b_stream, b_inbox) = pair_b
     let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
-    let text_wire: Vec<u8> = vein.ws.encode_frame(true, false, .Text, b"hello", Option.Some(mask))
+    let text_wire: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions {}, .Text, b"hello", Option.Some(mask))
     let (a2, sent) = wfe_tls_write(move a_stream, text_wire.view_of())
     if !sent {
         tls.io.Stream.close(move a2)

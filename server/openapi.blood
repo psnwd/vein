@@ -338,6 +338,217 @@ pub fn Engine.openapi_31_with(e: Engine, title: str, version: str) -> str {
     oa_build(e, title, version, "3.1.0", true)
 }
 
+priv fn oa30_type_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn oa30_is_null_schema(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() != 1u64 || values.len() != 1u64 { return false }
+            keys.get(0u64) == "type" && oa30_type_str(values.get(0u64).clone()) == "null"
+        },
+        _ => false,
+    }
+}
+
+priv fn oa30_dict_field(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == name { return .Some(values.get(i).clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn oa30_field_append(mut out: str, mut first: bool, key: str, json_value: str) {
+    if !first { out.push(",") }
+    out.push(oa_quote(key))
+    out.push(":")
+    out.push(json_value)
+    first = false
+}
+
+priv fn oa30_prop_map_json(v: std.json.Value, depth: u64) -> str {
+    match v {
+        .Object { keys, values } => {
+            let out: str = "{"
+            let first: bool = true
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let field_json: str = oa30_emit_schema(values.get(i).clone(), depth + 1u64)
+                oa30_field_append(mut out, mut first, keys.get(i).clone(), field_json)
+            }
+            out.push("}")
+            out
+        },
+        _ => std.json.Value.encode(v),
+    }
+}
+
+priv fn oa30_schema_list_json(v: std.json.Value, depth: u64) -> str {
+    match v {
+        .List { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(oa30_emit_schema(items.get(i).clone(), depth + 1u64))
+            }
+            out.push("]")
+            out
+        },
+        _ => std.json.Value.encode(v),
+    }
+}
+
+priv fn oa30_emit_schema(v: std.json.Value, depth: u64) -> str {
+    if depth > 32u64 { return std.json.Value.encode(v) }
+    match v {
+        .Object { keys, values } => {
+            let out: str = "{"
+            let first: bool = true
+            let nullable: bool = false
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let key: str = keys.get(i).clone()
+                let val: std.json.Value = values.get(i).clone()
+                if key == "$$schema" || key == "$$id" || key == "$$defs" { continue }
+                if key == "type" {
+                    match val {
+                        .List { items } => {
+                            let kept: Vec<std.json.Value> = []
+                            let had_null: bool = false
+                            for j in 0..items.len() {
+                                let item: std.json.Value = items.get(j).clone()
+                                if oa30_type_str(item) == "null" {
+                                    had_null = true
+                                } else {
+                                    kept.push(item)
+                                }
+                            }
+                            if had_null { nullable = true }
+                            if kept.len() == 1u64 {
+                                oa30_field_append(mut out, mut first, "type", std.json.Value.encode(kept[0u64].clone()))
+                            } else if kept.len() > 1u64 {
+                                let branches: str = "["
+                                for j in 0..kept.len() {
+                                    if j > 0u64 { branches.push(",") }
+                                    branches.push("{\"type\":")
+                                    branches.push(std.json.Value.encode(kept[j].clone()))
+                                    branches.push("}")
+                                }
+                                branches.push("]")
+                                oa30_field_append(mut out, mut first, "anyOf", branches)
+                            }
+                        },
+                        _ => oa30_field_append(mut out, mut first, key, std.json.Value.encode(val)),
+                    }
+                    continue
+                }
+                if key == "anyOf" || key == "oneOf" {
+                    match val {
+                        .List { items } => {
+                            let kept: Vec<std.json.Value> = []
+                            let had_null: bool = false
+                            for j in 0..items.len() {
+                                let item: std.json.Value = items.get(j).clone()
+                                if oa30_is_null_schema(item) {
+                                    had_null = true
+                                } else {
+                                    kept.push(item)
+                                }
+                            }
+                            if had_null { nullable = true }
+                            if kept.len() == 1u64 {
+                                let merged: str = oa30_emit_schema(kept[0u64].clone(), depth + 1u64)
+                                if merged.len() >= 2u64 && merged.byte(0u64) == '{' && merged.byte(merged.len() - 1u64) == '}' {
+                                    let inner: str = merged[1u64..merged.len() - 1u64].clone()
+                                    if inner.len() > 0u64 {
+                                        if !first { out.push(",") }
+                                        out.push(inner)
+                                        first = false
+                                    }
+                                }
+                            } else if kept.len() > 1u64 {
+                                let branches: str = "["
+                                for j in 0..kept.len() {
+                                    if j > 0u64 { branches.push(",") }
+                                    branches.push(oa30_emit_schema(kept[j].clone(), depth + 1u64))
+                                }
+                                branches.push("]")
+                                oa30_field_append(mut out, mut first, key, branches)
+                            }
+                        },
+                        _ => oa30_field_append(mut out, mut first, key, std.json.Value.encode(val)),
+                    }
+                    continue
+                }
+                if key == "allOf" {
+                    oa30_field_append(mut out, mut first, key, oa30_schema_list_json(val, depth + 1u64))
+                    continue
+                }
+                if key == "properties" || key == "patternProperties" || key == "dependentSchemas" || key == "definitions" {
+                    oa30_field_append(mut out, mut first, key, oa30_prop_map_json(val, depth + 1u64))
+                    continue
+                }
+                if key == "items" || key == "additionalProperties" || key == "not" || key == "if" || key == "then" || key == "else" || key == "contains" || key == "propertyNames" {
+                    let field_val: str = match val {
+                        .Object { keys: _, values: _ } => oa30_emit_schema(val, depth + 1u64),
+                        .List { items: _ } => oa30_schema_list_json(val, depth + 1u64),
+                        _ => std.json.Value.encode(val),
+                    }
+                    oa30_field_append(mut out, mut first, key, field_val)
+                    continue
+                }
+                if key == "const" {
+                    let enum_json: str = "["
+                    enum_json.push(std.json.Value.encode(val))
+                    enum_json.push("]")
+                    oa30_field_append(mut out, mut first, "enum", enum_json)
+                    continue
+                }
+                if key == "exclusiveMinimum" || key == "exclusiveMaximum" {
+                    match val {
+                        .Number { value: _ } => {
+                            oa30_field_append(mut out, mut first, if key == "exclusiveMinimum" { "minimum" } else { "maximum" }, std.json.Value.encode(val))
+                            oa30_field_append(mut out, mut first, key, "true")
+                        },
+                        _ => oa30_field_append(mut out, mut first, key, std.json.Value.encode(val)),
+                    }
+                    continue
+                }
+                oa30_field_append(mut out, mut first, key, std.json.Value.encode(val))
+            }
+            if nullable {
+                oa30_field_append(mut out, mut first, "nullable", "true")
+            }
+            out.push("}")
+            out
+        },
+        .List { items } => oa30_schema_list_json(v, depth),
+        _ => std.json.Value.encode(v),
+    }
+}
+
+/// Converts a JSON Schema 2020-12 component schema used by `@derive(vein.Validate)` into the
+/// subset accepted by OpenAPI 3.0 Schema Objects: nullable type arrays become `nullable: true`,
+/// nullable `anyOf`/`oneOf` wrappers collapse, `const` becomes a one-item `enum`, and numeric
+/// `exclusiveMinimum`/`exclusiveMaximum` become the OpenAPI 3.0 boolean form.
+pub fn openapi_30_schema(schema_json: str) -> str {
+    let parsed: std.json.Value = match try std.json.Value.parse(schema_json) {
+        .Ok(v) => v,
+        .Err(_) => return schema_json.clone(),
+    }
+    oa30_emit_schema(parsed, 0u64)
+}
+
 priv fn oa_build(e: Engine, title: str, version: str, spec_version: str, dialect: bool) -> str {
     let routes: Vec<RouteInfo> = e.route_list()
     let paths: Vec<str> = []
@@ -370,7 +581,8 @@ priv fn oa_build(e: Engine, title: str, version: str, spec_version: str, dialect
     for i in 0..names.len() {
         if i > 0u64 { schemas_json.push(",") }
         let name: str = names[i].clone()
-        let body: str = e.config("${OPENAPI_SCHEMA_PREFIX}${name}") ?? "{}"
+        let raw_body: str = e.config("${OPENAPI_SCHEMA_PREFIX}${name}") ?? "{}"
+        let body: str = if dialect { raw_body } else { openapi_30_schema(raw_body) }
         schemas_json.push("${oa_quote(name)}:${body}")
     }
     let sec_names: Vec<str> = oa_sorted_config_names(e, OPENAPI_SECURITY_PREFIX)

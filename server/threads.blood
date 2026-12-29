@@ -562,7 +562,7 @@ priv fn run_exchange_threads_core(
         let _boot: () = run_startup_hooks(e_main)
         let stop: Shutdown = Engine.shutdown_handle(e_main)
         let tick_jobs: JobQueue = Engine.job_queue(e_main)
-        let served_code: u64 = mt_serve_bound(shared, stop, eff_threads, options, port, pipe_cfg, has_sse, build, tick_jobs, on_tick, watch_signals, use_workers, e_main.ws_cluster_config.clone(), e_main.ws_cluster_port, e_main.ws_cluster_peers.clone(), e_main.heap_trim_interval_ms)
+        let served_code: u64 = mt_serve_bound(shared, stop, eff_threads, options, port, pipe_cfg, has_sse, build, tick_jobs, on_tick, watch_signals, use_workers, e_main.ws_cluster_config, e_main.ws_cluster_port, e_main.ws_cluster_peers.clone(), e_main.heap_trim_interval_ms)
         JobQueue.release(move tick_jobs)
         Shutdown.release(move stop)
         err_code = served_code
@@ -807,7 +807,7 @@ priv fn run_exchange_tls_threads_core(
         let _boot: () = run_startup_hooks(e_main)
         let stop: Shutdown = Engine.shutdown_handle(e_main)
         let tick_jobs: JobQueue = Engine.job_queue(e_main)
-        let served_code: u64 = mt_tls_serve_bound(shared, stop, eff_threads, options, port, pipe_cfg, has_sse, build, tick_jobs, on_tick, watch_signals, use_workers, e_main.ws_cluster_config.clone(), e_main.ws_cluster_port, e_main.ws_cluster_peers.clone(), e_main.heap_trim_interval_ms, move server)
+        let served_code: u64 = mt_tls_serve_bound(shared, stop, eff_threads, options, port, pipe_cfg, has_sse, build, tick_jobs, on_tick, watch_signals, use_workers, e_main.ws_cluster_config, e_main.ws_cluster_port, e_main.ws_cluster_peers.clone(), e_main.heap_trim_interval_ms, move server)
         JobQueue.release(move tick_jobs)
         Shutdown.release(move stop)
         err_code = served_code

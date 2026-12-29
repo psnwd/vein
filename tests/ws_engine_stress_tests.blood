@@ -7,7 +7,7 @@ priv fn wst_text_frames(batch: Vec<u8>) -> u64 {
     let pos: u64 = 0u64
     let total: u64 = batch.len()
     while pos < total {
-        match vein.ws.parse_frame(batch[pos..total], false, 0u64, true) {
+        match vein.ws.parse_frame(batch[pos..total], .Unmasked, 0u64, .Allow) {
             .Complete { frame, consumed } => {
                 if frame.opcode is .Text { count += 1u64 }
                 pos += consumed
@@ -73,7 +73,7 @@ test "ws stress: large fragmented binary message reassembles over incremental ch
         let end: u64 = if off + part > size { size } else { off + part }
         let fin: bool = end >= size
         let opcode: vein.ws.Opcode = if first { .Binary } else { .Continuation }
-        let chunk: Vec<u8> = vein.ws.encode_frame(fin, false, opcode, payload[off..end], Option.Some(mask))
+        let chunk: Vec<u8> = vein.ws.encode_frame(vein.ws.FrameEncodeOptions { fin: fin }, opcode, payload[off..end], Option.Some(mask))
         wire.push_bytes(chunk.view_of())
         first = false
         off = end
