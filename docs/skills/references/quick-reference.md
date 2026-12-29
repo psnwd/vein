@@ -219,7 +219,8 @@ middleware does not run on workers. Upstream worker limits: generic `fn(mut Cont
 cannot be shared to workers yet (Blood P0), queue wait/saturation metrics are unavailable
 (`WorkerPool.in_flight()` is an admitted count, not queue depth), and shutdown cannot interrupt a
 blocked worker (timeouts/deadlines are not cancellation); see
-`docs/guides/serving.md#worker-execution-limitations` and `TODO_LATER.md`.
+`docs/guides/serving.md#worker-execution-limitations` and
+[`TODO_LATER.md`](../../../../TODO_LATER.md) at the workspace root.
 Transports: `run_tls*`, `run_unix*`, `run_h2`, `run_h2_tls` (plus top-level `vein.` forms).
 Multiple listeners: `vein.Engine.share(e)` clones routes/hooks/config and shares store,
 shutdown, telemetry and cron state; each linear handle needs its own `run*` call or `close`.

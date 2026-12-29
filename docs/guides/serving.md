@@ -414,7 +414,8 @@ different parts of the execution model:
 `Portable + Shareable` service state (even inside `Mutex`), so a generic `VeinWorkerHandler` layer
 cannot carry them to worker threads. Worker routes therefore dispatch by route id to an
 application-provided `http.WorkerHandler` layer. Running ordinary Vein handler and middleware
-chains on workers stays tracked in `TODO_LATER.md` as a Blood dependency.
+chains on workers stays tracked in [TODO_LATER.md](../../../TODO_LATER.md) at the workspace root
+as a Blood dependency.
 
 **Worker observability (upstream P1).** Vein does not report queue depth, queue wait duration,
 saturation ratio, per-worker utilization or refusal counters. Do not present
@@ -434,8 +435,8 @@ timeouts where supported.
 
 **Upstream roadmap.** P0: Blood shareable function values or a thread-safe handler abstraction
 (unblocks generic Vein handler execution). P1: worker queue wait-time and saturation metrics.
-P1: cooperative worker cancellation or interruptible shutdown. See `TODO_LATER.md` for the
-tracked dependency list.
+P1: cooperative worker cancellation or interruptible shutdown. See
+[TODO_LATER.md](../../../TODO_LATER.md) at the workspace root for the tracked dependency list.
 
 ## OpenAPI and JSON Schema export
 
