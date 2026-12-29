@@ -1,6 +1,29 @@
 namespace vein.examples.templates.tests
 
-test "templates example: html journal pages, filters, forms and static assets" {
+priv fn csrf_from_html(html: str) -> str {
+    let marker: str = "name=\"_csrf\" value=\""
+    let at: u64 = html.find(marker) ?? 0u64
+    let start: u64 = at + marker.len()
+    let rest: str = html[start..]
+    let end: u64 = rest.find("\"") ?? 0u64
+    rest[..end].clone()
+}
+
+priv fn csrf_headers(token: str) -> str {
+    "Cookie: csrf_token=$token\r\nX-CSRF-Token: $token\r\nContent-Type: application/x-www-form-urlencoded"
+}
+
+priv fn set_cookie_value(r: vein.TestResponse, name: str) -> str {
+    for pair in r.headers {
+        if pair.0.eq_ignore_ascii_case("Set-Cookie") && pair.1.starts_with("${name}=") {
+            let semi: u64 = pair.1.find(";") ?? pair.1.len()
+            return pair.1[..semi].clone()
+        }
+    }
+    ""
+}
+
+test "templates example: html journal pages, filters, forms, CSRF, edit, delete and static assets" {
     let e: vein.Engine = provide { std.sys.Host } {
         vein.examples.templates.app("/pub", "examples/templates/templates")
     }
@@ -24,15 +47,39 @@ test "templates example: html journal pages, filters, forms and static assets" {
         assert home_html.contains("A small guide to tags")
         assert home_html.contains("href=\"/notes?tag=templates\"")
         assert home_html.contains("class=\"nav-link is-active\"")
+        assert home_html.contains("aria-current=\"page\"")
+        assert home.header("X-Content-Type-Options") == .Some("nosniff")
+        let compressed = vein.request("GET", "/", headers: "Accept-Encoding: gzip")
+        assert compressed.status == 200
+        assert compressed.header("Content-Encoding") == .Some("gzip")
+        let unpacked: Vec<u8> = std.compress.gzip.decompress(compressed.body.view_of(), 100_000u64)?
+        assert (std.bytes.to_str(unpacked.view_of()) ?? "").contains("From the archive")
 
         let all_notes = vein.get("/notes")
         assert all_notes.status == 200
         assert all_notes.text().contains("Templates without a bundler")
         assert all_notes.text().contains("Static assets that stay simple")
         assert all_notes.text().contains("Forms without the framework fatigue")
-        assert all_notes.text().contains("A calm 404 page")
-        assert all_notes.text().contains("A small guide to tags")
+        assert !all_notes.text().contains("A calm 404 page")
+        assert !all_notes.text().contains("A small guide to tags")
         assert all_notes.text().contains("of 5 entries")
+        assert all_notes.text().contains("Page 1 of 2")
+        assert all_notes.text().contains("href=\"/notes?page=2\"")
+
+        let notes_page_two = vein.get("/notes?page=2")
+        assert notes_page_two.status == 200
+        assert notes_page_two.text().contains("A calm 404 page")
+        assert notes_page_two.text().contains("A small guide to tags")
+        assert notes_page_two.text().contains("Page 2 of 2")
+        assert notes_page_two.text().contains("href=\"/notes?page=1\"")
+        assert !notes_page_two.text().contains("Templates without a bundler")
+
+        let paged_fallback = vein.get("/notes?page=abc")
+        assert paged_fallback.status == 200
+        assert paged_fallback.text().contains("Page 1 of 2")
+        let paged_high = vein.get("/notes?page=99")
+        assert paged_high.status == 200
+        assert paged_high.text().contains("Page 2 of 2")
 
         let by_tag = vein.get("/notes?tag=forms")
         assert by_tag.status == 200
@@ -48,12 +95,18 @@ test "templates example: html journal pages, filters, forms and static assets" {
         assert empty.status == 200
         assert empty.text().contains("No entries found")
 
+        let escaped_search = vein.get("/notes?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E")
+        assert escaped_search.status == 200
+        assert escaped_search.text().contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+        assert !escaped_search.text().contains("<script>alert(1)</script>")
+
         let detail = vein.get("/notes/templates-without-a-bundler")
         assert detail.status == 200
         assert detail.text().contains("Templates without a bundler")
         assert detail.text().contains("Vein templates are plain HTML files loaded from disk.")
         assert detail.text().contains("Related notes")
         assert detail.text().contains("Forms without the framework fatigue")
+        assert detail.text().contains("href=\"/notes/templates-without-a-bundler/edit\"")
         assert detail.header("Content-Type") == .Some("text/html; charset=utf-8")
 
         let about = vein.get("/about")
@@ -70,6 +123,7 @@ test "templates example: html journal pages, filters, forms and static assets" {
         assert missing_entry.header("Content-Type") == .Some("text/html; charset=utf-8")
         assert missing_entry.text().contains("That page is not in the journal.")
         assert missing_entry.text().contains("/notes/does-not-exist")
+        assert vein.get("/notes/does-not-exist/edit").status == 404
 
         let missing_route = vein.get("/nope/at/all")
         assert missing_route.status == 404
@@ -78,14 +132,27 @@ test "templates example: html journal pages, filters, forms and static assets" {
 
         let form = vein.get("/notes/new")
         assert form.status == 200
-        assert form.text().contains("action=\"/notes\"")
-        assert form.text().contains("name=\"title\"")
-        assert form.text().contains("name=\"tags\"")
-        assert form.text().contains("href=\"/notes/new\"")
+        let form_html: str = form.text()
+        assert form_html.contains("action=\"/notes\"")
+        assert form_html.contains("name=\"title\"")
+        assert form_html.contains("name=\"tags\"")
+        assert form_html.contains("href=\"/notes/new\"")
+        assert form_html.contains("name=\"_csrf\"")
+        let token: str = csrf_from_html(form_html)
+        assert token.len() > 0u64
+        assert form_html.contains("value=\"${token}\"")
+
+        let blocked = vein.request(
+            "POST", "/notes",
+            headers: "Content-Type: application/x-www-form-urlencoded",
+            body: "title=No+token&body=No+token",
+        )
+        assert blocked.status == 403
+        assert blocked.text() == r#"{"error":"invalid csrf token"}"#
 
         let invalid = vein.request(
             "POST", "/notes",
-            headers: "Content-Type: application/x-www-form-urlencoded",
+            headers: csrf_headers(token),
             body: "title=&body=&author=Ada+Lovelace&tags=html",
         )
         assert invalid.status == 422
@@ -93,16 +160,31 @@ test "templates example: html journal pages, filters, forms and static assets" {
         assert invalid.text().contains("value=\"Ada Lovelace\"")
         assert invalid.text().contains("value=\"html\"")
 
+        let long_title: str = ""
+        for i in 0..121u64 {
+            long_title.push("x")
+        }
+        let too_long = vein.request(
+            "POST", "/notes",
+            headers: csrf_headers(token),
+            body: "title=${long_title}&body=Short+body",
+        )
+        assert too_long.status == 422
+        assert too_long.text().contains("Title must be 120 characters or fewer.")
+
         let created = vein.request(
             "POST", "/notes",
-            headers: "Content-Type: application/x-www-form-urlencoded",
+            headers: csrf_headers(token),
             body: "title=Composing+small+HTML+pieces&summary=A+short+summary&body=Notes+about+small+pieces+%3Cscript%3Ealert%281%29%3C%2Fscript%3E&author=Grace+Hopper&tags=html%2C+components%2C+html",
         )
         assert created.status == 303
         assert created.header("Location") == .Some("/notes/composing-small-html-pieces")
+        let flash_cookie: str = set_cookie_value(created, "vein_flash")
+        assert flash_cookie.starts_with("vein_flash=")
 
-        let created_page = vein.get("/notes/composing-small-html-pieces")
+        let created_page = vein.request("GET", "/notes/composing-small-html-pieces", headers: "Cookie: $flash_cookie")
         assert created_page.status == 200
+        assert created_page.text().contains("Entry published.")
         assert created_page.text().contains("Composing small HTML pieces")
         assert created_page.text().contains("A short summary")
         assert created_page.text().contains("Notes about small pieces &lt;script&gt;alert(1)&lt;/script&gt;")
@@ -110,17 +192,78 @@ test "templates example: html journal pages, filters, forms and static assets" {
         assert created_page.text().contains("href=\"/notes?tag=components\"")
         assert created_page.text().contains("1 min read")
 
+        // The form's hidden `_csrf` field is accepted instead of the header.
         let duplicate = vein.request(
             "POST", "/notes",
-            headers: "Content-Type: application/x-www-form-urlencoded",
-            body: "title=Composing+small+HTML+pieces&body=Another+entry+with+the+same+title.",
+            headers: "Cookie: csrf_token=$token\r\nContent-Type: application/x-www-form-urlencoded",
+            body: "_csrf=${token}&title=Composing+small+HTML+pieces&body=Another+entry+with+the+same+title.",
         )
         assert duplicate.status == 303
         assert duplicate.header("Location") == .Some("/notes/composing-small-html-pieces-2")
 
         let created_list = vein.get("/notes")
-        assert created_list.text().contains("Composing small HTML pieces")
         assert created_list.text().contains("of 7 entries")
+        assert created_list.text().contains("Page 1 of 3")
+        assert !created_list.text().contains("Composing small HTML pieces")
+        let created_list_two = vein.get("/notes?page=2")
+        assert created_list_two.text().contains("Composing small HTML pieces")
+        assert created_list_two.text().contains("href=\"/notes/composing-small-html-pieces\"")
+        assert created_list_two.text().contains("Page 2 of 3")
+        let created_list_three = vein.get("/notes?page=3")
+        assert created_list_three.text().contains("href=\"/notes/composing-small-html-pieces-2\"")
+        assert created_list_three.text().contains("Page 3 of 3")
+
+        let edit_page = vein.get("/notes/composing-small-html-pieces/edit")
+        assert edit_page.status == 200
+        let edit_html: str = edit_page.text()
+        assert edit_html.contains("Edit entry")
+        assert edit_html.contains("value=\"Composing small HTML pieces\"")
+        assert edit_html.contains("Delete entry")
+        assert edit_html.contains("action=\"/notes/composing-small-html-pieces\"")
+        assert edit_html.contains("action=\"/notes/composing-small-html-pieces/delete\"")
+        let edit_token: str = csrf_from_html(edit_html)
+        assert edit_token.len() > 0u64
+
+        let updated = vein.request(
+            "POST", "/notes/composing-small-html-pieces",
+            headers: csrf_headers(edit_token),
+            body: "title=Composing+small+HTML+pieces&summary=Updated+summary&body=Updated+body+text&author=Grace+Hopper&tags=html%2C+edited",
+        )
+        assert updated.status == 303
+        assert updated.header("Location") == .Some("/notes/composing-small-html-pieces")
+        let update_flash: str = set_cookie_value(updated, "vein_flash")
+        let updated_page = vein.request("GET", "/notes/composing-small-html-pieces", headers: "Cookie: $update_flash")
+        assert updated_page.status == 200
+        assert updated_page.text().contains("Entry updated.")
+        assert updated_page.text().contains("Updated summary")
+        assert updated_page.text().contains("Updated body text")
+        assert updated_page.text().contains("href=\"/notes?tag=edited\"")
+
+        let method_page = vein.request("POST", "/about", headers: csrf_headers(edit_token), body: "")
+        assert method_page.status == 405
+        assert method_page.text().contains("That method is not allowed here.")
+        assert (method_page.header("Allow") ?? "").contains("GET")
+
+        let blocked_delete = vein.request(
+            "POST", "/notes/composing-small-html-pieces-2/delete",
+            headers: "Content-Type: application/x-www-form-urlencoded",
+            body: "",
+        )
+        assert blocked_delete.status == 403
+
+        let dup_edit = vein.get("/notes/composing-small-html-pieces-2/edit")
+        let dup_token: str = csrf_from_html(dup_edit.text())
+        assert dup_token.len() > 0u64
+        let deleted = vein.request("POST", "/notes/composing-small-html-pieces-2/delete", headers: csrf_headers(dup_token), body: "")
+        assert deleted.status == 303
+        assert deleted.header("Location") == .Some("/notes")
+        let delete_flash: str = set_cookie_value(deleted, "vein_flash")
+        let after_delete = vein.request("GET", "/notes", headers: "Cookie: $delete_flash")
+        assert after_delete.status == 200
+        assert after_delete.text().contains("Entry deleted.")
+        assert after_delete.text().contains("of 6 entries")
+        assert after_delete.text().contains("Page 1 of 2")
+        assert vein.get("/notes/composing-small-html-pieces-2").status == 404
 
         let css = vein.get("/assets/style.css")
         assert css.status == 200
@@ -132,5 +275,35 @@ test "templates example: html journal pages, filters, forms and static assets" {
         let favicon = vein.get("/assets/favicon.svg")
         assert favicon.status == 200
         assert favicon.text() == "<svg></svg>"
+    }
+}
+
+test "templates example: journal entries persist through the store file" {
+    let e1: vein.Engine = provide { std.sys.Host } {
+        vein.examples.templates.app("/pub", "examples/templates/templates", "/journal-state.json")
+    }
+    let e2: vein.Engine = provide { std.sys.Host } {
+        vein.examples.templates.app("/pub", "examples/templates/templates", "/journal-state.json")
+    }
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live } {
+        provide { vein.VeinApp(move e1) } {
+            let form = vein.get("/notes/new")
+            let token: str = csrf_from_html(form.text())
+            assert token.len() > 0u64
+            let created = vein.request(
+                "POST", "/notes",
+                headers: csrf_headers(token),
+                body: "title=Persisted+entry&body=Stored+in+the+journal+state+file.",
+            )
+            assert created.status == 303
+        }
+        assert std.sys.Fs.exists("/journal-state.json") ?? false
+        provide { vein.VeinApp(move e2) } {
+            let list = vein.get("/notes")
+            assert list.status == 200
+            assert list.text().contains("of 6 entries")
+            let list_page_two = vein.get("/notes?page=2")
+            assert list_page_two.text().contains("Persisted entry")
+        }
     }
 }

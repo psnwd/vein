@@ -734,9 +734,46 @@ textarea {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
   gap: 1rem 1.5rem;
   padding-top: 1.5rem;
   border-top: 2px solid var(--line-strong);
+}
+
+.note-footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem 1.5rem;
+}
+
+.flash-list {
+  display: grid;
+  gap: 0.6rem;
+  margin-bottom: 2rem;
+}
+
+.flash {
+  margin: 0;
+  padding: 0.9rem 1rem;
+  background: var(--field-dark);
+  color: var(--field-dark-ink);
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 1.5rem;
+}
+
+.pager-status,
+.pager-disabled {
+  color: var(--muted);
+  font-size: 1rem;
 }
 
 .related {
@@ -791,6 +828,27 @@ textarea {
   align-items: center;
   gap: 1rem 1.4rem;
   margin-top: 1.5rem;
+}
+
+.delete-form {
+  margin-top: 1.25rem;
+}
+
+.link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  cursor: pointer;
+}
+
+.link-button:hover,
+.link-button:active {
+  color: var(--accent);
 }
 
 .about-grid {

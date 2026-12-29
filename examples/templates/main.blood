@@ -1,23 +1,18 @@
 namespace vein.examples.templates
 
 // Advanced server-rendered journal: file-based HTML templates, layouts, partials, macros,
-// built-in and custom filters, search/tag filtering, a validated HTML form, a shared-store
-// journal, related entries and a styled 404 page.
+// built-in and custom filters, search/tag filtering, pagination, validated HTML forms with
+// CSRF protection, edit/delete flows, flash notices, a persisted shared-store journal,
+// related entries and styled 404/405 pages.
 //
 // Run from the `vein` package root:
 //   blood run vein.examples.templates.main
-//   curl http://localhost:8080/
-//   curl http://localhost:8080/notes
-//   curl "http://localhost:8080/notes?tag=templates"
-//   curl "http://localhost:8080/notes?q=forms"
-//   curl http://localhost:8080/notes/new
-//   curl -i -X POST http://localhost:8080/notes --data-urlencode "title=Web components" \
-//        --data-urlencode "body=Notes about composing small HTML pieces." \
-//        --data-urlencode "tags=html, components"
-//   curl http://localhost:8080/assets/style.css
+//   DATA_FILE="" blood run vein.examples.templates.main   # in-memory only
 //
 // Templates live in `examples/templates/templates/` (pages, layouts, partials); static assets
-// live in `examples/templates/public/`. Set PUBLIC_DIR and TEMPLATES_DIR to point elsewhere.
+// live in `examples/templates/public/`. Set PUBLIC_DIR / TEMPLATES_DIR / DATA_FILE to override
+// the defaults. HTML forms send the hidden `_csrf` field; command-line POSTs must also carry the
+// matching csrf_token cookie (fetch /notes/new once and reuse its token and cookie).
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct Entry {
@@ -42,10 +37,11 @@ pub struct Journal {
 pub struct NotesQuery {
     pub q: str = "",
     pub tag: str = "",
+    pub page: str = "1",
 }
 
 @derive(std.Json, std.Eq, std.Show, http.Query)
-pub struct NewEntryForm {
+pub struct EntryForm {
     pub title: str = "",
     pub summary: str = "",
     pub body: str = "",
@@ -206,16 +202,26 @@ priv fn load_journal(c: vein.Context) -> Journal {
     c.store_get_or("journal", move seed_journal())
 }
 
-priv fn base_data(title: str, description: str, active: str) -> vein.TemplateData {
+priv fn base_data(mut c: vein.Context, title: str, description: str, active: str) -> vein.TemplateData {
     let d = vein.TemplateData.new()
     d.text("site_name", "Field Notes")
     d.text("site_tagline", "A small journal about building for the web.")
     d.text("title", title)
     d.text("description", description)
+    d.text("csrf_token", c.csrf_token())
     d.flag("nav_home", active == "home")
     d.flag("nav_notes", active == "notes")
     d.flag("nav_about", active == "about")
     d.flag("nav_new", active == "new")
+    let flashes: Vec<vein.FlashMessage> = c.take_flash()
+    let flash_values: Vec<vein.TemplateValue> = []
+    for message in flashes {
+        let fields: Vec<(str, vein.TemplateValue)> = []
+        fields.push(("kind", vein.TemplateValue.Str(message.kind.clone())))
+        fields.push(("message", vein.TemplateValue.Str(message.message.clone())))
+        flash_values.push(vein.TemplateValue.Map(move fields))
+    }
+    d.list("flashes", flash_values)
     d
 }
 
@@ -302,6 +308,26 @@ priv fn filter_entries(entries: Vec<Entry>, q: str, tag: str) -> Vec<Entry> {
     out
 }
 
+priv fn find_entry_index(entries: Vec<Entry>, slug: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].slug == slug {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn tags_text(tags: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..tags.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(tags[i].clone())
+    }
+    out
+}
+
 priv fn related_entries(entries: Vec<Entry>, current: Entry) -> Vec<Entry> {
     let out: Vec<Entry> = []
     for entry in entries {
@@ -336,12 +362,38 @@ pub fn home(mut c: vein.Context) {
             recent_entries.push(entries[i].clone())
         }
     }
-    let d: vein.TemplateData = base_data("Home", "Featured and recent notes from a server-rendered Blood journal.", "home")
+    let d: vein.TemplateData = base_data(mut c, "Home", "Featured and recent notes from a server-rendered Blood journal.", "home")
     d.number("entry_count", entries.len().to_i64())
     d.list("featured", entry_values(featured_entries))
     d.list("recent", entry_values(recent_entries))
     d.list("tags", tag_values(tags, ""))
     c.render_template(200u16, "pages/home", d)
+}
+
+priv fn parse_page(raw: str) -> u64 {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(raw.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(value) => if value < 1u64 { 1u64 } else { value },
+        .None => 1u64,
+    }
+}
+
+priv fn page_href(base: str, q: str, tag: str, page: u64) -> str {
+    let out: str = "${base}?page=$page"
+    if q.len() > 0u64 {
+        out.push("&q=")
+        std.url.encode_component(mut out, q)
+    }
+    if tag.len() > 0u64 {
+        out.push("&tag=")
+        std.url.encode_component(mut out, tag)
+    }
+    out
 }
 
 pub fn notes_index(mut c: vein.Context) {
@@ -352,15 +404,36 @@ pub fn notes_index(mut c: vein.Context) {
     let all_entries: Vec<Entry> = journal.entries.clone()
     let tags: Vec<str> = unique_tags(all_entries)
     let filtered: Vec<Entry> = filter_entries(journal.entries, q_text, tag_text)
-    let d: vein.TemplateData = base_data("Notes", "Every entry in the journal, searchable by text and tag.", "notes")
+    let total: u64 = filtered.len()
+    let page_size: u64 = 3u64
+    let page_count: u64 = if total == 0u64 { 1u64 } else { (total + page_size - 1u64) / page_size }
+    let requested_page: u64 = parse_page(query.page)
+    let page: u64 = if requested_page > page_count { page_count } else { requested_page }
+    let start: u64 = (page - 1u64) * page_size
+    let end: u64 = if start + page_size > total { total } else { start + page_size }
+    let page_entries: Vec<Entry> = []
+    let index: u64 = start
+    while index < end {
+        page_entries.push(filtered[index].clone())
+        index += 1u64
+    }
+    let previous_page: u64 = if page > 1u64 { page - 1u64 } else { 1u64 }
+    let next_page: u64 = if page < page_count { page + 1u64 } else { page_count }
+    let d: vein.TemplateData = base_data(mut c, "Notes", "Every entry in the journal, searchable by text and tag.", "notes")
     d.text("q", q_text)
     d.text("active_tag", tag_text)
     d.flag("has_filters", q_text.len() > 0u64 || tag_text.len() > 0u64)
     d.flag("all_tags_active", tag_text.len() == 0u64)
-    d.number("count", filtered.len().to_i64())
+    d.number("count", total.to_i64())
     d.number("total_count", all_entries.len().to_i64())
-    d.list("entries", entry_values(filtered))
+    d.list("entries", entry_values(page_entries))
     d.list("tags", tag_values(tags, tag_text))
+    d.flag("has_pagination", page_count > 1u64)
+    d.flag("has_prev", page > 1u64)
+    d.flag("has_next", page < page_count)
+    d.text("prev_href", page_href("/notes", q_text, tag_text, previous_page))
+    d.text("next_href", page_href("/notes", q_text, tag_text, next_page))
+    d.text("page_text", "Page $page of $page_count")
     c.render_template(200u16, "pages/notes", d)
 }
 
@@ -380,12 +453,13 @@ pub fn note_detail(mut c: vein.Context) {
     }
     let entry: Entry = entries[index].clone()
     let related: Vec<Entry> = related_entries(entries, entry)
-    let d: vein.TemplateData = base_data(entry.title, entry.summary, "notes")
+    let d: vein.TemplateData = base_data(mut c, entry.title, entry.summary, "notes")
     d.text("entry_title", entry.title)
     d.text("entry_summary", entry.summary)
     d.text("entry_body", entry.body)
     d.text("entry_author", entry.author)
     d.text("entry_created", entry.created_at)
+    d.text("edit_href", "/notes/${entry.slug}/edit")
     d.number("read_minutes", entry.read_minutes.to_i64())
     d.set("entry_tags", vein.TemplateValue.strings(entry.tags))
     d.list("related", entry_values(related))
@@ -393,27 +467,51 @@ pub fn note_detail(mut c: vein.Context) {
 }
 
 pub fn new_note_form(mut c: vein.Context) {
-    let empty: NewEntryForm = NewEntryForm { title: "", summary: "", body: "", author: "", tags: "" }
-    render_new_note(mut c, 200u16, empty, "")
+    let empty: EntryForm = EntryForm { title: "", summary: "", body: "", author: "", tags: "" }
+    render_note_form(mut c, 200u16, "new", "", empty, "")
+}
+
+priv fn validate_entry(title: str, summary: str, body: str) -> str {
+    if title.len() == 0u64 && body.len() == 0u64 {
+        return "Title and body are required."
+    }
+    if title.len() == 0u64 {
+        return "Title is required."
+    }
+    if body.len() == 0u64 {
+        return "Body is required."
+    }
+    if title.len() > 120u64 {
+        return "Title must be 120 characters or fewer."
+    }
+    if summary.len() > 240u64 {
+        return "Summary must be 240 characters or fewer."
+    }
+    if body.len() > 20_000u64 {
+        return "Body must be 20,000 characters or fewer."
+    }
+    ""
+}
+
+priv fn published_at(c: vein.Context) -> str {
+    let seconds: i64 = c.now_unix()
+    let safe_seconds: i64 = if seconds < 0i64 { 0i64 } else { seconds }
+    let stamp: std.time.Timestamp = std.time.Timestamp { ns: safe_seconds * 1_000_000_000i64 }
+    std.time.format_civil(std.time.utc(stamp), "%Y-%m-%dT%H:%M:%SZ")
 }
 
 pub fn create_note(mut c: vein.Context) {
-    let .Some(form) = c.bind_form<NewEntryForm>() else { return }
+    let .Some(form) = c.bind_form<EntryForm>() else { return }
     let title: str = form.title.trim().clone()
+    let summary_input: str = form.summary.trim().clone()
     let body: str = form.body.trim().clone()
-    if title.len() == 0u64 || body.len() == 0u64 {
-        let problem: str = if title.len() == 0u64 && body.len() == 0u64 {
-            "Title and body are required."
-        } else if title.len() == 0u64 {
-            "Title is required."
-        } else {
-            "Body is required."
-        }
-        render_new_note(mut c, 422u16, form, problem)
+    let problem: str = validate_entry(title, summary_input, body)
+    if problem.len() > 0u64 {
+        render_note_form(mut c, 422u16, "new", "", form, problem)
         return
     }
-    let summary: str = if form.summary.trim().len() > 0u64 {
-        form.summary.trim().clone()
+    let summary: str = if summary_input.len() > 0u64 {
+        summary_input
     } else {
         "A field note from the journal."
     }
@@ -425,7 +523,13 @@ pub fn create_note(mut c: vein.Context) {
     let journal: Journal = load_journal(c)
     let current: Vec<Entry> = journal.entries
     let slug: str = unique_slug(slugify(title), current)
-    let id: u64 = current.len() + 1u64
+    let id: u64 = 1u64
+    for i in 0..current.len() {
+        let next_id: u64 = current[i].id + 1u64
+        if next_id > id {
+            id = next_id
+        }
+    }
     let read_minutes: u64 = if body.len() < 600u64 { 1u64 } else { (body.len() / 600u64) + 1u64 }
     let tags: Vec<str> = parse_tags(form.tags)
     let entry: Entry = Entry {
@@ -435,7 +539,7 @@ pub fn create_note(mut c: vein.Context) {
         summary,
         body,
         author,
-        created_at: "2026-12-29T12:00:00Z",
+        created_at: published_at(c),
         read_minutes,
         featured: false,
         tags,
@@ -444,7 +548,92 @@ pub fn create_note(mut c: vein.Context) {
     let _ = c.store_update("journal", move seed_journal(), |mut journal: Journal| -> () {
         journal.entries.push(saved.clone())
     })
-    c.redirect(303u16, "/notes/${slug}")
+    c.flash_redirect(303u16, "/notes/${slug}", "success", "Entry published.")
+}
+
+pub fn edit_note_form(mut c: vein.Context) {
+    let slug: str = c.param("slug").trim().clone()
+    let journal: Journal = load_journal(c)
+    let found: Option<u64> = find_entry_index(journal.entries, slug)
+    let .Some(index) = found else {
+        render_not_found(mut c)
+        return
+    }
+    let entry: Entry = journal.entries[index].clone()
+    let form: EntryForm = EntryForm {
+        title: entry.title.clone(),
+        summary: entry.summary.clone(),
+        body: entry.body.clone(),
+        author: entry.author.clone(),
+        tags: tags_text(entry.tags),
+    }
+    render_note_form(mut c, 200u16, "edit", slug, form, "")
+}
+
+pub fn update_note(mut c: vein.Context) {
+    let slug: str = c.param("slug").trim().clone()
+    let .Some(form) = c.bind_form<EntryForm>() else { return }
+    let title: str = form.title.trim().clone()
+    let summary_input: str = form.summary.trim().clone()
+    let body: str = form.body.trim().clone()
+    let problem: str = validate_entry(title, summary_input, body)
+    if problem.len() > 0u64 {
+        render_note_form(mut c, 422u16, "edit", slug, form, problem)
+        return
+    }
+    let journal: Journal = load_journal(c)
+    let found: Option<u64> = find_entry_index(journal.entries, slug)
+    let .Some(_) = found else {
+        render_not_found(mut c)
+        return
+    }
+    let summary: str = if summary_input.len() > 0u64 {
+        summary_input
+    } else {
+        "A field note from the journal."
+    }
+    let author: str = if form.author.trim().len() > 0u64 {
+        form.author.trim().clone()
+    } else {
+        "Guest author"
+    }
+    let read_minutes: u64 = if body.len() < 600u64 { 1u64 } else { (body.len() / 600u64) + 1u64 }
+    let tags: Vec<str> = parse_tags(form.tags)
+    let target: str = slug.clone()
+    let _ = c.store_update("journal", move seed_journal(), |mut journal: Journal| -> () {
+        for i in 0..journal.entries.len() {
+            if journal.entries[i].slug == target {
+                journal.entries[i].title = title.clone()
+                journal.entries[i].summary = summary.clone()
+                journal.entries[i].body = body.clone()
+                journal.entries[i].author = author.clone()
+                journal.entries[i].read_minutes = read_minutes
+                journal.entries[i].tags = tags.clone()
+            }
+        }
+    })
+    c.flash_redirect(303u16, "/notes/${slug}", "success", "Entry updated.")
+}
+
+pub fn delete_note(mut c: vein.Context) {
+    let slug: str = c.param("slug").trim().clone()
+    let journal: Journal = load_journal(c)
+    let found: Option<u64> = find_entry_index(journal.entries, slug)
+    let .Some(_) = found else {
+        render_not_found(mut c)
+        return
+    }
+    let target: str = slug.clone()
+    let _ = c.store_update("journal", move seed_journal(), |mut journal: Journal| -> () {
+        let kept: Vec<Entry> = []
+        for i in 0..journal.entries.len() {
+            if journal.entries[i].slug != target {
+                kept.push(journal.entries[i].clone())
+            }
+        }
+        journal.entries = move kept
+    })
+    c.flash_redirect(303u16, "/notes", "success", "Entry deleted.")
 }
 
 pub fn about(mut c: vein.Context) {
@@ -456,7 +645,7 @@ pub fn about(mut c: vein.Context) {
         vein.TemplateValue.object([("title", "Forms"), ("body", "POST /notes binds a form, preserves values and shows inline errors.")]),
         vein.TemplateValue.object([("title", "Static assets"), ("body", "CSS, JavaScript and an SVG favicon are served under /assets.")]),
     ]
-    let d: vein.TemplateData = base_data("About", "How this server-rendered journal is assembled with Blood and Vein.", "about")
+    let d: vein.TemplateData = base_data(mut c, "About", "How this server-rendered journal is assembled with Blood and Vein.", "about")
     d.text("sample_html", "<em>escaped by default</em>")
     d.text("sample_author", "Ada Lovelace")
     d.text("sample_time", "2026-12-29T09:30:00Z")
@@ -470,42 +659,79 @@ pub fn not_found(mut c: vein.Context) {
 
 priv fn render_not_found(mut c: vein.Context) {
     let path: str = c.full_path()
-    let d: vein.TemplateData = base_data("Page not found", "The page you were looking for is not here.", "")
+    let d: vein.TemplateData = base_data(mut c, "Page not found", "The page you were looking for is not here.", "")
     d.text("path", path)
     c.render_template(404u16, "pages/not_found", d)
 }
 
-priv fn render_new_note(mut c: vein.Context, status: u16, form: NewEntryForm, error: str) {
-    let d: vein.TemplateData = base_data("New entry", "Add a note to the journal. It is stored in the engine's shared store for this process.", "new")
+priv fn render_note_form(mut c: vein.Context, status: u16, mode: str, slug: str, form: EntryForm, error: str) {
+    let editing: bool = mode == "edit"
+    let page_title: str = if editing { "Edit entry" } else { "New entry" }
+    let description: str = if editing {
+        "Update this entry. Changes are stored in the shared journal and persisted when a data file is configured."
+    } else {
+        "Add a note to the journal. It is stored in the shared journal and persisted when a data file is configured."
+    }
+    let active: str = if editing { "notes" } else { "new" }
+    let d: vein.TemplateData = base_data(mut c, page_title, description, active)
     d.text("form_title", form.title)
     d.text("form_summary", form.summary)
     d.text("form_body", form.body)
     d.text("form_author", form.author)
     d.text("form_tags", form.tags)
     d.text("error", error)
-    c.render_template(status, "pages/new_note", d)
+    d.flag("is_edit", editing)
+    d.text("form_action", if editing { "/notes/${slug}" } else { "/notes" })
+    d.text("delete_action", "/notes/${slug}/delete")
+    d.text("cancel_href", if editing { "/notes/${slug}" } else { "/notes" })
+    d.text("submit_label", if editing { "Save changes" } else { "Publish entry" })
+    c.render_template(status, "pages/note_form", d)
 }
 
-pub fn app(public_dir: str, templates_dir: str) -> vein.Engine needs { std.sys.Fs } {
+pub fn method_not_allowed(mut c: vein.Context) {
+    let path: str = c.full_path()
+    let allow: str = c.get_header("Allow").trim().clone()
+    let d: vein.TemplateData = base_data(mut c, "Method not allowed", "This address accepts a different HTTP method.", "")
+    d.text("path", path)
+    d.text("allow", allow)
+    c.render_template(405u16, "pages/method_not_allowed", d)
+}
+
+pub fn app(public_dir: str, templates_dir: str, data_file: str = "") -> vein.Engine needs { std.sys.Fs } {
     let e = vein.new()
     e.use(vein.logger)
+    e.secure_headers()
+    e.compress_with(6u8, 1024u64)
+    e.body_limit(131_072u64)
+    e.csrf()
+    e.flash()
     e.enable_template_reload(true)
     e.load_templates(templates_dir)
     e.template_filter("initials", initials)
     e.template_layout("pages/home", "layouts/base")
     e.template_layout("pages/notes", "layouts/base")
     e.template_layout("pages/note", "layouts/base")
-    e.template_layout("pages/new_note", "layouts/base")
+    e.template_layout("pages/note_form", "layouts/base")
     e.template_layout("pages/about", "layouts/base")
     e.template_layout("pages/not_found", "layouts/base")
+    e.template_layout("pages/method_not_allowed", "layouts/base")
+    if data_file.len() > 0u64 {
+        e.set_store_file(data_file)
+        e.set_store_autosave(true)
+    }
     e.static_dir("/assets", public_dir)
     e.get("/", home)
     e.get("/notes", notes_index)
     e.get("/notes/new", new_note_form)
     e.post("/notes", create_note)
+    e.get("/notes/:slug/edit", edit_note_form)
+    e.post("/notes/:slug", update_note)
+    e.post("/notes/:slug/delete", delete_note)
     e.get("/notes/:slug", note_detail)
     e.get("/about", about)
+    e.set_handle_method_not_allowed(true)
     e.catcher(404, not_found)
+    e.catcher(405u16, method_not_allowed)
     e
 }
 
@@ -513,7 +739,8 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let public_dir: str = std.sys.Env.var("PUBLIC_DIR") ?? "examples/templates/public"
         let templates_dir: str = std.sys.Env.var("TEMPLATES_DIR") ?? "examples/templates/templates"
-        let e = app(public_dir, templates_dir)
+        let data_file: str = std.sys.Env.var("DATA_FILE") ?? "examples/templates/journal-state.json"
+        let e = app(public_dir, templates_dir, data_file)
         let port: str = std.sys.Env.var("PORT") ?? ":8080"
         let result: Result<(), vein.Error> = try vein.run_on_signals(move e, port)
         match result {

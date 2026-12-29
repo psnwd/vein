@@ -27,6 +27,13 @@
 <div class="entry-list">
   {{#each entries}}{{> partials/entry_card}}{{/each}}
 </div>
+{{#if has_pagination}}
+<nav class="pager" aria-label="Pagination">
+  {{#if has_prev}}<a class="text-link" href="{{ prev_href }}">Previous</a>{{else}}<span class="pager-disabled">Previous</span>{{/if}}
+  <span class="pager-status">{{ page_text }}</span>
+  {{#if has_next}}<a class="text-link" href="{{ next_href }}">Next</a>{{else}}<span class="pager-disabled">Next</span>{{/if}}
+</nav>
+{{/if}}
 {{else}}
 <div class="empty-state">
   <h2>No entries found</h2>

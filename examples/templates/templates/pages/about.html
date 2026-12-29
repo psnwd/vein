@@ -16,7 +16,7 @@
     <h2>Static assets</h2>
     <p>The stylesheet, small script and favicon are served from <code>/assets</code> by <code>e.static_dir</code>. No bundler is required.</p>
     <h2>Forms and state</h2>
-    <p><code>POST /notes</code> binds an <code>application/x-www-form-urlencoded</code> body, validates required fields, preserves input on error, and appends the new entry to the shared store.</p>
+    <p><code>POST /notes</code> binds an <code>application/x-www-form-urlencoded</code> body, validates required fields, preserves input on error, checks the CSRF cookie and token, and flashes a notice after the redirect. Entries can be edited or deleted through the same flow, and the shared store persists through <code>DATA_FILE</code>.</p>
   </div>
   <aside class="about-aside">
     <section class="callout">

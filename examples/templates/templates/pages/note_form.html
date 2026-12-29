@@ -12,7 +12,8 @@
 </div>
 {{/if}}
 
-<form class="note-form" method="post" action="/notes">
+<form class="note-form" method="post" action="{{ form_action }}">
+  <input type="hidden" name="_csrf" value="{{ csrf_token }}">
   <div class="form-grid">
     <div class="field field-wide">
       <label for="title">Title</label>
@@ -38,7 +39,14 @@
     </div>
   </div>
   <div class="form-actions">
-    <button class="button" type="submit">Publish entry</button>
-    <a class="text-link" href="/notes">Cancel</a>
+    <button class="button" type="submit">{{ submit_label }}</button>
+    <a class="text-link" href="{{ cancel_href }}">Cancel</a>
   </div>
 </form>
+
+{{#if is_edit}}
+<form class="delete-form" method="post" action="{{ delete_action }}">
+  <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+  <button class="link-button" type="submit">Delete entry</button>
+</form>
+{{/if}}

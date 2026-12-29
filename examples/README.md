@@ -88,9 +88,11 @@ Expected request-id / security headers on every response include `X-Request-Id`,
 `examples/templates/templates/` with `Engine.load_templates`, wraps every page in
 `layouts/base.html`, and serves CSS, JavaScript and an SVG favicon from `public/` under `/assets`.
 
-- **Pages**: `GET /` (dashboard with featured and recent entries), `GET /notes` (search with `?q=`
-  and tag filters with `?tag=`), `GET /notes/:slug` (detail with related entries),
-  `GET /notes/new` (form), `POST /notes` (validated create), `GET /about` and HTML `404` pages.
+- **Pages**: `GET /` (dashboard with featured and recent entries), `GET /notes` (search with `?q=`,
+  tag filters with `?tag=`, pagination with `?page=`), `GET /notes/:slug` (detail with related
+  entries), `GET /notes/new` / `POST /notes` (validated create), `GET /notes/:slug/edit` /
+  `POST /notes/:slug` (edit), `POST /notes/:slug/delete` (delete), `GET /about`, and styled HTML
+  `404` / `405` pages.
 - **Template features**: layouts, partials, `#each`, `#if`, escaping by default, raw
   `{{{ body }}}`, built-in `date` and `default` filters, a custom `initials` filter
   (`e.template_filter`), and macros defined inside a partial.
@@ -100,8 +102,14 @@ Expected request-id / security headers on every response include `X-Request-Id`,
 - **Motion**: staggered load-in for the hero, scroll-driven reveals where supported, a slow
   image drift on the archive lead, and a `prefers-reduced-motion` fallback.
 - **State and validation**: the journal starts from seeded entries in the shared store;
-  submitting the form appends to the store, preserves input on `422`, and redirects (`303`) to
-  the new `/notes/<slug>` page with a deduplicated slug.
+  submitting the form validates required fields and length limits, preserves input on `422`,
+  stamps a real RFC 3339 publication time, appends or updates the store, and redirects (`303`)
+  with a one-shot flash notice. State persists through `DATA_FILE` (default
+  `examples/templates/journal-state.json`); delete that file to return to the seed entries.
+- **Middleware**: access logs, secure response headers, gzip/brotli/deflate/zstd negotiation
+  (`Engine.compress_with`), a 128 KiB request body limit, double-submit CSRF protection
+  (`Engine.csrf`), flash cookies (`Engine.flash`), and template auto-reload. All HTML forms carry
+  the hidden `_csrf` token; `POST` requests need both the CSRF cookie and token.
 - **Assets**: `public/style.css` (responsive cool-paper/ink theme, paper and ink color modes),
   `public/app.js` (mobile navigation and theme toggle), `public/favicon.svg`, and four CC0 archive
   images in `public/images/` with a `credits.json` manifest and credit lines on the about page and
@@ -115,12 +123,19 @@ curl http://localhost:8080/
 curl http://localhost:8080/notes
 curl "http://localhost:8080/notes?tag=templates"
 curl "http://localhost:8080/notes?q=forms"
-curl http://localhost:8080/notes/new
-curl -i -X POST http://localhost:8080/notes \
+curl "http://localhost:8080/notes?page=2"
+curl -c cookies.txt http://localhost:8080/notes/new > form.html
+TOKEN=$(sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' form.html)
+curl -i -b cookies.txt -X POST http://localhost:8080/notes \
+  --data-urlencode "_csrf=$TOKEN" \
   --data-urlencode "title=Web components" \
   --data-urlencode "body=Notes about composing small HTML pieces." \
   --data-urlencode "tags=html, components"
 ```
+
+In a browser the hidden `_csrf` field and cookie are sent automatically. `DELETE`, `PUT` and
+`POST /about` answer with the styled `405` page, and `DATA_FILE` overrides the persistence path
+(set it to an empty string to keep the journal in memory only).
 
 ## Other examples at a glance
 
@@ -129,7 +144,9 @@ curl -i -X POST http://localhost:8080/notes \
 - **`todo/`**: `GET/POST /todos`, `GET/PATCH/DELETE /todos/:id`; create with `{"title":"x"}`,
   patch with `{"done":true}`; blank title -> 422, non-numeric id -> 400.
 - **`templates/`**: `GET /`, `GET /notes`, `GET /notes?tag=html`, `GET /notes?q=forms`,
-  `GET /notes/<slug>`, `GET /notes/new`, `POST /notes`, `GET /about`, `GET /assets/style.css`.
+  `GET /notes?page=2`, `GET /notes/<slug>`, `GET /notes/<slug>/edit`, `GET /notes/new`,
+  `POST /notes`, `POST /notes/<slug>`, `POST /notes/<slug>/delete`, `GET /about`,
+  `GET /assets/style.css`; forms require the CSRF cookie and `_csrf` token.
 - **`auth/`**: `curl -u admin:s3cret /admin/stats`; `POST /login` trades credentials for a
   demo Bearer token; `/me` needs Bearer; `/secret` needs `X-Api-Key: key-42`.
 - **`sessions/`**: `curl -c cookies.txt -X POST /login -H 'Content-Type: application/json'

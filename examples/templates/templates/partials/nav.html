@@ -3,11 +3,11 @@
     <a class="wordmark" href="/">{{ site_name }}</a>
     <button class="nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="site-nav">Menu</button>
     <nav id="site-nav" class="site-nav" aria-label="Primary">
-      <a class="nav-link{{#if nav_home}} is-active{{/if}}" href="/">Home</a>
-      <a class="nav-link{{#if nav_notes}} is-active{{/if}}" href="/notes">Notes</a>
-      <a class="nav-link{{#if nav_about}} is-active{{/if}}" href="/about">About</a>
+      <a class="nav-link{{#if nav_home}} is-active{{/if}}" href="/"{{#if nav_home}} aria-current="page"{{/if}}>Home</a>
+      <a class="nav-link{{#if nav_notes}} is-active{{/if}}" href="/notes"{{#if nav_notes}} aria-current="page"{{/if}}>Notes</a>
+      <a class="nav-link{{#if nav_about}} is-active{{/if}}" href="/about"{{#if nav_about}} aria-current="page"{{/if}}>About</a>
       <button class="nav-link theme-toggle" type="button" data-theme-toggle>Theme</button>
-      <a class="nav-action" href="/notes/new">New entry</a>
+      <a class="nav-action" href="/notes/new"{{#if nav_new}} aria-current="page"{{/if}}>New entry</a>
     </nav>
   </div>
 </header>

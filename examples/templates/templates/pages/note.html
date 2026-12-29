@@ -14,7 +14,10 @@
   </header>
   <div class="note-body">{{ entry_body }}</div>
   <footer class="note-footer">
-    <a class="text-link" href="/notes">Back to notes</a>
+    <div class="note-footer-links">
+      <a class="text-link" href="/notes">Back to notes</a>
+      <a class="text-link" href="{{ edit_href }}">Edit entry</a>
+    </div>
     <a class="button" href="/notes/new">Write another</a>
   </footer>
 </article>

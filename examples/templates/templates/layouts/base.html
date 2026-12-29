@@ -14,6 +14,11 @@
   <a class="skip-link" href="#main">Skip to content</a>
   {{> partials/nav}}
   <main id="main" class="page-shell">
+    {{#if flashes}}
+    <div class="flash-list" role="status" aria-live="polite">
+      {{#each flashes}}<p class="flash" data-kind="{{ kind }}">{{ message }}</p>{{/each}}
+    </div>
+    {{/if}}
     {{{ body }}}
   </main>
   {{> partials/footer}}

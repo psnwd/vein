@@ -1,6 +1,7 @@
 *.exe
 *.pdb
 *.dll
+examples/templates/journal-state.json
 blood-lsp/
 target/
 .blood/
