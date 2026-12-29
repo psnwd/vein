@@ -11,6 +11,8 @@ version heading before tagging a release.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-29
+
 ### Added
 
 - **WebSocket origin protection**: Engine WebSocket handshakes now enforce same-origin by
