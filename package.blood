@@ -21,11 +21,14 @@ Package {
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "brotli", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         Dep { name: "jwt", source: .Blood }
         Dep { name: "ratelimit", source: .Blood }
         Dep { name: "metrics", source: .Blood }
-        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
+        Dep { name: "otel.http", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "regex", source: .Blood }
         Dep { name: "toml", source: .Blood }
         Dep { name: "msgpack", source: .Blood }

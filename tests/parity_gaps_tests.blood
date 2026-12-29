@@ -161,7 +161,7 @@ test "secure headers: disabled policy fields leave their headers off" {
 }
 
 // ---------------------------------------------------------------------------
-// Response compression (gzip, deflate, zstd) and request decompression
+// Response compression (br, zstd, gzip, deflate) and request decompression
 // ---------------------------------------------------------------------------
 
 pub fn pg_big(mut c: vein.Context) {
@@ -187,7 +187,7 @@ pub fn pg_bind_item(mut c: vein.Context) {
     c.string(200u16, "item:${item.value.name}")
 }
 
-test "compress middleware negotiates gzip, deflate and zstd and skips small bodies" {
+test "compress middleware negotiates br, zstd, gzip and deflate and skips small bodies" {
     let e = vein.new()
     e.compress_with(6u8, 64u64)
     e.get("/big", pg_big)
@@ -215,12 +215,20 @@ test "compress middleware negotiates gzip, deflate and zstd and skips small bodi
         let zs_out: Vec<u8> = std.compress.zstd.decompress(zs.body.view_of(), 100_000u64)?
         assert zs_out.len() == 1000u64
 
-        // q-values pick the preferred supported coding; ties favor gzip.
-        let pref = vein.request("GET", "/big", headers: "Accept-Encoding: gzip;q=0.4, deflate;q=0.9, zstd;q=0.5")
+        let br = vein.request("GET", "/big", headers: "Accept-Encoding: br")
+        assert br.header("Content-Encoding") == .Some("br")
+        let br_out: Vec<u8> = brotli.decompress(br.body.view_of(), 100_000u64)?
+        assert br_out.len() == 1000u64
+        assert (std.bytes.to_str(br_out.view_of()) ?? "").starts_with("0123456789")
+
+        // q-values pick the preferred supported coding; ties favor br, then zstd, gzip, deflate.
+        let pref = vein.request("GET", "/big", headers: "Accept-Encoding: gzip;q=0.4, deflate;q=0.9, zstd;q=0.5, br;q=0.2")
         assert pref.header("Content-Encoding") == .Some("deflate")
         let zpref = vein.request("GET", "/big", headers: "Accept-Encoding: gzip;q=0.2, zstd;q=1.0")
         assert zpref.header("Content-Encoding") == .Some("zstd")
-        let unsupported = vein.request("GET", "/big", headers: "Accept-Encoding: br")
+        let bpref = vein.request("GET", "/big", headers: "Accept-Encoding: gzip, deflate, br")
+        assert bpref.header("Content-Encoding") == .Some("br")
+        let unsupported = vein.request("GET", "/big", headers: "Accept-Encoding: xz")
         assert unsupported.header("Content-Encoding") == .None
         let refused = vein.request("GET", "/big", headers: "Accept-Encoding: gzip;q=0")
         assert refused.header("Content-Encoding") == .None
@@ -252,7 +260,7 @@ priv fn pg_binary_req(target: str, content_type: str, encoding: str, body: Vec<u
     vein.TestResponse { status: res.status, headers: res.headers, body: res.body, error: .None }
 }
 
-test "request decompression decodes gzip, deflate and zstd bodies before binding" {
+test "request decompression decodes br, zstd, gzip and deflate bodies before binding" {
     let e = vein.new()
     e.request_decompression_with(4096u64)
     e.post("/json", pg_bind_item)
@@ -275,6 +283,11 @@ test "request decompression decodes gzip, deflate and zstd bodies before binding
         let r3 = pg_binary_req("/raw", "application/json", "zstd", zs)
         assert r3.status == 200
         assert r3.text() == "len=14"
+
+        let br: Vec<u8> = brotli.compress(raw_bytes.view_of())
+        let r4 = pg_binary_req("/json", "application/json", "br", br)
+        assert r4.status == 200
+        assert r4.text() == "item:Ada"
 
         // Unencoded bodies pass through untouched.
         let plain = vein.request_json("POST", "/json", json_text)
@@ -301,9 +314,9 @@ test "request decompression rejects corrupt bodies, oversized output and unknown
         assert big.text() == r#"{"error":"invalid gzip request body"}"#
 
         let unknown_body: Vec<u8> = std.bytes.of_str("hello")
-        let unknown = pg_binary_req("/raw", "text/plain", "br", unknown_body)
+        let unknown = pg_binary_req("/raw", "text/plain", "xz", unknown_body)
         assert unknown.status == 415
-        assert unknown.text() == r#"{"error":"unsupported Content-Encoding: br"}"#
+        assert unknown.text() == r#"{"error":"unsupported Content-Encoding: xz"}"#
     }
 }
 
@@ -736,6 +749,11 @@ test "static options expose FileOptions, dynamic compression and sorted director
         assert zs.header("Content-Encoding") == .Some("zstd")
         let zs_out: Vec<u8> = std.compress.zstd.decompress(zs.body.view_of(), 100_000u64)?
         assert zs_out.len() == 1000u64
+
+        let br = vein.request("GET", "/app/big.txt", headers: "Accept-Encoding: br")
+        assert br.header("Content-Encoding") == .Some("br")
+        let br_out: Vec<u8> = brotli.decompress(br.body.view_of(), 100_000u64)?
+        assert br_out.len() == 1000u64
 
         let list = vein.get("/app/docs/")
         assert list.status == 200

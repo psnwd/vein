@@ -57,14 +57,15 @@
   compressible, and no `Content-Encoding` is already set. Adds `Content-Encoding: gzip` and
   `Vary: Accept-Encoding`; `HEAD`, `204`/`304`, `c.file`, and chunked streams are left alone.
 - `e.compress()` / `e.compress_with(level, min_size)`: response compression negotiated over
-  gzip, deflate (zlib) and zstd using the client's `Accept-Encoding` q-values (ties prefer gzip,
-  then deflate, then zstd). Like `gzip`, it skips small bodies, non-compressible types, `HEAD`,
+  brotli, zstd, gzip and deflate (zlib) using the client's `Accept-Encoding` q-values (ties
+  prefer brotli, then zstd, then gzip, then deflate). Brotli is available through Blood 0.0.26's
+  `pkg/brotli`. Like `gzip`, it skips small bodies, non-compressible types, `HEAD`,
   `204`/`304`, already encoded bodies and `c.file`, but it also compresses queued
   `c.stream_write` chunks into one encoded body. Lazily produced `stream_from` routes and
   precompressed static files are left alone. `vein.chosen_encoding(accept)` and
   `vein.encoding_quality(accept, coding)` expose the negotiation helpers.
 - `e.request_decompression()` / `e.request_decompression_with(max_bytes)`: decodes request
-  bodies carrying `Content-Encoding: gzip`, `deflate` (zlib) or `zstd` before later middleware
+  bodies carrying `Content-Encoding: br`, `zstd`, `gzip` or `deflate` (zlib) before later middleware
   and handlers run (default decoded cap is 4 MiB). `c.raw_data()`, `c.body_str()`,
   `c.request_body_view()`, binding and extractors all see the decoded bytes. An unsupported
   coding answers `415` `{"error":"unsupported Content-Encoding: ..."}`; corrupt data or output
@@ -198,8 +199,8 @@
   `c.inject_trace_context(headers)`, or create child spans with `c.trace_start_child(...)` /
   `c.trace_finish_child(...)`. `Engine.take_spans` / `Context.take_spans` drain spans,
   `Engine.span_batch_stats()` reports batching counters, and
-  `Engine.flush_otlp(mut exporter)` exports buffered spans via `otel.OtlpHttpExporter` (returns
-  the batch stats and leaves spans buffered on failure).
+  `Engine.flush_otlp(mut exporter)` exports buffered spans via `otel.http.Exporter` (returns
+  the batch stats or `vein.OtlpError`, and leaves spans buffered on failure).
 - `e.cors_with(CorsConfig { ... })`: full CORS policy: `allow_origins`, `allow_methods`
   (default `GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS`, or `["*"]`), `allow_headers` (default
   echoes `Access-Control-Request-Headers`, fallback `Content-Type, Authorization`; `["*"]` echoes),

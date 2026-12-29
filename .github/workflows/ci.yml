@@ -24,9 +24,9 @@ jobs:
         with:
           fetch-depth: 0
       - name: Set up Blood
-        uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+        uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
         with:
-          version: "0.0.25"
+          version: "0.0.26"
       - name: Fetch locked packages
         run: blood pkg fetch
       - name: Check embedded browser assets are current
@@ -69,9 +69,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Set up Blood
-        uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+        uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
         with:
-          version: "0.0.25"
+          version: "0.0.26"
       - name: Add Vein to a fresh package and check it
         run: |
           set -euo pipefail
@@ -84,10 +84,12 @@ jobs:
               ]
               grants: [
                   Grant { via: ["vein", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-                  Grant { via: ["vein", "otel"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+                  Grant { via: ["vein", "otel"], caps: [.Clock, .Env, .Random] }
+                  Grant { via: ["vein", "otel.http"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+                  Grant { via: ["vein", "otel.http", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
                   Grant { via: ["vein", "schedule"], caps: [.Clock] }
                   Grant { via: ["vein", "tls"], caps: [.Fs] }
-                  Grant { via: ["vein", "http", "tls.io"], caps: [.Fs, .Net] }
+                  Grant { via: ["vein", "tls.io"], caps: [.Fs, .Net] }
               ]
           }
           EOF

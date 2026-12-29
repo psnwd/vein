@@ -63,7 +63,7 @@ and answers `415` `unsupported upload type`. Errors answer `400` `invalid multip
 `413` `uploaded file too large` (per-file or `max_total_bytes` cap; files already written in
 that batch are removed), `415` `unsupported upload type`, or `500` `failed to save uploaded file`.
 This works on both
-`VeinApp` and `VeinExchange`. Because `pkg/http` 0.0.25 still buffers the raw request body before
+`VeinApp` and `VeinExchange`. Because `pkg/http` 0.0.26 still buffers the raw request body before
 `Exchange.handle` (`BodyPlan.Spool` / `CompletedBody.Spooled` are reserved in this compiler),
 vein no longer copies whole parts but the initial socket read is still buffered by `pkg/http`.
 

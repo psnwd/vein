@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.25" src="https://img.shields.io/badge/Blood-0.0.25-e6194b?style=flat-square"></a>
+  <a href="https://github.com/anomalyco/blood"><img alt="Blood 0.0.26" src="https://img.shields.io/badge/Blood-0.0.26-e6194b?style=flat-square"></a>
   <a href="#tests"><img alt="333 tests passing" src="https://img.shields.io/badge/tests-333%20passing-2ea043?style=flat-square"></a>
   <a href="https://docs.bloodvein.xyz/"><img alt="Docs site" src="https://img.shields.io/badge/docs-docs.bloodvein.xyz-1f6feb?style=flat-square"></a>
   <a href="docs/README.md"><img alt="Local guides" src="https://img.shields.io/badge/guides-read%20the%20docs-1f6feb?style=flat-square"></a>
@@ -66,10 +66,12 @@ Package {
     ]
     grants: [
         Grant { via: ["vein", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["vein", "otel"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["vein", "otel"], caps: [.Clock, .Env, .Random] }
+        Grant { via: ["vein", "otel.http"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Grant { via: ["vein", "otel.http", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
         Grant { via: ["vein", "schedule"], caps: [.Clock] }
         Grant { via: ["vein", "tls"], caps: [.Fs] }
-        Grant { via: ["vein", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["vein", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```

@@ -147,7 +147,7 @@ config, terminal)`, `log_timestamp_utc(ns)`, `structured_logger`, `structured_lo
 (`AccessLogConfig` sampling and `redact_user` / `redact_client_ip` / `redact_user_agent` /
 `redact_path` / `redact_request_id`),
 `basic_auth`, `basic_accounts`, `api_keys`, `api_keys_header`, `jwt_hs256`, `jwt_auth`, `cors`,
-`cors_with`, `gzip`, `gzip_with`, `compress`, `compress_with`, `request_decompression`,
+`cors_with`, `gzip`, `gzip_with`, `compress`, `compress_with` (brotli/zstd/gzip/deflate), `request_decompression`,
 `request_decompression_with`, `body_limit`, `timeout_ms`, `rate_limit`, `rate_limit_global`,
 `rate_limit_with`, `rate_limit_fixed`, `rate_limit_sliding` (`ip`, `global`, `api_key`, `user`,
 `session`, `route`, `header:<Name>`), `csrf`, `csrf_with`, `set_trusted_proxies`, `request_id`,

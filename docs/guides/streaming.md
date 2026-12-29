@@ -95,7 +95,7 @@ fn feed(mut c: vein.Context) {
 (HTTP/1.1 `Transfer-Encoding: chunked`), and headers set on `c` are sent on the response head.
 On the buffered `VeinApp` layer such routes simply answer with an empty body. With
 `Engine.compress` / `compress_with` installed, queued `stream_write` chunks are compressed as
-one body in the negotiated encoding (gzip, deflate or zstd); lazy producer routes built with
+one body in the negotiated encoding (brotli, zstd, gzip or deflate); lazy producer routes built with
 `stream_from` / `route_stream` are left untouched.
 
 **Producer routes (lazy chunks).** When chunks should be produced only as the client pulls,

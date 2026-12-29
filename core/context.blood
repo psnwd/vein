@@ -761,7 +761,7 @@ pub fn Context.store_get_or<T: std.Json>(c: Context, key: str, move fallback: T)
 ///     let todos: TodoList = c.store_update("todos", move TodoList { items: [] }, |mut list: TodoList| -> () {
 ///         list.items.push(new_todo.clone())
 ///     })
-pub fn Context.store_update<T: std.Json + std.Clone>(
+pub fn Context.store_update<T: std.Json + std.Clone + std.Storable>(
     mut c: Context,
     key: str,
     move fallback: T,

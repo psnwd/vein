@@ -4,7 +4,7 @@
 /// writes selected file parts straight to disk (temp file + atomic rename), never copying whole
 /// files into memory, and answers with JSON metadata (`UploadBatch`).
 ///
-/// Note on pkg/http 0.0.25: the raw request body is still buffered by `pkg/http` before
+/// Note on pkg/http 0.0.26: the raw request body is still buffered by `pkg/http` before
 /// `Exchange.handle` (`CompletedBody.Spooled` / `BodyPlan.Spool` are not produced by this
 /// compiler's server yet). This slice removes vein's own per-file copies and streams parts to
 /// disk incrementally; true socket-level spooling becomes possible once `pkg/http` ships its spool

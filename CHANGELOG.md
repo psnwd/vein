@@ -40,6 +40,13 @@ version heading before tagging a release.
 - **OpenTelemetry helpers**: `Context.traceparent`, `tracestate`, `trace_context`, `trace_headers`,
   `Context.inject_trace_context`, `Context.trace_start_child` / `trace_finish_child`,
   `Engine.span_batch_stats` and `Engine.flush_otlp`.
+- **Brotli compression**: `Engine.compress` / `chosen_encoding` / `compress_payload` negotiate
+  `br` (preferred on quality ties), `Engine.request_decompression` decodes `Content-Encoding: br`
+  bodies, and dynamic static compression can emit Brotli.
+- **Blood 0.0.26 support**: toolchain and package lock target Blood 0.0.26. `Engine.flush_otlp`
+  uses `otel.http.Exporter` and returns `Result<otel.BatchStats, vein.OtlpError>`;
+  `Context.store_update` requires `T: std.Storable` to match the new mutability rule; `tls.io`,
+  `otel.http` and `brotli` are declared package dependencies.
 
 ### Fixed
 

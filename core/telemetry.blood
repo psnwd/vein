@@ -256,7 +256,7 @@ pub fn Context.trace_headers(c: Context) -> Vec<(str, str)> {
 /// Injects the active W3C trace context into outbound `http.ClientHeaders` when present.
 pub fn Context.inject_trace_context(c: Context, mut headers: http.ClientHeaders) fails { otel.Error } {
     match c.trace_context() {
-        .Some(ctx) => otel.inject_trace_context(ctx, mut headers)?,
+        .Some(ctx) => otel.http.inject_trace_context(ctx, mut headers)?,
         .None => {},
     }
 }
@@ -284,9 +284,9 @@ pub fn Context.trace_start_child(c: Context, name: str, kind: otel.SpanKind) -> 
 pub fn Context.trace_finish(mut c: Context, move span: otel.Span, status: u16) {
     let end_ns: u64 = c.wall_now_unix_ns()
     if status >= 500u16 {
-        span.set_status(.Error, "server error")
+        span.set_status(.Error("server error"))
     } else {
-        span.set_status(.Ok, "")
+        span.set_status(.Ok)
     }
     let finished: Option<otel.SpanData> = span.finish(end_ns)
     let .Some(data) = finished else { return }
@@ -304,9 +304,9 @@ pub fn Context.trace_finish(mut c: Context, move span: otel.Span, status: u16) {
 pub fn Context.trace_finish_child(mut c: Context, move span: otel.Span, status: u16) {
     let end_ns: u64 = c.wall_now_unix_ns()
     if status >= 500u16 {
-        span.set_status(.Error, "server error")
+        span.set_status(.Error("server error"))
     } else {
-        span.set_status(.Ok, "")
+        span.set_status(.Ok)
     }
     let finished: Option<otel.SpanData> = span.finish(end_ns)
     let .Some(data) = finished else { return }
@@ -339,19 +339,47 @@ pub fn Engine.span_batch_stats(e: Engine) -> Option<otel.BatchStats> {
     })
 }
 
+/// Failure returned by `Engine.flush_otlp`.
+@derive(std.Eq, std.Show)
+pub enum OtlpError {
+    /// Encoding or protocol failure from `pkg/otel`.
+    Otel { error: otel.Error },
+    /// Configuration, transport, or HTTP failure from `pkg/otel/http`.
+    Http { error: otel.http.Error },
+}
+
 /// Flushes the engine's buffered OTel spans to an OTLP/HTTP endpoint using `exporter`.
 /// Spans stay buffered on export failure so a later retry can resend them.
 ///
-///     let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig.from_env()?)
+///     let exporter = otel.http.Exporter.new(otel.http.Config {})
 ///     let stats = vein.Engine.flush_otlp(move e, move exporter)?
-pub fn Engine.flush_otlp(mut e: Engine, mut exporter: otel.OtlpHttpExporter) -> Result<otel.BatchStats, otel.Error> needs { http.Client, std.sys.Clock } {
+pub fn Engine.flush_otlp(mut e: Engine, mut exporter: otel.http.Exporter) -> Result<otel.BatchStats, OtlpError> needs { http.Client, std.sys.Clock } {
     let batch_opt: Option<otel.BatchProcessor> = std.sync.Shared.with_mutex<TelemetryState, Option<otel.BatchProcessor>>(e.telemetry, |mut st: TelemetryState| -> Option<otel.BatchProcessor> {
         std.mem.replace(mut st.batch, Option.None)
     })
     match move batch_opt {
         .None => .Ok(otel.BatchStats {}),
         .Some(bp) => {
-            let result: Result<otel.BatchStats, otel.Error> = try { exporter.flush_all(mut bp)? }
+            let result: Result<otel.BatchStats, OtlpError> = try {
+                .Ok(exporter.flush_all(mut bp)?)
+            } catch {
+                otel.Error.InvalidTraceId { detail } => .Err(OtlpError.Otel { error: otel.Error.InvalidTraceId { detail: detail.clone() } }),
+                otel.Error.InvalidSpanId { detail } => .Err(OtlpError.Otel { error: otel.Error.InvalidSpanId { detail: detail.clone() } }),
+                otel.Error.InvalidTraceState { detail } => .Err(OtlpError.Otel { error: otel.Error.InvalidTraceState { detail: detail.clone() } }),
+                otel.Error.InvalidBaggage { detail } => .Err(OtlpError.Otel { error: otel.Error.InvalidBaggage { detail: detail.clone() } }),
+                otel.Error.Proto { err } => .Err(OtlpError.Otel { error: otel.Error.Proto { err: err } }),
+                otel.Error.Encode { detail } => .Err(OtlpError.Otel { error: otel.Error.Encode { detail: detail.clone() } }),
+                otel.Error.InvalidConfig { detail } => .Err(OtlpError.Otel { error: otel.Error.InvalidConfig { detail: detail.clone() } }),
+                otel.Error.Shutdown => .Err(OtlpError.Otel { error: otel.Error.Shutdown }),
+                otel.http.Error.Transport { status, retryable, message } => .Err(OtlpError.Http { error: otel.http.Error.Transport { status: status, retryable: retryable, message: message.clone() } }),
+                otel.http.Error.InvalidEndpoint { endpoint } => .Err(OtlpError.Http { error: otel.http.Error.InvalidEndpoint { endpoint: endpoint.clone() } }),
+                otel.http.Error.UserinfoNotAllowed => .Err(OtlpError.Http { error: otel.http.Error.UserinfoNotAllowed }),
+                otel.http.Error.InvalidHeader { name } => .Err(OtlpError.Http { error: otel.http.Error.InvalidHeader { name: name.clone() } }),
+                otel.http.Error.InvalidDuration { field } => .Err(OtlpError.Http { error: otel.http.Error.InvalidDuration { field: field.clone() } }),
+                otel.http.Error.UnsupportedProtocol => .Err(OtlpError.Http { error: otel.http.Error.UnsupportedProtocol }),
+                otel.http.Error.InvalidQueueCapacity => .Err(OtlpError.Http { error: otel.http.Error.InvalidQueueCapacity }),
+                otel.http.Error.InvalidBatchSize => .Err(OtlpError.Http { error: otel.http.Error.InvalidBatchSize }),
+            }
             std.sync.Shared.with_mutex<TelemetryState, ()>(e.telemetry, |mut st: TelemetryState| -> () {
                 st.batch = .Some(move bp)
             })

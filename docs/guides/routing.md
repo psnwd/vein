@@ -55,7 +55,7 @@ e.group("/api") { mut g =>
   symlinks, `index.html`, ETag/Last-Modified, conditional requests, `Range`/`206`, and `HEAD`.
   `e.static_dir_with("/app", "./dist", vein.StaticOptions { ... })` adds precompressed `.br`
   and `.gz` siblings selected from `Accept-Encoding`, dynamic compression of uncompressed files
-  (gzip, deflate or zstd; `dynamic_compression`, `compression_level`, `compression_min_size`),
+  (brotli, zstd, gzip or deflate; `dynamic_compression`, `compression_level`, `compression_min_size`),
   an SPA fallback (`spa_fallback`) for missing `GET`/`HEAD` paths that are not directories, and
   a sorted HTML directory listing with relative links (`directory_listing`, `listing_sort`,
   `listing_include_hidden`, `listing_filter` as a comma-separated list of case-insensitive `*`

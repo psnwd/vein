@@ -722,8 +722,8 @@ pub struct StaticOptions {
     pub spa_fallback: str = "",
     /// Serve `<path>.br` or `<path>.gz` siblings when the client accepts `br` or `gzip`.
     pub precompressed: bool = true,
-    /// Compress uncompressed static files on the fly when no sibling matched (gzip, deflate or
-    /// zstd negotiated from `Accept-Encoding`).
+    /// Compress uncompressed static files on the fly when no sibling matched (brotli, zstd, gzip
+    /// or deflate negotiated from `Accept-Encoding`).
     pub dynamic_compression: bool = true,
     /// Compression level for dynamic static compression (`1..9`, clamped).
     pub compression_level: u8 = 6u8,

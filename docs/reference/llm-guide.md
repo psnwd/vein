@@ -48,7 +48,7 @@ Things worth knowing before you write code:
   converters and nested structs. `@derive(vein.Validate)` adds validation rules.
 - Engine state is JSON. Use `c.store_set` / `c.store_get` for the shared store,
   `e.manage` / `c.managed` for typed values, and `c.set` / `c.get` for per-request keys.
-- There is no `async`/`await` in Blood 0.0.25, and stored handlers cannot declare `needs`. Keep
+- There is no `async`/`await` in Blood 0.0.26, and stored handlers cannot declare `needs`. Keep
   handlers synchronous and in-memory. Work that needs host services belongs in `main`, a
   middleware layer configured at startup, a tick hook, or a `fork` task in `main`.
 - Serving ends gracefully on `c.request_shutdown()`, a `Shutdown` handle, a tick hook returning
@@ -77,10 +77,12 @@ Package {
     ]
     grants: [
         Grant { via: ["vein", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["vein", "otel"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["vein", "otel"], caps: [.Clock, .Env, .Random] }
+        Grant { via: ["vein", "otel.http"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Grant { via: ["vein", "otel.http", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
         Grant { via: ["vein", "schedule"], caps: [.Clock] }
         Grant { via: ["vein", "tls"], caps: [.Fs] }
-        Grant { via: ["vein", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["vein", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -151,9 +153,9 @@ Available built-ins include `basic_auth`, `basic_accounts`, `api_keys`, `jwt_aut
 `csrf`, `cors`/`cors_with`, `gzip`/`compress`, `request_decompression`, `body_limit`,
 `timeout_ms`, `rate_limit`, `request_id`, `secure_headers`/`secure_headers_with`, `flash`,
 `structured_logger`, `metrics` and `tracing`. Routes can also use the `BearerToken` and
-`BasicCredentials` extractors directly. `Engine.compress` negotiates gzip, deflate and zstd
-from `Accept-Encoding`; `Engine.request_decompression` decodes gzip, deflate or zstd request
-bodies before handlers and binding read them. Other built-ins: `etag` / `etag_with`,
+`BasicCredentials` extractors directly. `Engine.compress` negotiates brotli, zstd, gzip and
+deflate from `Accept-Encoding`; `Engine.request_decompression` decodes br, zstd, gzip or deflate
+request bodies before handlers and binding read them. Other built-ins: `etag` / `etag_with`,
 `last_modified` with `c.set_last_modified`, `cache_control` / `cache_policy` and
 `response_cache` for response caching, `rate_limit_with` for API-key / user / session / route /
 header buckets, `rate_limit_fixed` / `rate_limit_sliding` for window-based limits,
