@@ -11,6 +11,8 @@ version heading before tagging a release.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-29
+
 ### Added
 
 - **OpenAPI 3.1 export**: `Engine.openapi_31` / `Engine.openapi_31_with` emit
