@@ -165,6 +165,7 @@ pub fn api_key_guard(mut c: Context) {
     }
     c.set("api_key", got)
     c.set("auth_method", "api_key")
+    c.set(CACHE_BYPASS_KEY.clone(), "1")
     c.next()
 }
 

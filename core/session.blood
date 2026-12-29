@@ -57,7 +57,9 @@ priv const SK_OLD_ID: str = "vein.session.old_id";
 
 /// Store key prefix for session records; `v.sess.<id>` holds a JSON `SessionRecord`.
 priv const SESS_STORE_PREFIX: str = "v.sess.";
-priv const SESS_COUNTER_KEY: str = "vein.session.counter";
+/// Maximum stored session records retained by the engine store before the least recently used
+/// record is evicted.
+pub const SESS_MAX_RECORDS: u64 = 4096u64;
 
 /// One `key = value` entry of a session's string map.
 @derive(std.Json, std.Eq, std.Show)
@@ -205,26 +207,16 @@ priv fn sess_valid_id(id: str) -> bool {
     true
 }
 
-/// Generates a fresh 32-hex-char session id from an engine-wide counter, the monotonic clock,
-/// and the configured secret (or a constant when unsigned).
-priv fn sess_new_id(c: Context, secret: str) -> str {
-    let counter: u64 = std.sync.Shared.with_mutex<Store, u64>(c.store, |mut s: Store| -> u64 {
-        let current: u64 = match s.slots.get_view(SESS_COUNTER_KEY) {
-            .Some(v) => try {
-                std.num.parse_u64(v.to_owned())?
-            } catch {
-                std.Malformed { .. } => 0u64,
-                std.Overflow { .. } => 0u64,
-            },
-            .None => 0u64,
-        }
-        let next: u64 = current + 1u64
-        s.slots.insert(SESS_COUNTER_KEY.clone(), u64_text(next))
-        s.dirty = true
-        next
-    })
-    let seed: str = "${counter}|${std.perf.now_ns()}|$secret"
-    let digest: [u8; 32] = std.hash.blake3(seed)
+/// Generates a fresh 32-hex-char session id from the engine randomness generator
+/// (`Context.random_bytes`, CSPRNG-backed when `Engine.seed_entropy` was called) mixed with the
+/// configured secret.
+priv fn sess_new_id(mut c: Context, secret: str) -> str {
+    let raw: Vec<u8> = c.random_bytes(16u64)
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    let label: Vec<u8> = std.bytes.of_str("vein-session-id|$secret|")
+    h.update(label.view_of())
+    h.update(raw.view_of())
+    let digest: [u8; 32] = h.finish()
     let hex: str = hex_encode(digest)
     hex[..32u64].clone()
 }
@@ -284,6 +276,9 @@ priv fn sess_flag(c: Context, key: str) -> bool {
 }
 
 priv fn sess_record_expired(rec: SessionRecord, opts: SessionOpts, now: u64) -> bool {
+    // A persisted record from a previous boot can carry timestamps ahead of this monotonic clock.
+    // Treat that as expired instead of letting the session outlive its configured lifetime.
+    if now < rec.created_ms || now < rec.last_ms { return true }
     if opts.max_age_secs > 0u64 && now > rec.created_ms {
         let age_ms: u64 = now - rec.created_ms
         if age_ms >= sess_secs_to_ms(opts.max_age_secs) { return true }
@@ -340,13 +335,29 @@ priv fn sess_put_record(mut c: Context, rec: SessionRecord) {
 priv fn sess_ensure(mut c: Context, opts: SessionOpts) -> bool {
     if c.get(SK_ACTIVE.clone()) is .None { return false }
     if sess_flag(c, SK_DESTROY.clone()) {
+        // Writing after session_destroy starts a brand new session: invalidate the old record
+        // now, clear the destroy flag, and allocate a fresh id and empty record.
+        match c.get(SK_ID.clone()) {
+            .Some(old_id) => {
+                if old_id.len() > 0u64 { sess_store_delete(c, sess_store_key(old_id)) }
+            },
+            .None => {},
+        }
         c.set(SK_DESTROY.clone(), "0")
+        let now: u64 = sess_now_ms()
+        let id: str = sess_new_id(mut c, opts.secret)
+        c.set(SK_ID.clone(), id)
+        c.set(SK_NEW.clone(), "1")
+        c.set(SK_DIRTY.clone(), "1")
+        let rec: SessionRecord = SessionRecord { created_ms: now, last_ms: now, data: [] }
+        c.set(SK_REC.clone(), std.json.encode(rec))
+        return true
     }
     match c.get(SK_ID.clone()) {
         .Some(_) => true,
         .None => {
             let now: u64 = sess_now_ms()
-            let id: str = sess_new_id(c, opts.secret)
+            let id: str = sess_new_id(mut c, opts.secret)
             c.set(SK_ID.clone(), id)
             c.set(SK_NEW.clone(), "1")
             c.set(SK_DIRTY.clone(), "1")
@@ -355,6 +366,34 @@ priv fn sess_ensure(mut c: Context, opts: SessionOpts) -> bool {
             true
         },
     }
+}
+
+/// Evicts the least-recently-used stored session when the session table is at its cap.
+priv fn sess_evict_if_full(c: Context) {
+    std.sync.Shared.with_mutex<Store, ()>(c.store, |mut s: Store| -> () {
+        let count: u64 = 0u64
+        let victim: str = ""
+        let oldest: u64 = std.u64.MAX
+        for k in s.slots.keys_view() {
+            if k.starts_with(SESS_STORE_PREFIX) {
+                count += 1u64
+                let last_ms: u64 = match s.slots.get_view(k) {
+                    .Some(raw) => match try std.json.decode<SessionRecord>(raw.to_owned()) {
+                        .Ok(rec) => rec.last_ms,
+                        .Err(_) => 0u64,
+                    },
+                    .None => 0u64,
+                }
+                if last_ms < oldest {
+                    oldest = last_ms
+                    victim = k.clone()
+                }
+            }
+        }
+        if count >= SESS_MAX_RECORDS && victim.len() > 0u64 {
+            let _ = s.slots.remove(victim)
+        }
+    })
 }
 
 /// Saves the working session and emits / clears the session cookie after the chain finished.
@@ -377,6 +416,7 @@ priv fn sess_finish(mut c: Context, opts: SessionOpts) {
     let is_new: bool = sess_flag(c, SK_NEW.clone())
     let dirty: bool = sess_flag(c, SK_DIRTY.clone())
     if dirty || is_new {
+        if is_new { sess_evict_if_full(c) }
         match sess_current_record(c) {
             .Some(rec) => { sess_store_set(c, sess_store_key(id), std.json.encode(rec)) },
             .None => {},
@@ -410,7 +450,7 @@ pub fn Context.session_active(c: Context) -> bool {
 
 /// Current session id, or `None` before the session was created in this request.
 pub fn Context.session_id(c: Context) -> Option<str> {
-    if !c.session_active() { return .None }
+    if !c.session_active() || sess_flag(c, SK_DESTROY.clone()) { return .None }
     c.get(SK_ID.clone())
 }
 
@@ -422,7 +462,7 @@ pub fn Context.session_is_new(c: Context) -> bool {
 
 /// Value stored under `key` in the current session, or `None`.
 pub fn Context.session_get(c: Context, key: str) -> Option<str> {
-    if !c.session_active() { return .None }
+    if !c.session_active() || sess_flag(c, SK_DESTROY.clone()) { return .None }
     let rec_opt: Option<SessionRecord> = sess_current_record(c)
     let .Some(rec) = rec_opt else { return .None }
     for e in rec.data {
@@ -458,7 +498,7 @@ pub fn Context.session_set(mut c: Context, key: str, value: str) {
 
 /// Removes `key` from the current session (no-op when absent or no session exists).
 pub fn Context.session_remove(mut c: Context, key: str) {
-    if !c.session_active() || c.get(SK_ID.clone()) is .None { return }
+    if !c.session_active() || sess_flag(c, SK_DESTROY.clone()) || c.get(SK_ID.clone()) is .None { return }
     match sess_current_record(c) {
         .Some(rec) => {
             let created: u64 = rec.created_ms
@@ -480,7 +520,7 @@ priv fn keep_entries(entries: Vec<SessionEntry>, drop_key: str) -> Vec<SessionEn
 
 /// Removes every entry from the current session (the session and its id remain).
 pub fn Context.session_clear(mut c: Context) {
-    if !c.session_active() || c.get(SK_ID.clone()) is .None { return }
+    if !c.session_active() || sess_flag(c, SK_DESTROY.clone()) || c.get(SK_ID.clone()) is .None { return }
     match sess_current_record(c) {
         .Some(rec) => {
             let next: SessionRecord = SessionRecord { created_ms: rec.created_ms, last_ms: sess_now_ms(), data: [] }
@@ -503,11 +543,11 @@ pub fn Context.session_regenerate(mut c: Context) {
     }
     if sess_flag(c, SK_NEW.clone()) && c.get(SK_OLD_ID.clone()) is .None {
         // The session was created during this request and not yet sent: rotating is enough.
-        let id: str = sess_new_id(c, opts.secret)
+        let id: str = sess_new_id(mut c, opts.secret)
         c.set(SK_ID.clone(), id)
     } else {
         c.set(SK_OLD_ID.clone(), old_id)
-        let id: str = sess_new_id(c, opts.secret)
+        let id: str = sess_new_id(mut c, opts.secret)
         c.set(SK_ID.clone(), id)
     }
     c.set(SK_NEW.clone(), "1")

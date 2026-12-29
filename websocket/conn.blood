@@ -2,6 +2,31 @@
 /// frame loop the `VeinExchange` layer runs after a `101` upgrade detaches the socket.
 namespace vein
 
+/// Config key holding the JSON origin allowlist set by `Engine.set_websocket_allowed_origins`.
+pub const WS_ALLOWED_ORIGINS_CONFIG: str = "vein.ws.allowed_origins"
+
+/// Sets the allowed `Origin` values for WebSocket routes registered after this call (route-config
+/// scoped like other middleware settings). Empty (the default) enforces same-origin against the
+/// request `Host`; `["*"]` allows any browser origin (for example for a token-authenticated API).
+pub fn Engine.set_websocket_allowed_origins(mut e: Engine, origins: [str]) {
+    let list: Vec<str> = []
+    for raw in origins {
+        let item: str = raw.trim().clone()
+        if item.len() > 0u64 { list.push(move item) }
+    }
+    e.set_config(WS_ALLOWED_ORIGINS_CONFIG, std.json.encode(list))
+}
+
+/// Reads the per-route WebSocket origin allowlist set by `Engine.set_websocket_allowed_origins`.
+pub fn ws_allowed_origins_from_config(c: Context) -> Vec<str> {
+    let raw: Option<str> = c.config(WS_ALLOWED_ORIGINS_CONFIG)
+    let .Some(text) = raw else { return [] }
+    match try std.json.decode<Vec<str>>(text) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
 /// Kind of WebSocket event delivered to a `WsConn` handler.
 @derive(Copy, std.Eq, std.Show)
 pub enum WsEvent {

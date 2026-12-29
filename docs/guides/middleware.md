@@ -96,11 +96,15 @@
   `vein.parse_http_date_ns(text)` parses IMF-fixdate headers. `c.enforce_if_match(etag)` checks
   `If-Match` and aborts with `412` `{"error":"precondition failed"}` when it does not match.
 - `e.response_cache(ttl_secs)`: shared in-process cache for anonymous `GET` `200` responses,
-  stored in the engine's shared store (`ttl_secs = 0` keeps entries until evicted or cleared).
-  Requests carrying `Cookie` or `Authorization` bypass it (`X-Cache: BYPASS`); responses with
-  `Set-Cookie` or `Cache-Control: no-store` / `private` are not stored. Hits replay status,
-  `Content-Type`, `ETag`, `Cache-Control` and body with `X-Cache: HIT`; stored misses carry
-  `X-Cache: MISS`.
+  stored in the engine's shared store (`ttl_secs = 0` keeps entries until evicted or cleared; the
+  table is capped at `vein.RESPONSE_CACHE_MAX_ENTRIES` = 1024 entries and evicts one entry at
+  capacity). Requests carrying `Cookie` or `Authorization` bypass it (`X-Cache: BYPASS`), and the
+  built-in `api_keys` / `api_keys_header` middleware marks requests with
+  `vein.CACHE_BYPASS_KEY` so authenticated responses are never stored or replayed across keys;
+  custom header-based auth should do the same. Responses with `Set-Cookie`, `Content-Encoding`,
+  or `Cache-Control: no-store` / `private` are not stored, and non-`Accept-Encoding` `Vary` values
+  disable caching. Hits replay status, `Content-Type`, `ETag`, `Cache-Control` and body with
+  `X-Cache: HIT`; stored misses carry `X-Cache: MISS`.
 - `e.rate_limit(requests_per_second, burst)` keys buckets by real client IP;
   `e.rate_limit_global(...)` uses one bucket; `e.rate_limit_with(rps, burst, key_source)` chooses
   `"ip"`, `"global"`, `"api_key"`, `"user"`, `"session"`, `"route"` (per-route client IP) or
@@ -213,7 +217,8 @@
 - `e.cors_with(CorsConfig { ... })`: full CORS policy: `allow_origins`, `allow_methods`
   (default `GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS`, or `["*"]`), `allow_headers` (default
   echoes `Access-Control-Request-Headers`, fallback `Content-Type, Authorization`; `["*"]` echoes),
-  `expose_headers`, `allow_credentials` (wildcard origins are reflected as the request `Origin`
+  `expose_headers`, `allow_credentials` (do not combine `allow_origins: ["*"]` with
+  `allow_credentials: true` unless every origin is trusted, because wildcard origins are reflected as the request `Origin`
   when credentials are enabled), and `max_age_secs` (`0` omits `Access-Control-Max-Age`). Disallowed
   preflight methods answer `204` without CORS headers. `e.cors(origins)` remains the shorthand with
   default methods/headers.

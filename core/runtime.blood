@@ -519,9 +519,19 @@ pub fn store_load_from_file(e: Engine) needs { std.sys.Fs } {
     match decoded {
         .Ok(snap) => {
             std.sync.Shared.with_mutex<Store, ()>(e.store, |mut s: Store| -> () {
+                // Keep entropy seeded on this engine before startup (for example by
+                // `Engine.seed_entropy` or the serving layer) instead of replacing it with an
+                // older snapshot seed.
+                let seeded: str = match s.slots.get_view(ENTROPY_SLOT) {
+                    .Some(v) => v.to_owned(),
+                    .None => "",
+                }
                 s.slots.clear()
                 for i in 0..snap.entries.len() {
                     s.slots.insert(snap.entries[i].key.clone(), snap.entries[i].value.clone())
+                }
+                if seeded.len() > 0u64 {
+                    s.slots.insert(ENTROPY_SLOT.clone(), seeded)
                 }
                 s.dirty = false
             })

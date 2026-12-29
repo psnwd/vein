@@ -246,3 +246,33 @@ test "exchange websocket handshake negotiates a subprotocol and computes the acc
         }
     }
 }
+
+test "exchange websocket handshake enforces route allowed origins with 403" {
+    let e = vein.new()
+    e.set_websocket_allowed_origins(["https://allowed.test"])
+    e.websocket("/ws", ws_echo)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, http.SseHub.None, vein.VeinExchange(move e) } {
+        let router: http.Router = http.compile_exchange()?
+        let key: str = "dGhlIHNhbXBsZSBub25jZQ=="
+        let evil_raw: str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        let req_opt: Option<http.Request> = route_raw_request(evil_raw, router)
+        let .Some(req) = req_opt else { assert false; return }
+        let conn: http.ConnId = http.ConnId { slot: 7u32, gen: 1u32 }
+        let meta: http.RequestMeta = http.RequestMeta.from_request(req, conn, 11u64, 0u64, http.BodyPlan.Buffer {})
+        let out: http.Outcome = http.Exchange.handle(meta, mut req, http.CompletedBody.Empty)
+        match out {
+            .Reply(resp) => assert resp.status == 403u16,
+            _ => assert false,
+        }
+        let ok_raw: str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nOrigin: https://allowed.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        let ok_req_opt: Option<http.Request> = route_raw_request(ok_raw, router)
+        let .Some(ok_req) = ok_req_opt else { assert false; return }
+        let conn2: http.ConnId = http.ConnId { slot: 8u32, gen: 1u32 }
+        let meta2: http.RequestMeta = http.RequestMeta.from_request(ok_req, conn2, 12u64, 0u64, http.BodyPlan.Buffer {})
+        let out2: http.Outcome = http.Exchange.handle(meta2, mut ok_req, http.CompletedBody.Empty)
+        match out2 {
+            .Upgrade { head, .. } => assert head.status == 101u16,
+            _ => assert false,
+        }
+    }
+}

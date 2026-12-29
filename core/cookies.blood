@@ -305,7 +305,7 @@ pub fn Context.cookie_signed_ring(c: Context, name: str, secrets: [str]) -> Opti
 /// the ciphertext + 16-byte Poly1305 tag. `None` when sealing fails (for example oversized input).
 ///
 /// The nonce must never repeat for the same secret with different values under ChaCha20-Poly1305.
-/// Prefer `Context.set_cookie_private` (unique per-engine nonces) or a random 12-byte nonce.
+/// Prefer `Context.set_cookie_private` (engine CSPRNG nonces) or a random 12-byte nonce.
 pub fn seal_cookie_value(value: str, secret: str, nonce: [u8; 12]) -> Option<str> {
     let key: [u8; 32] = std.hash.blake3(secret)
     let plain: Vec<u8> = std.bytes.of_str(value)
@@ -356,38 +356,14 @@ pub fn open_cookie_value(sealed: str, secret: str) -> Option<str> {
     .Some(text)
 }
 
-/// Generates a unique 12-byte nonce for private cookies from a per-engine counter in the shared
-/// store mixed with the request's wall-clock sample (so nonces remain distinct across engine
-/// restarts that reuse the same secret). Not a substitute for a CSPRNG; `pkg/tls`/`std.crypto`
-/// are pre-alpha and unaudited.
+/// Generates a 12-byte nonce for private cookies from the engine randomness generator
+/// (`Context.random_bytes`, CSPRNG-backed when `Engine.seed_entropy` was called). Without a
+/// seeded generator the bytes still mix the per-engine counter and request clock sample.
+/// `pkg/tls`/`std.crypto` are pre-alpha and unaudited.
 priv fn cookie_nonce_for(mut c: Context) -> [u8; 12] {
-    let next: u64 = std.sync.Shared.with_mutex<Store, u64>(c.store, |mut s: Store| -> u64 {
-        let prev: u64 = match s.slots.get_view("v.cookie.nonce") {
-            .Some(v) => {
-                let parsed: Option<u64> = try {
-                    Option.Some(std.num.parse_u64(v.clone())?)
-                } catch {
-                    std.Malformed { .. } => Option.None,
-                    std.Overflow { .. } => Option.None,
-                }
-                parsed ?? 0u64
-            },
-            .None => 0u64,
-        }
-        let n: u64 = prev + 1u64
-        let text: str = ""
-        text.push_u64(n)
-        s.slots.insert("v.cookie.nonce", text)
-        s.dirty = true
-        n
-    })
-    let seed: str = "vein-private-cookie:"
-    seed.push_u64(next)
-    seed.push(":")
-    seed.push_u64(c.now_unix_ns)
-    let digest: [u8; 32] = std.hash.blake3(seed)
+    let raw: Vec<u8> = c.random_bytes(12u64)
     let nonce: [u8; 12] = [0u8; 12]
-    for i in 0..12u64 { nonce[i] = digest[i] }
+    for i in 0..12u64 { nonce[i] = raw[i] }
     nonce
 }
 

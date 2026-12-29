@@ -559,6 +559,7 @@ priv fn run_exchange_threads_core(
         err_code = 11u64
     } else {
         let _loaded: () = store_load_from_file(e_main)
+        e_main.seed_entropy()
         let _boot: () = run_startup_hooks(e_main)
         let stop: Shutdown = Engine.shutdown_handle(e_main)
         let tick_jobs: JobQueue = Engine.job_queue(e_main)
@@ -804,6 +805,7 @@ priv fn run_exchange_tls_threads_core(
         err_code = 11u64
     } else {
         let _loaded: () = store_load_from_file(e_main)
+        e_main.seed_entropy()
         let _boot: () = run_startup_hooks(e_main)
         let stop: Shutdown = Engine.shutdown_handle(e_main)
         let tick_jobs: JobQueue = Engine.job_queue(e_main)

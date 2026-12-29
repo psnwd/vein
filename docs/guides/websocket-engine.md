@@ -25,7 +25,11 @@ The engine is split into layers so applications can use only what they need:
   protocol error close codes (1002/1007/1009).
 - Handshake: `parse_upgrade_head`, `parse_http_head`, `validate_upgrade`, `build_upgrade_response`,
   `handshake_error_response`, `accept_upgrade`, `Sec-WebSocket-Accept` calculation, version/origin
-  validation, subprotocol negotiation.
+  validation, subprotocol negotiation. With `HandshakeConfig.allowed_origins` empty, requests
+  without `Origin` (non-browser clients) pass and browser requests must match the request `Host`
+  (same-origin); `["*"]` allows any present origin and other entries are exact matches.
+  Engine routes use `Engine.set_websocket_allowed_origins([...])` (route-config scoped, default
+  same-origin) and answer rejected origins with `403`.
 - `permessage-deflate`: disabled by default; enable with `HandshakeConfig.enabled_deflate` and
   negotiate through `negotiate_deflate` (no-context-takeover response).
 - No HTTP dependency: HTTP parsing is limited to the upgrade request head.

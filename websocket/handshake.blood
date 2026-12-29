@@ -154,7 +154,9 @@ pub struct HandshakeConfig {
     pub enabled_deflate: bool = false,
     /// Supported `Sec-WebSocket-Protocol` values; the first client-offered match is selected.
     pub subprotocols: Vec<str> = [],
-    /// Allowed `Origin` values. Empty allows any origin; `"*"` allows any present origin.
+    /// Allowed `Origin` values. Empty enforces same-origin: requests without `Origin` (non-browser
+    /// clients) are allowed, and browser requests must carry an `Origin` whose authority matches
+    /// the `Host` header. `"*"` allows any non-empty present origin; other entries are exact.
     pub allowed_origins: Vec<str> = [],
 }
 
@@ -184,9 +186,61 @@ fn key_valid(key: str) -> bool {
     }
 }
 
-fn origin_allowed(origin: Option<str>, allowed: Vec<str>) -> bool {
-    if allowed.len() == 0u64 { return true }
-    let .Some(value) = origin else { return false }
+priv fn origin_parts(origin: str) -> Option<(str, str)> {
+    let lower: str = std.text.ascii_lower_str(origin.trim().clone())
+    if lower.len() == 0u64 || lower == "null" { return .None }
+    let sep: u64 = match try lower.find("://") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let scheme: str = lower[..sep].clone()
+    if scheme != "http" && scheme != "https" { return .None }
+    let rest: str = lower[sep + 3u64..].clone()
+    let slash: u64 = rest.find("/") ?? rest.len()
+    let query: u64 = rest.find("?") ?? rest.len()
+    let hash: u64 = rest.find("#") ?? rest.len()
+    let end1: u64 = std.num.min<u64>(slash, query)
+    let end: u64 = std.num.min<u64>(end1, hash)
+    let authority: str = rest[..end].trim().clone()
+    if authority.len() == 0u64 || authority.contains("@") { return .None }
+    .Some((scheme, authority))
+}
+
+priv fn origin_strip_default_port(scheme: str, authority: str) -> str {
+    if scheme == "http" && authority.ends_with(":80") && authority.len() > 3u64 {
+        return authority[..authority.len() - 3u64].clone()
+    }
+    if scheme == "https" && authority.ends_with(":443") && authority.len() > 4u64 {
+        return authority[..authority.len() - 4u64].clone()
+    }
+    authority.clone()
+}
+
+/// Whether `origin` names the same host as the request `Host` value (scheme and default port
+/// differences allowed, userinfo and non-http schemes rejected).
+pub fn origin_matches_host(origin: str, host: str) -> bool {
+    let .Some(parts) = origin_parts(origin) else { return false }
+    let scheme: str = parts.0
+    let authority: str = parts.1
+    let host_lower: str = std.text.ascii_lower_str(host.trim().clone())
+    if host_lower.len() == 0u64 || host_lower.contains("/") || host_lower.contains(",") { return false }
+    if authority == host_lower { return true }
+    let norm: str = origin_strip_default_port(scheme, authority)
+    if norm == host_lower { return true }
+    let suffix: str = if scheme == "http" { ":80" } else { ":443" }
+    if host_lower.ends_with(suffix) && host_lower[..host_lower.len() - suffix.len()] == norm {
+        return true
+    }
+    false
+}
+
+fn origin_allowed(origin: Option<str>, allowed: Vec<str>, host: Option<str>) -> bool {
+    let .Some(value) = origin else { return true }
+    if value.len() == 0u64 { return false }
+    if allowed.len() == 0u64 {
+        let .Some(host_value) = host else { return false }
+        return origin_matches_host(value, host_value)
+    }
     for entry in allowed {
         if entry == "*" || entry.eq_ignore_ascii_case(value) { return true }
     }
@@ -220,7 +274,7 @@ pub fn validate_upgrade(req: UpgradeRequest, config: HandshakeConfig) -> Result<
     let key_opt: Option<str> = req.header("Sec-WebSocket-Key")
     let .Some(key) = key_opt else { return Result.Err(.BadKey) }
     if !key_valid(key) { return Result.Err(.BadKey) }
-    if !origin_allowed(req.header("Origin"), config.allowed_origins) {
+    if !origin_allowed(req.header("Origin"), config.allowed_origins, req.header("Host")) {
         return Result.Err(.BadOrigin)
     }
     let deflate: bool = false

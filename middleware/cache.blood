@@ -282,7 +282,11 @@ pub fn last_modified_guard(mut c: Context) {
 
 /// Config key holding the response-cache lifetime in seconds (`0` means no expiry).
 pub const RESPONSE_CACHE_TTL_CONFIG: str = "vein.response_cache.ttl"
+/// Context key set by auth middleware when the current response must not enter the shared cache.
+pub const CACHE_BYPASS_KEY: str = "vein.cache.bypass"
 priv const RESPONSE_CACHE_PREFIX: str = "vein.response_cache.entry."
+/// Maximum cached responses retained in the shared store; inserting past this evicts one entry.
+pub const RESPONSE_CACHE_MAX_ENTRIES: u64 = 1024u64
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct CachedResponse {
@@ -334,7 +338,9 @@ pub fn response_cache_guard(mut c: Context) {
         c.next()
         return
     }
-    if c.get_header("Authorization").len() > 0u64 || c.get_header("Cookie").len() > 0u64 {
+    if c.get_header("Authorization").len() > 0u64 || c.get_header("Cookie").len() > 0u64
+        || c.get(CACHE_BYPASS_KEY.clone()) is .Some(_)
+    {
         c.header_set("X-Cache", "BYPASS")
         c.next()
         return
@@ -365,6 +371,12 @@ pub fn response_cache_guard(mut c: Context) {
         .None => {},
     }
     c.next()
+    // Auth middleware downstream (API keys, custom header auth) may mark the request as
+    // credential-bearing while the chain runs; never store its response in the shared cache.
+    if c.get(CACHE_BYPASS_KEY.clone()) is .Some(_) {
+        c.header_set("X-Cache", "BYPASS")
+        return
+    }
     if c.status != 200u16 || c.stream_mode || c.send_file_path.len() > 0u64 { return }
     // Empty or header-only 200 replies (for example static-file routes whose body is produced by
     // the layer after the middleware chain) must not be cached as empty responses.
@@ -382,6 +394,22 @@ pub fn response_cache_guard(mut c: Context) {
     }
     let cc: str = cc_hdr.clone()
     let etag: str = match c.headers.get("ETag") { .Some(v) => v.to_owned(), .None => "" }
+    let _ = std.sync.Shared.with_mutex<Store, bool>(c.store, |mut s: Store| -> bool {
+        let count: u64 = 0u64
+        let victim: str = ""
+        for k in s.slots.keys_view() {
+            if k.starts_with(RESPONSE_CACHE_PREFIX) {
+                count += 1u64
+                if victim.len() == 0u64 { victim = k.clone() }
+            }
+        }
+        if count >= RESPONSE_CACHE_MAX_ENTRIES && victim.len() > 0u64 {
+            let _ = s.slots.remove(victim)
+            true
+        } else {
+            false
+        }
+    })
     c.store_set(slot.clone(), CachedResponse {
         status: c.status,
         content_type: ct,

@@ -741,6 +741,7 @@ pub fn main() -> u8 {
         let templates_dir: str = std.sys.Env.var("TEMPLATES_DIR") ?? "examples/templates/templates"
         let data_file: str = std.sys.Env.var("DATA_FILE") ?? "examples/templates/journal-state.json"
         let e = app(public_dir, templates_dir, data_file)
+        e.seed_entropy()
         let port: str = std.sys.Env.var("PORT") ?? ":8080"
         let result: Result<(), vein.Error> = try vein.run_on_signals(move e, port)
         match result {

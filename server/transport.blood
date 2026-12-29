@@ -74,6 +74,7 @@ priv fn run_tls_app(move e: Engine, addr: str, move server: tls.TlsServer, use_s
         fail Error.SentinelFailed { name: s_name, message: s_msg }
     }
     let sc: http.ServerConfig = bound_config(e, bind_any, port)
+    e.seed_entropy()
     let pipe_cfg: http.PipeConfig = transport_pipe_config(e)
     let sig_opt: Option<std.sys.SignalWatcher> = if use_signals { open_stop_signals() } else { .None }
     let outcome: Result<(), Error> = provide { VeinExchange(move e), VeinTicker(stop, on_tick), http.WorkerLane.None, http.DnsLookup, http.PipeLane.Live(pipe_cfg) } {
@@ -178,6 +179,7 @@ priv fn run_unix_app(move e: Engine, path: str, use_signals: bool, on_tick: fn(u
         fail Error.SentinelFailed { name: s_name, message: s_msg }
     }
     let sc: http.ServerConfig = bound_config(e, false, 0u16)
+    e.seed_entropy()
     let pipe_cfg: http.PipeConfig = transport_pipe_config(e)
     let sig_opt: Option<std.sys.SignalWatcher> = if use_signals { open_stop_signals() } else { .None }
     let outcome: Result<(), Error> = provide { VeinExchange(move e), VeinTicker(stop, on_tick), http.WorkerLane.None, http.DnsLookup, http.PipeLane.Live(pipe_cfg) } {

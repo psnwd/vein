@@ -309,3 +309,91 @@ test "routes without session middleware ignore session calls" {
         assert p2.text() == "active=false get=none"
     }
 }
+
+pub fn sess_destroy_then_notice(mut c: vein.Context) {
+    c.session_destroy()
+    let after_destroy: str = c.session_get("user") ?? "none"
+    c.session_set("notice", "bye")
+    let user: str = c.session_get("user") ?? "none"
+    let notice: str = c.session_get("notice") ?? "none"
+    c.string(200u16, "before=$after_destroy user=$user notice=$notice new=${c.session_is_new()}")
+}
+
+pub fn sess_notice(mut c: vein.Context) {
+    let user: str = c.session_get("user") ?? "anon"
+    let notice: str = c.session_get("notice") ?? "none"
+    c.string(200u16, "user=$user notice=$notice")
+}
+
+test "session destroy followed by set starts a fresh session and drops old data" {
+    let e = vein.new()
+    e.sessions(vein.SessionOptions {
+        cookie_name: "sid",
+        max_age_secs: 3600u64,
+        secret: "top-secret",
+    })
+    e.get("/login", sess_login)
+    e.get("/me", sess_me)
+    e.get("/notice", sess_notice)
+    e.get("/logout-notice", sess_destroy_then_notice)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        let login = vein.get("/login")
+        let old_cookie: str = cs_cookie_value(login.header("Set-Cookie") ?? "", "sid")
+        assert old_cookie.len() > 0u64
+        assert vein.request("GET", "/me", headers: "Cookie: sid=$old_cookie").text() == "user=ada new=false"
+
+        let out = vein.request("GET", "/logout-notice", headers: "Cookie: sid=$old_cookie")
+        assert out.status == 200u16
+        assert out.text() == "before=none user=none notice=bye new=true"
+        let new_cookie: str = cs_cookie_value(out.header("Set-Cookie") ?? "", "sid")
+        assert new_cookie.len() > 0u64
+        assert new_cookie != old_cookie
+        // The old cookie and its stored record are dead; the new session only has the notice.
+        assert vein.request("GET", "/me", headers: "Cookie: sid=$old_cookie").text() == "user=anon new=false"
+        assert vein.request("GET", "/notice", headers: "Cookie: sid=$new_cookie").text() == "user=anon notice=bye"
+        assert vein.request("GET", "/notice", headers: "Cookie: sid=$old_cookie").text() == "user=anon notice=none"
+    }
+}
+
+pub fn sess_fill_fake_records(mut c: vein.Context) {
+    for i in 0..vein.SESS_MAX_RECORDS {
+        let rec: vein.SessionRecord = vein.SessionRecord {
+            created_ms: 1u64,
+            last_ms: 1u64 + i,
+            data: [],
+        }
+        c.store_set("v.sess.fake-$i", std.json.encode(rec))
+    }
+    c.string(200u16, "seeded")
+}
+
+pub fn sess_inspect_table(mut c: vein.Context) {
+    let keys: Vec<str> = c.store_keys()
+    let count: u64 = 0u64
+    let has_oldest: bool = false
+    let has_newest: bool = false
+    for k in keys {
+        if k.starts_with("v.sess.") {
+            count += 1u64
+            if k == "v.sess.fake-0" { has_oldest = true }
+            if k == "v.sess.fake-4095" { has_newest = true }
+        }
+    }
+    c.string(200u16, "count=$count oldest=$has_oldest newest=$has_newest")
+}
+
+test "session table eviction bounds stored records and drops the least recently used" {
+    let e = vein.new()
+    e.sessions(vein.SessionOptions { cookie_name: "sid", secret: "top-secret" })
+    e.get("/seed", sess_fill_fake_records)
+    e.get("/login", sess_login)
+    e.get("/inspect", sess_inspect_table)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+        assert vein.get("/seed").text() == "seeded"
+        let login = vein.get("/login")
+        let cookie: str = cs_cookie_value(login.header("Set-Cookie") ?? "", "sid")
+        assert cookie.len() > 0u64
+        let out = vein.get("/inspect").text()
+        assert out == "count=4096 oldest=false newest=true"
+    }
+}

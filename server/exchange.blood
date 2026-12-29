@@ -301,7 +301,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
             let hs_cfg: vein.ws.HandshakeConfig = vein.ws.HandshakeConfig {
                 enabled_deflate: engine.websocket_deflate_enabled(),
                 subprotocols: move protocols,
-                allowed_origins: [],
+                allowed_origins: ws_allowed_origins_from_config(c),
             }
             let ws_req: vein.ws.UpgradeRequest = vein.ws.UpgradeRequest {
                 method: "GET",
@@ -310,6 +310,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
                 headers: snapshot_request_headers(c.req),
             }
             let hs_res: Result<vein.ws.HandshakeResult, vein.ws.HandshakeError> = vein.ws.validate_upgrade(ws_req, hs_cfg)
+            let reject_status: u16 = if hs_res is .Err(.BadOrigin) { 403u16 } else { 400u16 }
             let head_opt: Option<http.ResponseHead> = match hs_res {
                 .Ok(result) => ws_handshake_head(result),
                 .Err(_) => Option.None,
@@ -334,7 +335,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
                     return http.Outcome.Upgrade { head, flight: http.FlightId.new(conn_key) }
                 },
                 .None => {
-                    c.string(400u16, "invalid websocket handshake")
+                    c.string(reject_status, "invalid websocket handshake")
                 },
             }
         }
@@ -1266,6 +1267,7 @@ priv fn run_exchange_app(move e: Engine, addr: str, on_tick: |u64| -> http.TickA
         fail Error.SentinelFailed { name: s_name, message: s_msg }
     }
     let options: http.ServeOptions = serve_options(e, bind_any)
+    e.seed_entropy()
     let pipe_cfg: http.PipeConfig = match e.pipe_config {
         .Some(c) => c,
         .None => default_proxy_pipe_config(),
@@ -1304,6 +1306,7 @@ priv fn run_exchange_app_signals(move e: Engine, addr: str, on_tick: |u64| -> ht
         fail Error.SentinelFailed { name: s_name, message: s_msg }
     }
     let options: http.ServeOptions = serve_options(e, bind_any)
+    e.seed_entropy()
     let pipe_cfg: http.PipeConfig = match e.pipe_config {
         .Some(c) => c,
         .None => default_proxy_pipe_config(),

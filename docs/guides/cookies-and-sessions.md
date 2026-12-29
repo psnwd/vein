@@ -34,12 +34,17 @@ is the free function. Rotate by putting the new secret first and keeping old sec
 existing cookies age out.
 
 **Encrypted (private) cookies** use ChaCha20-Poly1305 with a BLAKE3-derived key:
-`c.set_cookie_private(name, value, secret, max_age_secs, secure)` generates a unique per-engine
-nonce (counter + request clock sample) and writes hex `nonce || ciphertext || tag`;
+`c.set_cookie_private(name, value, secret, max_age_secs, secure)` generates a 12-byte nonce
+from the engine generator (`Context.random_bytes`, seeded by `Engine.seed_entropy`; the unseeded
+fallback still mixes the store counter and request clock sample) and writes hex
+`nonce || ciphertext || tag`;
 `c.cookie_private(name, secret)` decrypts or returns `None` on tamper/wrong key. Ring versions:
 `c.set_cookie_private_ring`, `c.cookie_private_ring`; raw helpers: `vein.seal_cookie_value(value,
 secret, nonce12)`, `vein.open_cookie_value(sealed, secret)`. (TLS/crypto are pre-alpha and
-unaudited; callers needing CSPRNG nonces can pass one to `seal_cookie_value` directly.)
+unaudited; callers needing their own nonce can pass one to `seal_cookie_value` directly.)
+Signed and private cookie `Max-Age` is enforced by the browser only: a captured cookie remains
+valid server-side until the app rejects it (for example with an embedded timestamp) or uses
+server-side sessions.
 
 **Flash messages** are one-shot notices carried in a cookie across a redirect. Install
 `e.flash()` middleware, queue a message with `c.flash(kind, message)` or
@@ -50,8 +55,12 @@ written with `Path=/`, HttpOnly and SameSite=Lax.
 
 **Sessions** are built in: `e.sessions(opts)` installs middleware (group-scoped like any other
 middleware and snapshotted into routes registered after it). A session is a small string map
-stored in the engine's shared store under an opaque 32-hex id carried in a cookie; with a
-`secret` the cookie is signed, and tampered / expired / foreign cookies are ignored.
+stored in the engine's shared store under an opaque 32-hex id carried in a cookie; ids come
+from `Context.random_bytes` mixed with the cookie secret, so call `Engine.seed_entropy` in
+`main` (the `run_exchange*`, `run_tls*` and `run_unix*` serving paths seed automatically) for
+CSPRNG-backed ids. With a `secret` the cookie is signed, and tampered / expired / foreign
+cookies are ignored. The session table is capped at `vein.SESS_MAX_RECORDS` (4096) records and
+evicts the least recently used record when full.
 
 ```blood
 e.sessions(vein.SessionOptions {
@@ -75,6 +84,10 @@ fn logout(mut c: vein.Context) {
     c.session_destroy()                // deletes the data and sends Max-Age=0
 }
 ```
+
+`session_destroy()` marks the session gone immediately: `session_get` returns `None` after it,
+and a later `session_set` in the same request starts a new id with an empty record (the old
+record is deleted and the old cookie is dead).
 
 Handler API: `session_get(key)`, `session_set(key, value)`, `session_remove(key)`,
 `session_clear()`, `session_regenerate()`, `session_destroy()`, `session_id()`,

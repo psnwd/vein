@@ -153,7 +153,9 @@ config, terminal)`, `log_timestamp_utc(ns)`, `structured_logger`, `structured_lo
 `session`, `route`, `header:<Name>`), `csrf`, `csrf_with`, `set_trusted_proxies`, `request_id`,
 `secure_headers`, `secure_headers_with` (`SecurityPolicy`; CSP `{nonce}`), `allowed_hosts`,
 `maintenance`, `maintenance_with`, `etag`, `etag_with`, `last_modified`, `cache_control`,
-`cache_policy` (`CachePolicy`), `response_cache`, `flash`, `metrics`, `tracing`. A custom
+`cache_policy` (`CachePolicy`), `response_cache` (bounded at
+`vein.RESPONSE_CACHE_MAX_ENTRIES`; Cookie, Authorization and `vein.CACHE_BYPASS_KEY` requests
+bypass, including `api_keys`), `flash`, `metrics`, `tracing`. A custom
 middleware is `fn(mut c: vein.Context)` that calls `c.next()`. `vein.chosen_encoding(accept)`,
 `vein.encoding_quality(accept, coding)`, `vein.cache_control_header(policy)`,
 `vein.parse_http_date_ns(text)`, `vein.host_without_port(host)` and
@@ -165,7 +167,10 @@ Cookie attributes live in `vein.Cookie` / `Context.set_cookie_with`. Signed cook
 `set_cookie_signed` / `cookie_signed`; private (encrypted) cookies use `set_cookie_private` /
 `cookie_private`; key rotation uses the `_ring` variants. Sessions: `e.sessions(...)`,
 `c.session_get`, `c.session_set`, `c.session_remove`, `c.session_clear`, `c.session_regenerate`,
-`c.session_destroy`, `c.session_active`, `c.session_is_new`. Flash messages: `e.flash()`,
+`c.session_destroy`, `c.session_active`, `c.session_is_new`. Session ids use
+`Context.random_bytes` + the cookie secret (call `e.seed_entropy()` in `main`); `session_destroy()`
+followed by `session_set()` starts a fresh id/record; the table is capped at
+`vein.SESS_MAX_RECORDS` (4096). Flash messages: `e.flash()`,
 `c.flash`, `c.flash_redirect`, `c.take_flash`, `c.has_flash`, `vein.FlashMessage`.
 Uploads: `c.save_temp_upload(file, dir)` returns `vein.TempFile { path, filename, size }` and
 deletes it after the response; `c.keep_temp_file(path)` keeps it. `UploadConfig` also has
@@ -270,7 +275,8 @@ Shutdown: `e.shutdown_handle()`, `Shutdown.request(h)`, `Shutdown.is_requested(h
 - SSE: `e.sse(path, h)`, `c.sse_topic("room/x")`, `c.sse_heartbeat(ms)`,
   `c.sse_queue_limit(bytes)`, `vein.publish(topic, event, data)`, `c.publish_event(...)`.
 - WebSocket: `e.websocket(path, h)`, `e.websocket_protocol(path, protocol, h)`,
-  `e.set_websocket_max_message(bytes)`. `WsConn`: `kind()`, `text()`, `data()`, `param`,
+  `e.set_websocket_max_message(bytes)`, `e.set_websocket_allowed_origins([...])` (same-origin
+  default; `["*"]` allows any origin). `WsConn`: `kind()`, `text()`, `data()`, `param`,
   `query`, `header`, `key`, `send_text`, `send_binary`, `ping`, `close`, `close_code`,
   `close_reason`, `subscribe`, `broadcast`, `store_get`, `store_set`.
 - Proxy: `c.proxy(upstream, ...)`, `c.proxy_with(...)`, `e.set_pipe_config(...)`.

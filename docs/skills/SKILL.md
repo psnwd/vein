@@ -55,7 +55,8 @@ the working knowledge needed to write or change Vein code without reading every 
   `vein.ValidatedForm<F>` combine mapped form binding with `Validate` rules.
 - Responses and caching: `c.cache_control(value)`, `e.cache_policy(CachePolicy { ... })`,
   `e.etag()` / `e.etag_with(weak)`, `e.last_modified()` with `c.set_last_modified(...)`,
-  `c.enforce_if_match(etag)`, `e.response_cache(ttl_secs)`, `c.csp_nonce()` for CSP `{nonce}`
+  `c.enforce_if_match(etag)`, `e.response_cache(ttl_secs)` (bounded; Cookie, Authorization and
+  `vein.CACHE_BYPASS_KEY` requests bypass, including `api_keys`), `c.csp_nonce()` for CSP `{nonce}`
   values, typed config readers `c.config_u64/i64/f64/bool`, and `e.rate_limit_fixed` /
   `e.rate_limit_sliding` window limiters. Templates support filters (`trim`, `upper`, `lower`,
   `default`, `join`, `length`, `reverse`, `date`), custom `e.template_filter` functions,
@@ -71,7 +72,8 @@ the working knowledge needed to write or change Vein code without reading every 
 - Reliability: `RetryPolicy` exponential backoff and shared `CircuitBreaker` handles; shareable
   fixed-window limits via `RateLimitBackend` + `Engine.rate_limit_shared`, or atomic external
   stores via `RateLimitStore.check_and_increment` + `rate_limit_store_check`; WebSocket
-  namespace helpers `Hub.*_ns`.
+  namespace helpers `Hub.*_ns` and origin policy via `Engine.set_websocket_allowed_origins`
+  (same-origin default; `["*"]` allows any browser origin).
 - Contract checks are directional for requests vs responses and understand `$ref`, `oneOf`/
   `anyOf`/`allOf`, and `readOnly`/`writeOnly`; `Engine.openapi()` downgrades nullable schemas for
   OpenAPI 3.0.3 (prefer `Engine.openapi_31()` for full JSON Schema 2020-12).

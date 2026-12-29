@@ -13,6 +13,13 @@ version heading before tagging a release.
 
 ### Added
 
+- **WebSocket origin protection**: Engine WebSocket handshakes now enforce same-origin by
+  default against the request `Host`, accept non-browser clients without `Origin`, and can be
+  configured with `Engine.set_websocket_allowed_origins([...])` (route-config scoped; `["*"]`
+  allows any browser origin). Rejected origins answer `403`.
+- **Resource bounds**: session records are capped at `vein.SESS_MAX_RECORDS` (4096) with
+  least-recently-used eviction, and the shared response cache is capped at
+  `vein.RESPONSE_CACHE_MAX_ENTRIES` (1024) with one-entry eviction.
 - **Contract compatibility hardening**: `Engine.check_contract` now treats request and response
   schemas directionally and compares `$ref`, `oneOf`/`anyOf`/`allOf`, nullable/composite
   keywords, and `readOnly`/`writeOnly` properties.
@@ -28,6 +35,23 @@ version heading before tagging a release.
 
 ### Fixed
 
+- **Session hardening**: session ids now come from `Context.random_bytes` mixed with the optional
+  cookie secret (seeded through `Engine.seed_entropy`, and seeded automatically by the
+  `run_exchange*`/`run_tls*`/`run_unix*` serving paths); `session_destroy()` followed by
+  `session_set()` in the same request starts a fresh id and empty record instead of keeping the
+  old id/data; persisted records whose timestamps are ahead of the monotonic clock expire instead
+  of surviving forever; the session table is bounded and evicts the least recently used record.
+- **Response cache auth isolation**: `api_keys` / `api_keys_header` mark requests with
+  `vein.CACHE_BYPASS_KEY` so authenticated responses are never stored or replayed across keys;
+  the cache is bounded and evicts one entry at capacity.
+- **Private cookie nonces** now use the engine randomness generator (`Context.random_bytes`)
+  instead of counter/clock hashing alone.
+- **WebSocket handshakes** apply route-scoped allowed origins (same-origin default) and reject
+  bad origins with `403`; `HandshakeConfig.allowed_origins` now defaults to same-origin when
+  empty.
+- **Entropy across store loads**: loading a persisted store snapshot preserves entropy seeded on
+  the engine before startup instead of replacing it with the older snapshot seed.
+- Basic HTTP auth token comparison now uses constant-time equality.
 - Rate-limit bucket tables now evict the oldest bucket at capacity instead of clearing every
   active quota.
 - CSRF token generation now mixes `Context.random_bytes` plus the optional secret and counters.

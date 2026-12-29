@@ -29,7 +29,13 @@ pub fn require_basic_auth(mut c: Context) {
     }
     let ok: bool = if expected.len() > 0u64 {
         let auth: str = c.get_header("Authorization")
-        auth.starts_with("Basic ") && auth[6u64..].trim() == expected
+        if auth.starts_with("Basic ") {
+            let got: Vec<u8> = std.bytes.of_str(auth[6u64..].trim())
+            let want: Vec<u8> = std.bytes.of_str(expected)
+            std.crypto.ct_eq(got.view_of(), want.view_of())
+        } else {
+            false
+        }
     } else {
         false
     }

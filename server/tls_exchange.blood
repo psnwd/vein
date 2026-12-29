@@ -716,6 +716,7 @@ priv fn run_exchange_tls_loop(
         fail Error.SentinelFailed { name: s_name, message: s_msg }
     }
     let options: http.ServeOptions = serve_options(e, bind_any)
+    e.seed_entropy()
     let pipe_cfg: http.PipeConfig = match e.pipe_config {
         .Some(c) => c,
         .None => default_proxy_pipe_config(),

@@ -490,3 +490,131 @@ pub fn pr_template_loop(mut c: vein.Context) {
     let d = vein.TemplateData.new()
     c.render_template(200u16, "loop", d)
 }
+
+// ---------------------------------------------------------------------------
+// Security hardening: cache auth isolation, WebSocket origin binding, seeded
+// entropy across store restores
+// ---------------------------------------------------------------------------
+
+pub fn pr_api_echo(mut c: vein.Context) {
+    let key: str = c.get("api_key") ?? "none"
+    c.string(200u16, key)
+}
+
+test "production: API-key responses never enter or hit the shared response cache" {
+    // Cache registered before auth (the dangerous order): unauthenticated requests must not
+    // receive a cached authenticated reply.
+    let e1 = vein.new()
+    e1.response_cache(60u64)
+    e1.api_keys(["key-one", "key-two"])
+    e1.get("/rc", pr_api_echo)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e1) } {
+        assert vein.get("/rc").status == 401u16
+        let a = vein.request("GET", "/rc", headers: "X-API-Key: key-one")
+        assert a.status == 200u16 && a.text() == "key-one"
+        assert a.header("X-Cache") == .Some("BYPASS")
+        let anon = vein.get("/rc")
+        assert anon.status == 401u16
+        let b = vein.request("GET", "/rc", headers: "X-API-Key: key-two")
+        assert b.status == 200u16 && b.text() == "key-two"
+    }
+
+    // Cache registered after auth: different keys must not share a cached response.
+    let e2 = vein.new()
+    e2.api_keys_header("X-Tenant-Key", ["tenant-a", "tenant-b"])
+    e2.response_cache(60u64)
+    e2.get("/rc", pr_api_echo)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e2) } {
+        let a = vein.request("GET", "/rc", headers: "X-Tenant-Key: tenant-a")
+        assert a.status == 200u16 && a.text() == "tenant-a"
+        assert a.header("X-Cache") == .Some("BYPASS")
+        let b = vein.request("GET", "/rc", headers: "X-Tenant-Key: tenant-b")
+        assert b.status == 200u16 && b.text() == "tenant-b"
+        assert vein.get("/rc").status == 401u16
+    }
+}
+
+test "production: websocket handshake enforces same-origin by default and explicit lists" {
+    assert vein.ws.origin_matches_host("https://app.example.com", "app.example.com")
+    assert vein.ws.origin_matches_host("https://app.example.com:443", "app.example.com")
+    assert vein.ws.origin_matches_host("http://app.example.com:80", "app.example.com")
+    assert vein.ws.origin_matches_host("https://[::1]:8443", "[::1]:8443")
+    assert !vein.ws.origin_matches_host("https://app.example.com.evil.test", "app.example.com")
+    assert !vein.ws.origin_matches_host("https://user@app.example.com", "app.example.com")
+    assert !vein.ws.origin_matches_host("null", "app.example.com")
+    assert !vein.ws.origin_matches_host("javascript:alert(1)", "app.example.com")
+    assert !vein.ws.origin_matches_host("https://app.example.com:8443", "app.example.com")
+
+    let evil: vein.ws.UpgradeRequest = vein.ws.UpgradeRequest {
+        method: "GET",
+        target: "/ws",
+        version: "HTTP/1.1",
+        headers: [
+            ("Host", "app.example.com"),
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("Sec-WebSocket-Version", "13"),
+            ("Origin", "https://evil.test"),
+        ],
+    }
+    assert vein.ws.validate_upgrade(evil, vein.ws.HandshakeConfig {}) is .Err(.BadOrigin)
+    let allow_any: vein.ws.HandshakeConfig = vein.ws.HandshakeConfig { allowed_origins: ["*"] }
+    assert vein.ws.validate_upgrade(evil, allow_any) is .Ok(_)
+    let explicit: vein.ws.HandshakeConfig = vein.ws.HandshakeConfig { allowed_origins: ["https://evil.test"] }
+    assert vein.ws.validate_upgrade(evil, explicit) is .Ok(_)
+
+    let same: vein.ws.UpgradeRequest = vein.ws.UpgradeRequest {
+        method: "GET",
+        target: "/ws",
+        version: "HTTP/1.1",
+        headers: [
+            ("Host", "app.example.com"),
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("Sec-WebSocket-Version", "13"),
+            ("Origin", "https://app.example.com"),
+        ],
+    }
+    assert vein.ws.validate_upgrade(same, vein.ws.HandshakeConfig {}) is .Ok(_)
+}
+
+test "production: loading a store snapshot preserves freshly seeded entropy" {
+    let e = vein.new()
+    e.set_entropy_seed("fresh-seed")
+    e.set_store_file("/entropy-state.json")
+    let expected: str = vein.hex_encode(std.hash.blake3("vein-entropy-seed|fresh-seed"))
+    provide { std.sys.MemFs() } {
+        let _ = std.sys.Fs.make_dir_all("/") ?? ()
+        let _ = std.sys.write_text("/entropy-state.json", "{\"entries\":[{\"key\":\"v.entropy\",\"value\":\"stale\"},{\"key\":\"app\",\"value\":\"1\"}]}") ?? ()
+        vein.store_load_from_file(e)
+        let snap: str = vein.Engine.store_snapshot_json(e)
+        assert snap.contains("\"value\":\"$expected\"")
+        assert snap.contains("\"key\":\"app\"")
+    }
+    vein.close(move e)
+}
+
+pub fn pr_cache_item(mut c: vein.Context) {
+    c.string(200u16, "item:${c.param("id")}")
+}
+
+test "production: response cache stays bounded under high-cardinality URLs" {
+    let e = vein.new()
+    e.response_cache(3600u64)
+    e.get("/rc/:id", pr_cache_item)
+    let app = vein.Engine.share(e)
+    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move app) } {
+        for i in 0..(vein.RESPONSE_CACHE_MAX_ENTRIES + 20u64) {
+            let r = vein.get("/rc/$i")
+            assert r.status == 200u16
+            assert r.text() == "item:$i"
+        }
+        let hit = vein.get("/rc/0")
+        assert hit.status == 200u16
+        assert hit.text() == "item:0"
+    }
+    assert vein.Engine.store_count(e) <= vein.RESPONSE_CACHE_MAX_ENTRIES
+    vein.close(move e)
+}
