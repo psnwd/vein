@@ -11,6 +11,8 @@ version heading before tagging a release.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-30
+
 ### Added
 
 - **Blood 0.0.27 support**: toolchain, CI setup and lockfiles updated to Blood `0.0.27`
