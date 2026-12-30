@@ -48,14 +48,17 @@ Things worth knowing before you write code:
   converters and nested structs. `@derive(vein.Validate)` adds validation rules.
 - Engine state is JSON. Use `c.store_set` / `c.store_get` for the shared store,
   `e.manage` / `c.managed` for typed values, and `c.set` / `c.get` for per-request keys.
-- There is no `async`/`await` in Blood 0.0.27, and stored handlers cannot declare `needs`. Keep
+- There is no `async`/`await` in Blood 0.0.28, and stored handlers cannot declare `needs`. Keep
   handlers synchronous and in-memory. Work that needs host services belongs in `main`, a
   middleware layer configured at startup, a tick hook, or a `fork` task in `main`.
 - Serving entry points (`run_exchange*`, `run_tls*`, `run_unix*`, `run_h2*`, threaded runners)
-  need a `tls.Tls` layer: provide `tls.Unaudited` (unaudited pure-Blood TLS) or `tls.Disabled`
-  for plaintext-only services in `main`/test scope. TLS server arguments are `tls.Server` handles
-  created with `tls.Tls.open_server(tls.ServerConfig { ... })`. The JWT middleware uses the
-  pure-Blood `crypto.Unaudited` layer internally because handler values cannot carry `needs`.
+  need a `tls.Tls` layer: provide `tls.Unaudited` (unaudited pure-Blood TLS),
+  `tls.awslc.Live` with `tls.awslc.Sys` (native AWS-LC backend, Blood 0.0.28), or
+  `tls.Disabled` for plaintext-only services in `main`/test scope. TLS server arguments are
+  `tls.Server` handles created with `tls.Tls.open_server(tls.ServerConfig { ... })`. The JWT
+  middleware uses the pure-Blood `crypto.Unaudited` layer internally because handler values
+  cannot carry `needs`; application code can provide `crypto.awslc.Live` with `crypto.awslc.Sys`
+  for native crypto.
 - Serving ends gracefully on `c.request_shutdown()`, a `Shutdown` handle, a tick hook returning
   `http.TickAction.Stop`, or SIGINT/SIGTERM with `run_on_signals`.
 

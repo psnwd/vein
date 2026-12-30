@@ -11,6 +11,13 @@ version heading before tagging a release.
 
 ## [Unreleased]
 
+### Added
+
+- **Blood 0.0.28 support**: toolchain, CI setup and lockfiles updated to Blood `0.0.28`.
+  Documentation notes the new cross-platform `tls.awslc` / `crypto.awslc` native backends
+  alongside `tls.Unaudited` / `crypto.Unaudited`; OTLP exports inherit Blood's default
+  `OTel-OTLP-Exporter-blood/0.0.28` `User-Agent`.
+
 ## [0.2.3] - 2026-12-30
 
 ### Added
