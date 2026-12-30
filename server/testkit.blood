@@ -144,7 +144,7 @@ pub fn live_serve<T>(build: fn() -> Engine, body: |LiveServer| -> T) -> Option<T
 /// for chunked, SSE and WebSocket routes. Needs `std.tasks.Tasks` and an `http.SseHub` (for
 /// example `http.SseHub.MemoryWithKey(...)`).
 @inline
-pub fn live_serve_exchange<T>(build: fn() -> Engine, body: |LiveServer| -> T) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+pub fn live_serve_exchange<T>(build: fn() -> Engine, body: |LiveServer| -> T) -> Option<T> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
     let port_opt: Option<u16> = live_ephemeral_port()
     let .Some(port) = port_opt else { return .None }
     let port_text: str = ""
@@ -179,7 +179,7 @@ pub fn live_serve_exchange<T>(build: fn() -> Engine, body: |LiveServer| -> T) ->
 /// `meta.route_id` (see `Engine.worker_routes`) and `std.tasks.Tasks` with enough carriers for the
 /// worker pool; normal routes keep running on the reactor.
 @inline
-pub fn live_serve_exchange_workers<T>(build: fn() -> Engine, body: |LiveServer| -> T) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } {
+pub fn live_serve_exchange_workers<T>(build: fn() -> Engine, body: |LiveServer| -> T) -> Option<T> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } {
     let port_opt: Option<u16> = live_ephemeral_port()
     let .Some(port) = port_opt else { return .None }
     let port_text: str = ""
@@ -212,7 +212,7 @@ pub fn live_serve_exchange_workers<T>(build: fn() -> Engine, body: |LiveServer| 
 /// for an HTTP/2 client such as `http.H2Socket.connect`. The server task is cancelled when
 /// `body` returns and joined at scope exit.
 @inline
-pub fn live_serve_h2<T>(build: fn() -> Engine, body: |LiveServer| -> T) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.tasks.Tasks } {
+pub fn live_serve_h2<T>(build: fn() -> Engine, body: |LiveServer| -> T) -> Option<T> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.tasks.Tasks } {
     let port_opt: Option<u16> = live_ephemeral_port()
     let .Some(port) = port_opt else { return .None }
     let port_text: str = ""
@@ -241,7 +241,7 @@ pub fn live_serve_h2<T>(build: fn() -> Engine, body: |LiveServer| -> T) -> Optio
 /// server task (`build_tls` returns `None` when certificates cannot be constructed). Cancels the
 /// server task when `body` returns and joins it at scope exit.
 @inline
-pub fn live_serve_h2_tls<T>(build: fn() -> Engine, build_tls: fn() -> Option<tls.TlsServer>, body: |LiveServer| -> T) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.tasks.Tasks } {
+pub fn live_serve_h2_tls<T>(build: fn() -> Engine, build_tls: () -> Option<tls.Server>, body: |LiveServer| -> T) -> Option<T> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.tasks.Tasks } {
     let port_opt: Option<u16> = live_ephemeral_port()
     let .Some(port) = port_opt else { return .None }
     let port_text: str = ""
@@ -276,7 +276,7 @@ pub fn live_serve_h2_tls<T>(build: fn() -> Engine, build_tls: fn() -> Option<tls
 /// Supports HTTP, SSE and WebSocket upgrades over TLS. Cancels the server task when `body` returns
 /// and joins it at scope exit.
 @inline
-pub fn live_serve_exchange_tls<T>(build: fn() -> Engine, build_tls: fn() -> Option<tls.TlsServer>, body: |LiveServer| -> T) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+pub fn live_serve_exchange_tls<T>(build: fn() -> Engine, build_tls: () -> Option<tls.Server>, body: |LiveServer| -> T) -> Option<T> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
     let port_opt: Option<u16> = live_ephemeral_port()
     let .Some(port) = port_opt else { return .None }
     let port_text: str = ""
@@ -1031,7 +1031,7 @@ pub fn sse_close(move c: SseClient) needs { std.sys.Net, std.sys.Poll } {
 /// `ws://` and private loopback addresses are allowed for tests.
 ///
 /// A rejected upgrade comes back as `Err(http.WsConnError.Protocol(http.WsError.BadUpgrade { status, .. }))`.
-pub fn ws_dial(srv: LiveServer, target: str, protocol: Option<str> = Option.None, headers: Vec<(str, str)> = []) -> Result<http.WsConn, http.WsConnError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub fn ws_dial(srv: LiveServer, target: str, protocol: Option<str> = Option.None, headers: Vec<(str, str)> = []) -> Result<http.WsConn, http.WsConnError> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let url: str = srv.ws_url(target)
     provide { http.LiteralLookup } {
         let cfg: http.WsDialConfig = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
@@ -1046,7 +1046,7 @@ priv fn live_ws_deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
 
 /// Waits up to `timeout_ms` for the next WebSocket event (`Opened`, `Message`, `Ping`, `Pong`,
 /// `Closed`); returns `None` on timeout, EOF or protocol error.
-pub fn ws_next(mut ws: http.WsConn, timeout_ms: u64) -> Option<http.WsEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn ws_next(mut ws: http.WsConn, timeout_ms: u64) -> Option<http.WsEvent> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let deadline: u64 = live_ws_deadline(timeout_ms)
     let res: Result<Option<http.WsEvent>, http.WsConnError> = try ws.next_event(deadline)
     match res {
@@ -1056,7 +1056,7 @@ pub fn ws_next(mut ws: http.WsConn, timeout_ms: u64) -> Option<http.WsEvent> nee
 }
 
 /// Waits up to `timeout_ms` for the next text message, skipping control and binary traffic.
-pub fn ws_recv_text(mut ws: http.WsConn, timeout_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn ws_recv_text(mut ws: http.WsConn, timeout_ms: u64) -> Option<str> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let deadline: u64 = live_ws_deadline(timeout_ms)
     loop {
         let res: Result<Option<http.WsEvent>, http.WsConnError> = try ws.next_event(deadline)
@@ -1075,7 +1075,7 @@ pub fn ws_recv_text(mut ws: http.WsConn, timeout_ms: u64) -> Option<str> needs {
 }
 
 /// Waits up to `timeout_ms` for the next binary message, skipping control and text traffic.
-pub fn ws_recv_binary(mut ws: http.WsConn, timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn ws_recv_binary(mut ws: http.WsConn, timeout_ms: u64) -> Option<Vec<u8>> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let deadline: u64 = live_ws_deadline(timeout_ms)
     loop {
         let res: Result<Option<http.WsEvent>, http.WsConnError> = try ws.next_event(deadline)
@@ -1095,7 +1095,7 @@ pub fn ws_recv_binary(mut ws: http.WsConn, timeout_ms: u64) -> Option<Vec<u8>> n
 
 /// Waits up to `timeout_ms` for the connection to close and returns `(code, reason)`:
 /// `1005` when the peer's close frame carried no status, `1006` on an abnormal EOF.
-pub fn ws_recv_close(mut ws: http.WsConn, timeout_ms: u64) -> Option<(u16, str)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn ws_recv_close(mut ws: http.WsConn, timeout_ms: u64) -> Option<(u16, str)> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let deadline: u64 = live_ws_deadline(timeout_ms)
     loop {
         let res: Result<Option<http.WsEvent>, http.WsConnError> = try ws.next_event(deadline)
@@ -1117,7 +1117,7 @@ pub fn ws_recv_close(mut ws: http.WsConn, timeout_ms: u64) -> Option<(u16, str)>
 }
 
 /// Sends one masked text message; `false` when the connection is no longer open.
-pub fn ws_send_text(mut ws: http.WsConn, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn ws_send_text(mut ws: http.WsConn, text: str) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let deadline: u64 = live_ws_deadline(2_000u64)
     match try ws.send_text(text, deadline) {
         .Ok(_) => true,
@@ -1126,7 +1126,7 @@ pub fn ws_send_text(mut ws: http.WsConn, text: str) -> bool needs { std.sys.Net,
 }
 
 /// Sends one masked binary message; `false` when the connection is no longer open.
-pub fn ws_send_binary(mut ws: http.WsConn, data: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn ws_send_binary(mut ws: http.WsConn, data: [u8]) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let deadline: u64 = live_ws_deadline(2_000u64)
     match try ws.send_binary(data, deadline) {
         .Ok(_) => true,
@@ -1135,7 +1135,7 @@ pub fn ws_send_binary(mut ws: http.WsConn, data: [u8]) -> bool needs { std.sys.N
 }
 
 /// Sends one masked ping control frame; `false` when the connection is no longer open.
-pub fn ws_send_ping(mut ws: http.WsConn, data: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn ws_send_ping(mut ws: http.WsConn, data: [u8]) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let deadline: u64 = live_ws_deadline(2_000u64)
     match try ws.send_ping(data, deadline) {
         .Ok(_) => true,
@@ -1145,7 +1145,7 @@ pub fn ws_send_ping(mut ws: http.WsConn, data: [u8]) -> bool needs { std.sys.Net
 
 /// Runs the closing handshake with `code`/`reason` (falling back to a normal `1000` close when
 /// the code/reason cannot be sent) and closes the socket.
-pub fn ws_close(move ws: http.WsConn, code: u16, reason: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn ws_close(move ws: http.WsConn, code: u16, reason: str) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let chosen: http.WsClose = match try http.WsClose.try_new(code, reason) {
         .Ok(c) => c,
         .Err(_) => http.WsClose.normal(),

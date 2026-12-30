@@ -860,3 +860,31 @@ test "static custom 404, listing filter and cache presets" {
     assert vein.static_cache_header(vein.StaticOptions { cache_policy_preset: "immutable", cache_control: "no-store" }) == "no-store"
     assert vein.static_cache_header(vein.StaticOptions { cache_policy_preset: "" }) == ""
 }
+
+test "static_dir_with enforces dotfile policy and allows explicit opt-in" {
+    let e = vein.new()
+    e.static_dir_with("/locked", "/site", vein.StaticOptions { precompressed: false, dynamic_compression: false })
+    e.static_dir_with("/wellknown", "/site", vein.StaticOptions {
+        dotfiles: .WellKnown,
+        precompressed: false,
+        dynamic_compression: false,
+    })
+    e.static_dir_with("/open", "/site", vein.StaticOptions {
+        dotfiles: .Allow,
+        precompressed: false,
+        dynamic_compression: false,
+    })
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Live, vein.VeinApp(move e) } {
+        std.sys.Fs.make_dir_all("/site/.well-known")?
+        std.sys.Fs.make_dir_all("/site/.secret")?
+        std.sys.write_text("/site/.well-known/probe.txt", "ok")?
+        std.sys.write_text("/site/.secret/hidden.txt", "hidden")?
+
+        assert vein.get("/locked/.well-known/probe.txt").status == 404u16
+        let wk = vein.get("/wellknown/.well-known/probe.txt")
+        assert wk.status == 200u16 && wk.text() == "ok"
+        assert vein.get("/wellknown/.secret/hidden.txt").status == 404u16
+        let open = vein.get("/open/.secret/hidden.txt")
+        assert open.status == 200u16 && open.text() == "hidden"
+    }
+}

@@ -110,7 +110,7 @@ priv fn cc_idem_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bool needs
 
 @timeout(ms: 20000)
 test "mt: idempotency claim runs a keyed handler once under parallel requests across eight shards" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
         let port_opt: Option<u16> = cc_ephemeral_port()
         let .Some(port) = port_opt else { assert false; return }
         let port_text: str = ""

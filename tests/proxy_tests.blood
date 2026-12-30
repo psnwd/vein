@@ -86,7 +86,7 @@ test "proxy: Context.proxy builds an upstream ClientRequest and answers Outcome.
     e.get("/bad", px_bad_header)
     e.get("/bad-body", px_bad_body_header)
     let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([5u8; 16])
-    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Net.Live, std.sys.Clock.Live, http.SseHub.None, VeinExchange(move e) } {
+    provide { tls.Unaudited, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Net.Live, std.sys.Clock.Live, http.SseHub.None, VeinExchange(move e) } {
         let router: http.Router = http.compile_exchange()?
         let raw: str = "GET /items/42?custom=0 HTTP/1.1\r\nHost: public.test\r\nX-Trace: t1\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n\r\n"
         let .Some(out) = px_call(raw, router, http.ConnId { slot: 1u32, gen: 1u32 }, 1u64) else { assert false; return }
@@ -161,7 +161,7 @@ test "proxy: buffered VeinApp layer answers 501 and pipe config accessors work" 
     let e2 = Engine.new()
     e2.set_config("px.target", "http://backend.test")
     e2.get("/items/:id", px_items)
-    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, VeinApp(move e2) } {
+    provide { tls.Unaudited, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, VeinApp(move e2) } {
         let r = vein.get("/items/5")
         assert r.status == 501u16
         assert r.text() == "proxying requires the Exchange layer (run_exchange)"
@@ -304,7 +304,7 @@ priv fn px_client_roundtrip(vein_port: u16) -> bool needs { std.sys.Net } {
 }
 
 test "proxy: live Exchange with PipeLane.Live splices an upstream response" {
-    provide {
+    provide { tls.Unaudited,
         std.sys.Net.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,
@@ -345,7 +345,7 @@ test "proxy: live Exchange with PipeLane.Live splices an upstream response" {
             let t_up = fork { px_upstream_once(up_raw) }
             let t_cli = fork { px_client_roundtrip(vein_port) }
             let srv_ok: bool = true
-            provide { VeinExchange(move e), http.WorkerLane.None, http.PipeLane.Live(pipe_cfg) } {
+            provide { tls.Unaudited, VeinExchange(move e), http.WorkerLane.None, http.PipeLane.Live(pipe_cfg) } {
                 match try http.compile_exchange() {
                     .Ok(router) => match try serve_exchange_poll(
                         router, v_l, options, stop,

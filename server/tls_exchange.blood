@@ -53,7 +53,7 @@ fn tx_close_raw(raw: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-fn proxy_tls_drop(move p: ProxyTls) needs { std.sys.Net } {
+fn proxy_tls_drop(move p: ProxyTls) needs { tls.Tls, std.sys.Net } {
     match move p {
         .Empty => (),
         .Handshake { hs } => tls.io.Handshake.close(move hs),
@@ -72,7 +72,7 @@ fn proxy_tls_wants_write(p: ProxyTls) -> bool {
     }
 }
 
-fn proxy_tls_read(move peer: ProxyTls, mut out: std.bytes.Bytes) -> (ProxyTls, bool) needs { std.sys.Net } {
+fn proxy_tls_read(move peer: ProxyTls, mut out: std.bytes.Bytes) -> (ProxyTls, bool) needs { tls.Tls, std.sys.Net } {
     match move peer {
         .Open { stream } => {
             let result: (ProxyTls, bool) = loop (cur: tls.io.Stream = stream) {
@@ -97,7 +97,7 @@ fn proxy_tls_read(move peer: ProxyTls, mut out: std.bytes.Bytes) -> (ProxyTls, b
     }
 }
 
-fn proxy_tls_write(move peer: ProxyTls, mut data: std.bytes.Bytes) -> (ProxyTls, bool) needs { std.sys.Net } {
+fn proxy_tls_write(move peer: ProxyTls, mut data: std.bytes.Bytes) -> (ProxyTls, bool) needs { tls.Tls, std.sys.Net } {
     match move peer {
         .Open { stream } => {
             let result: (ProxyTls, bool) = loop (cur: tls.io.Stream = stream) {
@@ -187,7 +187,7 @@ fn proxy_read_backend(mut meta: ProxyMeta) -> bool needs { std.sys.Net } {
 
 /// Drives one proxy connection turn. Returns `(peer, alive)`; when `alive` is false the peer has
 /// already been closed and the caller retires the slot/backend fd.
-priv fn proxy_step(move peer: ProxyTls, mut meta: ProxyMeta, readable: bool, writable: bool, failed: bool, now_ms: u64) -> (ProxyTls, bool) needs { std.sys.Net } {
+priv fn proxy_step(move peer: ProxyTls, mut meta: ProxyMeta, readable: bool, writable: bool, failed: bool, now_ms: u64) -> (ProxyTls, bool) needs { tls.Tls, std.sys.Net } {
     if failed {
         proxy_tls_drop(move peer)
         return (ProxyTls.Empty, false)
@@ -272,7 +272,7 @@ fn proxy_insert(
     mut free: Vec<u64>,
     move peer: ProxyTls,
     move m: ProxyMeta,
-) -> u64 needs { std.sys.Net } {
+) -> u64 needs { tls.Tls, std.sys.Net } {
     let popped: Option<u64> = match try free.pop() {
         .Ok(v) => Option.Some(v),
         .Err(_) => Option.None,
@@ -298,7 +298,7 @@ fn proxy_cleanup(
     mut peers: Vec<ProxyTls>,
     mut meta: Vec<Option<ProxyMeta>>,
     idx: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
     let peer: ProxyTls = std.mem.replace<ProxyTls>(mut peers[idx], ProxyTls.Empty)
     let meta_opt: Option<ProxyMeta> = std.mem.take(mut meta[idx])
     match meta_opt {
@@ -318,20 +318,20 @@ fn proxy_cleanup(
     proxy_tls_drop(move peer)
 }
 
-fn proxy_close_peer_stream(mut poller: std.sys.Poller, mut peers: Vec<ProxyTls>, mut meta: Vec<Option<ProxyMeta>>, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+fn proxy_close_peer_stream(mut poller: std.sys.Poller, mut peers: Vec<ProxyTls>, mut meta: Vec<Option<ProxyMeta>>, idx: u64) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
     proxy_cleanup(mut poller, mut peers, mut meta, idx)
 }
 
 fn proxy_accept(
     mut poller: std.sys.Poller,
     listener_raw: i32,
-    server: tls.TlsServer,
+    server: tls.Server,
     backend_port: u16,
     mut peers: Vec<ProxyTls>,
     mut meta: Vec<Option<ProxyMeta>>,
     mut free: Vec<u64>,
     now_ms: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random } {
     loop {
         let lfd: std.os.Fd = std.os.from_raw(listener_raw)
         let accept_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(lfd)
@@ -375,7 +375,18 @@ fn proxy_accept(
         let client_tok: u64 = id * 2u64
         let backend_tok: u64 = client_tok + 1u64
         let seed: [u8; 32] = tx_seed(id, now_ms)
-        let hs: tls.io.Handshake = tls.io.Handshake.server_manual(server, move client_fd, seed)
+        let hs_res: Result<tls.io.Handshake, tls.Error> = try {
+            Result.Ok(tls.io.Handshake.server_manual(server, move client_fd, seed)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        let hs: tls.io.Handshake = match hs_res {
+            .Ok(h) => h,
+            .Err(_) => {
+                tx_close_raw(backend_raw)
+                continue
+            },
+        }
         match try std.sys.Poll.register(mut poller, client_raw, std.sys.Token { raw: client_tok }, std.sys.Interest.of(.Readable)) {
             .Ok(_) => {},
             .Err(_) => {
@@ -413,27 +424,27 @@ fn proxy_accept(
     }
 }
 
-/// Releases the shared `tls.TlsServer` and closes its listening config on the last handle.
-fn tls_server_shared_release(move shared: std.sync.Shared<std.sync.Mutex<tls.TlsServer>>) {
-    std.sync.Shared.release_mutex_with<tls.TlsServer>(move shared, |move srv: tls.TlsServer| -> () {
-        tls.TlsServer.close(move srv)
+/// Releases the shared `tls.Server` and closes its listening config on the last handle.
+fn tls_server_shared_release(move shared: std.sync.Shared<std.sync.Mutex<tls.Server>>)  needs { tls.Tls } {
+    std.sync.Shared.release_mutex_with<tls.Server>(move shared, |move srv: tls.Server| -> () {
+        tls.Tls.close_server(move srv)
     })
 }
 
 /// Accepts ready clients on a shared TLS front listener and hands each to `proxy_step` via a
 /// slot table. Slot indices are recycled from `free` so long-lived servers do not grow one
 /// placeholder per connection ever accepted. Handshake creation briefly locks the shared
-/// `TlsServer`; the crypto handshake itself runs unlocked on this shard's poller.
+/// `tls.Server`; the crypto handshake itself runs unlocked on this shard's poller.
 fn proxy_accept_shared(
     mut poller: std.sys.Poller,
     listener_raw: i32,
-    server_shared: view std.sync.Shared<std.sync.Mutex<tls.TlsServer>>,
+    server_shared: view std.sync.Shared<std.sync.Mutex<tls.Server>>,
     backend_port: u16,
     mut peers: Vec<ProxyTls>,
     mut meta: Vec<Option<ProxyMeta>>,
     mut free: Vec<u64>,
     now_ms: u64,
-) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let accepted: u64 = 0u64
     loop {
         let lfd: std.os.Fd = std.os.from_raw(listener_raw)
@@ -478,9 +489,20 @@ fn proxy_accept_shared(
         let client_tok: u64 = id * 2u64
         let backend_tok: u64 = client_tok + 1u64
         let seed: [u8; 32] = tx_seed(id, now_ms)
-        let hs: tls.io.Handshake = std.sync.Shared.with_mutex<tls.TlsServer, tls.io.Handshake>(server_shared, |mut srv: tls.TlsServer| -> tls.io.Handshake {
-            tls.io.Handshake.server_manual(srv, move client_fd, seed)
+        let hs_res: Result<tls.io.Handshake, tls.Error> = std.sync.Shared.with_mutex<tls.Server, Result<tls.io.Handshake, tls.Error>>(server_shared, |mut srv: tls.Server| -> Result<tls.io.Handshake, tls.Error> {
+            try {
+                Result.Ok(tls.io.Handshake.server_manual(srv, move client_fd, seed)?)
+            } catch {
+                err => Result.Err(err)
+            }
         })
+        let hs: tls.io.Handshake = match hs_res {
+            .Ok(h) => h,
+            .Err(_) => {
+                tx_close_raw(backend_raw)
+                continue
+            },
+        }
         match try std.sys.Poll.register(mut poller, client_raw, std.sys.Token { raw: client_tok }, std.sys.Interest.of(.Readable)) {
             .Ok(_) => {},
             .Err(_) => {
@@ -532,7 +554,7 @@ fn tls_proxy_cleanup_all(
     mut poller: std.sys.Poller,
     mut peers: Vec<ProxyTls>,
     mut meta: Vec<Option<ProxyMeta>>,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
     let n_slots: u64 = peers.len_linear()
     for i in 0..n_slots {
         let old: ProxyTls = std.mem.replace<ProxyTls>(mut peers[i], ProxyTls.Empty)
@@ -562,10 +584,10 @@ fn tls_proxy_cleanup_all(
 priv fn tls_proxy_shard_serve(
     ext_raw: i32,
     backend_port: u16,
-    move server_shared: std.sync.Shared<std.sync.Mutex<tls.TlsServer>>,
+    move server_shared: std.sync.Shared<std.sync.Mutex<tls.Server>>,
     move stop: Shutdown,
     options: http.ServeOptions,
-) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     defer tls_server_shared_release(move server_shared)
     defer Shutdown.release(move stop)
     let poll_open: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
@@ -691,10 +713,10 @@ priv fn tls_proxy_shard_serve(
 priv fn run_exchange_tls_loop(
     move e: Engine,
     addr: str,
-    move server: tls.TlsServer,
+    move server: tls.Server,
     on_tick: |u64| -> http.TickAction,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
-    defer tls.TlsServer.close(move server)
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    defer tls.Tls.close_server(move server)
     let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
     let bind_any: bool = false
     let port: u16 = 0u16
@@ -968,40 +990,40 @@ priv fn run_exchange_tls_loop(
 /// in a non-blocking `tls.io` front proxy and forwarding plaintext to an internal loopback exchange
 /// server sharing the same engine. Stops when the task scope is cancelled or `Shutdown` is
 /// requested. `pkg/tls` is pre-alpha and unaudited.
-pub fn Engine.run_exchange_tls(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+pub fn Engine.run_exchange_tls(move e: Engine, addr: str, move server: tls.Server) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
     run_exchange_tls_loop(move e, addr, move server, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
 }
 
 /// Top-level form of `Engine.run_exchange_tls`.
-pub fn run_exchange_tls(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+pub fn run_exchange_tls(move e: Engine, addr: str, move server: tls.Server) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
     e.run_exchange_tls(addr, move server)?
 }
 /// Multi-threaded Exchange server over TLS 1.3. `threads` TLS front shards accept on one shared
 /// external listener and forward plaintext to `threads` internal Exchange shards sharing the
 /// same store, shutdown flag, telemetry, cron state and partitioned WebSocket Hub. `threads == 0`
 /// uses `std.tasks.Tasks.width()` (capped at 64). `pkg/tls` is pre-alpha and unaudited.
-pub fn run_exchange_tls_threads(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+pub fn run_exchange_tls_threads(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.Server) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
     provide { http.WorkerHandler.None } {
         run_exchange_tls_threads_core(build, addr, threads, move server, |_ms: u64, _jobs: JobQueue| -> http.TickAction { http.TickAction.Continue }, false, false)?
     }
 }
 
 /// `run_exchange_tls_threads` with a tick hook called once per due interval on the supervisor task.
-pub fn run_exchange_tls_threads_with(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.TlsServer, on_tick: |u64, JobQueue| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+pub fn run_exchange_tls_threads_with(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.Server, on_tick: |u64, JobQueue| -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
     provide { http.WorkerHandler.None } {
         run_exchange_tls_threads_core(build, addr, threads, move server, on_tick, false, false)?
     }
 }
 
 /// `run_exchange_tls_threads` that also watches SIGINT/SIGTERM and drains every shard on either.
-pub fn run_exchange_tls_threads_on_signals(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+pub fn run_exchange_tls_threads_on_signals(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.Server) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
     provide { http.WorkerHandler.None } {
         run_exchange_tls_threads_core(build, addr, threads, move server, |_ms: u64, _jobs: JobQueue| -> http.TickAction { http.TickAction.Continue }, true, false)?
     }
 }
 
 /// `run_exchange_tls_threads_on_signals` with a tick hook.
-pub fn run_exchange_tls_threads_on_signals_with(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.TlsServer, on_tick: |u64, JobQueue| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+pub fn run_exchange_tls_threads_on_signals_with(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.Server, on_tick: |u64, JobQueue| -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
     provide { http.WorkerHandler.None } {
         run_exchange_tls_threads_core(build, addr, threads, move server, on_tick, true, false)?
     }
@@ -1009,21 +1031,21 @@ pub fn run_exchange_tls_threads_on_signals_with(build: (mut Engine) -> (), addr:
 
 /// Multi-threaded TLS Exchange server with one bounded `http.WorkerPool` per internal exchange
 /// shard. The builder must call `Engine.set_worker_pool` with a valid config.
-pub fn run_exchange_tls_workers_threads(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+pub fn run_exchange_tls_workers_threads(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.Server) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
     run_exchange_tls_threads_core(build, addr, threads, move server, |_ms: u64, _jobs: JobQueue| -> http.TickAction { http.TickAction.Continue }, false, true)?
 }
 
 /// `run_exchange_tls_workers_threads` with a tick hook.
-pub fn run_exchange_tls_workers_threads_with(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.TlsServer, on_tick: |u64, JobQueue| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+pub fn run_exchange_tls_workers_threads_with(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.Server, on_tick: |u64, JobQueue| -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
     run_exchange_tls_threads_core(build, addr, threads, move server, on_tick, false, true)?
 }
 
 /// `run_exchange_tls_workers_threads` that also watches SIGINT/SIGTERM.
-pub fn run_exchange_tls_workers_threads_on_signals(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+pub fn run_exchange_tls_workers_threads_on_signals(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.Server) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
     run_exchange_tls_threads_core(build, addr, threads, move server, |_ms: u64, _jobs: JobQueue| -> http.TickAction { http.TickAction.Continue }, true, true)?
 }
 
 /// `run_exchange_tls_workers_threads_on_signals` with a tick hook.
-pub fn run_exchange_tls_workers_threads_on_signals_with(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.TlsServer, on_tick: |u64, JobQueue| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+pub fn run_exchange_tls_workers_threads_on_signals_with(build: (mut Engine) -> (), addr: str, threads: u64, move server: tls.Server, on_tick: |u64, JobQueue| -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
     run_exchange_tls_threads_core(build, addr, threads, move server, on_tick, true, true)?
 }

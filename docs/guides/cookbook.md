@@ -97,7 +97,8 @@ pub fn get_file(mut c: vein.Context) {
 
 ## Streaming, SSE and WebSockets
 
-Serve with `vein.run_exchange` (or `run_exchange_on_signals`) and provide `http.SseHub`:
+Serve with `vein.run_exchange` (or `run_exchange_on_signals`) and provide `http.SseHub` plus a
+`tls.Tls` layer (`tls.Unaudited` or `tls.Disabled`):
 
 - chunked text: `c.stream_begin(200u16, "text/plain")` then `c.stream_write(...)` /
   `c.stream_write_bytes(...)`;
@@ -145,7 +146,8 @@ within `drain_ms`, close SSE streams and send WebSocket sessions `1001 going awa
 ## HTTPS
 
 `Engine.run*` serves plain HTTP; `examples/tls/main.blood` wraps `VeinExchange` with `pkg/http`'s
-`BoundServer.run_tls` and a `pkg/tls` server identity loaded from PEM files (TLS 1.3 only;
+`BoundServer.run_tls` and a `tls.Server` handle created with `tls.Tls.open_server(ServerConfig)`
+while `tls.Unaudited` is provided, using a server identity loaded from PEM files (TLS 1.3 only;
 Blood's TLS stack is pre-alpha and unaudited). The example's header has the `openssl` commands
 for a local test CA + leaf certificate; WebSocket upgrades are not supported on that path.
 

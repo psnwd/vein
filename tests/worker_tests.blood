@@ -49,7 +49,7 @@ priv layer WkGateMem: WkGate {
 /// Application-provided worker handler. Route ids match `wk_register_all` (index in the engine
 /// route table): 0 `/fast` (reactor), 1 `/work/:id`, 2 `POST /work`, 3 `/block/:tag`,
 /// 4 `/fail`, 5 `/needs`, 6 `/items/:id<int>`, 7 `/shutdown` (reactor), 8 SSE, 9 WebSocket.
-priv layer WkHandler: http.WorkerHandler needs { WkGate, std.sys.Clock } {
+priv layer WkHandler: http.WorkerHandler needs { tls.Tls, WkGate, std.sys.Clock } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let rid: u32 = meta.route_id
         let resp: http.Response = if rid == 1u32 {
@@ -258,7 +258,7 @@ priv fn wk_read_one(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
 
 @timeout(ms: 10000)
 test "worker: worker routes run on worker threads, keep normal/SSE/WS routes on the reactor, shed 503 with Retry-After, enforce body cap and drain" {
-    provide {
+    provide { tls.Unaudited,
         std.sys.Host,
         std.tasks.PoolTasks,
         http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([17u8; 16]), http.SseHubConfig {}),
@@ -381,7 +381,7 @@ test "worker: worker routes run on worker threads, keep normal/SSE/WS routes on 
 
 @timeout(ms: 10000)
 test "worker: keep-alive connection serves consecutive worker requests" {
-    provide {
+    provide { tls.Unaudited,
         std.sys.Host,
         std.tasks.PoolTasks,
         http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([18u8; 16]), http.SseHubConfig {}),
@@ -414,7 +414,7 @@ test "worker: keep-alive connection serves consecutive worker requests" {
 
 @timeout(ms: 10000)
 test "worker: concurrent requests to the same worker route run on separate worker tasks" {
-    provide {
+    provide { tls.Unaudited,
         std.sys.Host,
         std.tasks.PoolTasks,
         http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([19u8; 16]), http.SseHubConfig {}),
@@ -450,7 +450,7 @@ test "worker: concurrent requests to the same worker route run on separate worke
 }
 
 test "worker: worker routes fall back to inline handlers on plain App and Exchange without a worker lane" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks } {
         let ok = vein.live_serve(wk_build_plain, |srv: vein.LiveServer| -> bool {
             let w = vein.live_get(srv, "/work/plain")
             assert w.is(200u16)
@@ -462,7 +462,7 @@ test "worker: worker routes fall back to inline handlers on plain App and Exchan
         })
         assert ok == .Some(true)
     }
-    provide {
+    provide { tls.Unaudited,
         std.sys.Host,
         std.tasks.PoolTasks,
         http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([20u8; 16]), http.SseHubConfig {}),
@@ -541,7 +541,7 @@ test "worker: route metadata, stable ids, pool config sharing and OpenAPI execut
 }
 
 test "worker: startup failure after pool creation returns RouteConflict and invalid worker config returns ServeFailed" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, WkGateMem, WkHandler } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, WkGateMem, WkHandler } {
         let e = vein.new()
         e.get("/dup", wk_fast)
         e.get("/dup", wk_inline)

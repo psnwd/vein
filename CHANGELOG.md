@@ -11,6 +11,23 @@ version heading before tagging a release.
 
 ## [Unreleased]
 
+### Added
+
+- **Blood 0.0.27 support**: toolchain, CI setup and lockfiles updated to Blood `0.0.27`
+  (`tls.Tls` / `crypto.Crypto` capability migration, explicit `tls.Server` handles, and the
+  new `http.FileOptions` / `http.DotfilePolicy` support). `StaticOptions.dotfiles` exposes the
+  static-file dotfile policy (`.Forbid` by default, `.WellKnown`, or `.Allow`).
+
+### Changed
+
+- `Engine.run_exchange*`, threaded/worker Exchange runners, `run_tls*`, `run_unix*`, `run_h2*`,
+  and the WebSocket test helpers now need `tls.Tls`; provide `tls.Unaudited` (or another
+  `tls.Tls` layer) at the entry point or test scope.
+- TLS server entry points and `WsTlsServer` now take a `tls.Server` handle created with
+  `tls.Tls.open_server(ServerConfig)` instead of `tls.TlsServer`.
+- The JWT bearer middleware uses the pure-Blood `crypto.Unaudited` layer internally because
+  plain `fn(mut Context)` handler values cannot carry `needs`.
+
 ## [0.2.2] - 2026-12-29
 
 ### Added

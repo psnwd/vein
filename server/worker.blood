@@ -201,26 +201,26 @@ priv fn worker_pool_cfg_valid(cfg: WorkerPoolConfig) -> bool {
 /// One pool belongs to this Exchange reactor. Configure it with `Engine.set_worker_pool`
 /// (`WorkerPoolConfig`). Without a worker lane, `Engine.run_exchange*` runs worker routes inline
 /// on the reactor through their registered fallback handlers.
-pub fn Engine.run_exchange_workers(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+pub fn Engine.run_exchange_workers(move e: Engine, addr: str) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
     run_exchange_workers_app(move e, addr, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
 }
 
 /// `Engine.run_exchange_workers` with a tick hook (see `Engine.run_exchange_with`).
-pub fn Engine.run_exchange_workers_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+pub fn Engine.run_exchange_workers_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
     run_exchange_workers_app(move e, addr, on_tick)?
 }
 
 /// `Engine.run_exchange_workers` that also watches `SIGINT` and `SIGTERM`.
-pub fn Engine.run_exchange_workers_on_signals(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+pub fn Engine.run_exchange_workers_on_signals(move e: Engine, addr: str) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
     run_exchange_workers_app_signals(move e, addr, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
 }
 
 /// `Engine.run_exchange_workers_on_signals` with a tick hook.
-pub fn Engine.run_exchange_workers_on_signals_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+pub fn Engine.run_exchange_workers_on_signals_with(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
     run_exchange_workers_app_signals(move e, addr, on_tick)?
 }
 
-priv fn run_exchange_workers_app(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+priv fn run_exchange_workers_app(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
     let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
     let bind_any: bool = false
     let port: u16 = 0u16
@@ -296,7 +296,7 @@ priv fn run_exchange_workers_app(move e: Engine, addr: str, on_tick: |u64| -> ht
     }
 }
 
-priv fn run_exchange_workers_app_signals(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
+priv fn run_exchange_workers_app_signals(move e: Engine, addr: str, on_tick: |u64| -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.WorkerHandler, std.tasks.Tasks } fails { Error } {
     let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
     let bind_any: bool = false
     let port: u16 = 0u16

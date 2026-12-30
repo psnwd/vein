@@ -266,8 +266,8 @@ test "production fixes: store snapshot file, autosave, snapshots and key iterati
     let e2 = vein.new()
     e2.set_store_file("/state.json")
     e2.get("/get", fx_get)
-    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live } {
-        provide { vein.VeinApp(move e1) } {
+    provide { tls.Unaudited, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live } {
+        provide { tls.Unaudited, vein.VeinApp(move e1) } {
             assert vein.get("/set").status == 200
             // not autosaved: the file appears when the layer stops (provider exits)
             assert !(std.sys.Fs.exists("/state.json") ?? false)
@@ -275,11 +275,11 @@ test "production fixes: store snapshot file, autosave, snapshots and key iterati
         assert std.sys.Fs.exists("/state.json") ?? false
         assert (std.sys.Fs.read_text("/state.json") ?? "").contains("fx.key")
         // restored by the next layer
-        provide { vein.VeinApp(move e2) } {
+        provide { tls.Unaudited, vein.VeinApp(move e2) } {
             assert vein.get("/get").text() == "stored"
         }
         // autosave writes after the mutating request, while the layer is still running
-        provide { vein.VeinApp(move e_auto) } {
+        provide { tls.Unaudited, vein.VeinApp(move e_auto) } {
             assert vein.get("/set").status == 200
             assert std.sys.Fs.exists("/auto.json") ?? false
             assert (std.sys.Fs.read_text("/auto.json") ?? "").contains("fx.key")
@@ -310,7 +310,7 @@ test "production fixes: store snapshot file, autosave, snapshots and key iterati
     e3.get("/put", fx_put_tmp)
     e3.get("/keys", fx_keys)
     e3.get("/clear", fx_clear_prefix)
-    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e3) } {
+    provide { tls.Unaudited, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e3) } {
         assert vein.get("/put").status == 200
         assert vein.get("/keys").text() == "count=3|tmp/a,tmp/b,keep"
         assert vein.get("/clear").status == 200
@@ -321,7 +321,7 @@ test "production fixes: store snapshot file, autosave, snapshots and key iterati
 test "production fixes: handler randomness is unique per call and accepts OS entropy" {
     let e = vein.new()
     e.get("/rand", fx_random)
-    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+    provide { tls.Unaudited, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
         let a = vein.get("/rand").text()
         let b = vein.get("/rand").text()
         assert a.len() > 34u64
@@ -330,12 +330,12 @@ test "production fixes: handler randomness is unique per call and accepts OS ent
         assert hex.len() == 32u64
     }
     let e2 = vein.new()
-    provide { std.sys.Random.Live } {
+    provide { tls.Unaudited, std.sys.Random.Live } {
         e2.seed_entropy()
     }
     e2.set_entropy_seed("extra-deterministic-seed")
     e2.get("/rand", fx_random)
-    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e2) } {
+    provide { tls.Unaudited, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e2) } {
         assert vein.get("/rand").text().len() > 34u64
     }
 }
@@ -345,7 +345,7 @@ test "production fixes: handler publish_event delivers SSE frames through the Ex
     e.sse("/events", fx_sse_news)
     e.get("/emit", fx_emit)
     e.get("/emit-other", fx_emit_other)
-    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([5u8; 16]), http.SseHubConfig {}), vein.VeinExchange(move e) } {
+    provide { tls.Unaudited, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Net.Live, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([5u8; 16]), http.SseHubConfig {}), vein.VeinExchange(move e) } {
         let router: http.Router = http.compile_exchange()?
         let raw: str = "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n"
         let req_opt: Option<http.Request> = route_raw_request(raw, router)
@@ -373,7 +373,7 @@ test "production fixes: handler publish_event delivers SSE frames through the Ex
 }
 
 test "production fixes: WebSocket subscribe + broadcast from handlers reaches subscribed sessions" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([5u8; 16]), http.SseHubConfig {}) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([5u8; 16]), http.SseHubConfig {}) } {
         let ok = vein.live_serve_exchange(fx_ws_build, |srv: vein.LiveServer| -> bool {
             let a_opt: Option<http.WsConn> = match vein.ws_dial(srv, "/ws/r1") { .Ok(c) => .Some(c), .Err(_) => .None }
             let .Some(ws_a) = a_opt else { assert false; return false }
@@ -410,7 +410,7 @@ test "production fixes: job queue enqueue from handlers, drain and retry from ow
     let e = vein.new()
     let jobs = e.job_queue()
     e.post("/jobs", fx_enqueue)
-    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+    provide { tls.Unaudited, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
         let r1 = vein.post_json("/jobs", r#"{"kind":"email","payload":"a@example.com"}"#)
         assert r1.status == 202
         assert r1.text().contains("\"id\":1")
@@ -454,7 +454,7 @@ test "production fixes: ETag, If-Match, idempotency and json_text helpers" {
     e.post("/idem", fx_idem)
     e.post("/idem-claim", fx_idem_claim)
     e.post("/idem-seed-old", fx_idem_seed_old)
-    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+    provide { tls.Unaudited, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
         let plain = vein.get("/doc")
         assert plain.status == 200
         assert plain.header("ETag") == .Some("\"d-1\"")
@@ -554,7 +554,7 @@ test "production fixes: body_limit nesting, catcher_json status, unauthorized ch
             up.post("/big", fx_hello)
         }
     }
-    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move eb) } {
+    provide { tls.Unaudited, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move eb) } {
         assert vein.request("POST", "/small", body: "0123456789").status == 200
         assert vein.request("POST", "/small", body: "0123456789012345").status == 413
         assert vein.request("POST", "/big", body: "0123456789012345").status == 200
@@ -566,7 +566,7 @@ test "production fixes: body_limit nesting, catcher_json status, unauthorized ch
     ec.catcher(404u16, fx_catcher)
     ec.catcher(405u16, fx_catcher)
     ec.get("/only-get", fx_hello)
-    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move ec) } {
+    provide { tls.Unaudited, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move ec) } {
         let nf = vein.get("/missing")
         assert nf.status == 404
         assert nf.text() == r#"{"error":"nope","status":404}"#
@@ -579,7 +579,7 @@ test "production fixes: body_limit nesting, catcher_json status, unauthorized ch
     let eu = vein.new()
     eu.get("/unauth", fx_unauth)
     eu.get("/unauth-custom", fx_unauth_custom)
-    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move eu) } {
+    provide { tls.Unaudited, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move eu) } {
         let a = vein.get("/unauth")
         assert a.status == 401
         assert a.header("WWW-Authenticate") == .Some("Bearer")
@@ -594,7 +594,7 @@ test "production fixes: body_limit nesting, catcher_json status, unauthorized ch
     et.template("fx_tmpl_ok", "<h1>{{ title }}</h1>")
     et.get("/conflict", fx_tmpl_conflict)
     et.get("/ok", fx_tmpl_ok)
-    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move et) } {
+    provide { tls.Unaudited, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move et) } {
         let bad = vein.get("/conflict")
         assert bad.status == 500
         assert bad.text().contains("conflicting template data")

@@ -88,7 +88,7 @@ priv fn ltk_build_buffered() -> vein.Engine {
 }
 
 test "live: buffered server answers HTTP requests on an ephemeral port" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks } {
         let ok = vein.live_serve(ltk_build_buffered, |srv: vein.LiveServer| -> bool {
             assert srv.port != 0u16
             assert srv.addr() == "127.0.0.1:${srv.port}"
@@ -135,7 +135,7 @@ priv fn ltk_build_exchange() -> vein.Engine {
 }
 
 test "live: exchange server streams chunks and SSE events over sockets" {
-    provide {
+    provide { tls.Unaudited,
         std.sys.Host,
         std.tasks.PoolTasks,
         http.SseHub.MemoryWithKey(ltk_sip_key(), http.SseHubConfig {}),
@@ -206,7 +206,7 @@ priv fn ltk_build_ws() -> vein.Engine {
 }
 
 test "live: WebSocket client runs a session through ws_dial and ws helpers" {
-    provide {
+    provide { tls.Unaudited,
         std.sys.Host,
         std.tasks.PoolTasks,
         http.SseHub.MemoryWithKey(ltk_sip_key(), http.SseHubConfig {}),

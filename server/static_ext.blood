@@ -27,6 +27,7 @@ priv fn static_file_options(o: StaticOptions) -> http.FileOptions {
         index: idx,
         cache_control: cache,
         symlinks: o.symlinks,
+        dotfiles: o.dotfiles,
         redirect_trailing_slash: o.redirect_trailing_slash,
         max_buffered_bytes: o.max_buffered_bytes,
         nosniff: o.nosniff,

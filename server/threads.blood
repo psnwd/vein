@@ -234,7 +234,7 @@ priv fn exchange_shard_run_plain(
     options: http.ServeOptions,
     pipe_cfg: http.PipeConfig,
     has_sse: bool,
-) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let seed: Engine = Engine.from_shared(move shared)
     build(mut seed)
     let stop: Shutdown = Engine.shutdown_handle(seed)
@@ -257,7 +257,7 @@ priv fn exchange_shard_run_workers(
     options: http.ServeOptions,
     pipe_cfg: http.PipeConfig,
     has_sse: bool,
-) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, http.WorkerHandler } {
+) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, http.WorkerHandler } {
     let seed: Engine = Engine.from_shared(move shared)
     build(mut seed)
     let wcfg: WorkerPoolConfig = seed.worker_pool_cfg
@@ -395,7 +395,7 @@ priv fn mt_serve_bound(
     cluster_port: u16,
     move cluster_peers: Vec<(u32, u16)>,
     heap_trim_ms: u64,
-) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } {
+) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } {
     let run_options: http.ServeOptions = shared_listener_options(options, eff_threads > 1u64)
     let bound: Result<std.os.Fd, u64> = mt_bind_listener(run_options.addr, port)
     let listener: std.os.Fd = match bound {
@@ -517,7 +517,7 @@ priv fn run_exchange_threads_core(
     on_tick: |u64, JobQueue| -> http.TickAction,
     watch_signals: bool,
     use_workers: bool,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
     let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
     let bind_any: bool = false
     let port: u16 = 0u16
@@ -605,15 +605,15 @@ priv fn mt_tls_serve_bound(
     cluster_port: u16,
     move cluster_peers: Vec<(u32, u16)>,
     heap_trim_ms: u64,
-    move server: tls.TlsServer,
-) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } {
+    move server: tls.Server,
+) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } {
     let run_options: http.ServeOptions = shared_listener_options(options, eff_threads > 1u64)
-    let server_shared: std.sync.Shared<std.sync.Mutex<tls.TlsServer>> = std.sync.Shared.new_mutex<tls.TlsServer>(move server)
+    let server_shared: std.sync.Shared<std.sync.Mutex<tls.Server>> = std.sync.Shared.new_mutex<tls.Server>(move server)
     let internal_bound: Result<std.os.Fd, u64> = mt_bind_listener(2_130_706_433u32, 0u16)
     let internal_listener: std.os.Fd = match internal_bound {
         .Ok(fd) => fd,
         .Err(code) => {
-            std.sync.Shared.release_mutex_with<tls.TlsServer>(move server_shared, |move srv: tls.TlsServer| -> () { tls.TlsServer.close(move srv) })
+            std.sync.Shared.release_mutex_with<tls.Server>(move server_shared, |move srv: tls.Server| -> () { tls.Tls.close_server(move srv) })
             return code
         },
     }
@@ -622,7 +622,7 @@ priv fn mt_tls_serve_bound(
         .Ok(p) => p,
         .Err(_) => {
             std.sys.Net.close_quiet(move internal_listener)
-            std.sync.Shared.release_mutex_with<tls.TlsServer>(move server_shared, |move srv: tls.TlsServer| -> () { tls.TlsServer.close(move srv) })
+            std.sync.Shared.release_mutex_with<tls.Server>(move server_shared, |move srv: tls.Server| -> () { tls.Tls.close_server(move srv) })
             return MT_SHARD_IO
         },
     }
@@ -631,7 +631,7 @@ priv fn mt_tls_serve_bound(
         .Ok(fd) => fd,
         .Err(code) => {
             std.sys.Net.close_quiet(move internal_listener)
-            std.sync.Shared.release_mutex_with<tls.TlsServer>(move server_shared, |move srv: tls.TlsServer| -> () { tls.TlsServer.close(move srv) })
+            std.sync.Shared.release_mutex_with<tls.Server>(move server_shared, |move srv: tls.Server| -> () { tls.Tls.close_server(move srv) })
             return code
         },
     }
@@ -686,7 +686,7 @@ priv fn mt_tls_serve_bound(
         }
         for _proxy in 0..eff_threads {
             let handle: std.tasks.Task<u64, std.tasks.NoError> = fork {
-                let pserver: std.sync.Shared<std.sync.Mutex<tls.TlsServer>> = std.sync.Shared.share<std.sync.Mutex<tls.TlsServer>>(server_shared)
+                let pserver: std.sync.Shared<std.sync.Mutex<tls.Server>> = std.sync.Shared.share<std.sync.Mutex<tls.Server>>(server_shared)
                 let pstop: Shutdown = Shutdown { flag: std.sync.Shared.share<std.sync.Mutex<ShutdownFlag>>(shared.shutdown) }
                 let perr: Shutdown = Shutdown { flag: std.sync.Shared.share<std.sync.Mutex<ShutdownFlag>>(shared.shutdown) }
                 let code: u64 = tls_proxy_shard_serve(ext_raw, backend_port, move pserver, move pstop, run_options)
@@ -751,7 +751,7 @@ priv fn mt_tls_serve_bound(
     close_watcher_opt(move sig_opt)
     std.sys.Net.close_quiet(move external_listener)
     std.sys.Net.close_quiet(move internal_listener)
-    std.sync.Shared.release_mutex_with<tls.TlsServer>(move server_shared, |move srv: tls.TlsServer| -> () { tls.TlsServer.close(move srv) })
+    std.sync.Shared.release_mutex_with<tls.Server>(move server_shared, |move srv: tls.Server| -> () { tls.Tls.close_server(move srv) })
     err_code
 }
 
@@ -759,16 +759,16 @@ priv fn run_exchange_tls_threads_core(
     build: (mut Engine) -> (),
     addr: str,
     threads: u64,
-    move server: tls.TlsServer,
+    move server: tls.Server,
     on_tick: |u64, JobQueue| -> http.TickAction,
     watch_signals: bool,
     use_workers: bool,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
     let parsed_res: Result<(bool, u16), Error> = try parse_addr(addr)
     let parsed: (bool, u16) = match parsed_res {
         .Ok(v) => v,
         .Err(err) => {
-            tls.TlsServer.close(move server)
+            tls.Tls.close_server(move server)
             fail err
         },
     }
@@ -798,10 +798,10 @@ priv fn run_exchange_tls_threads_core(
     let will_start: bool = !sentinel_bad && !worker_bad
     let err_code: u64 = MT_SHARD_OK
     if sentinel_bad {
-        tls.TlsServer.close(move server)
+        tls.Tls.close_server(move server)
         err_code = 10u64
     } else if worker_bad {
-        tls.TlsServer.close(move server)
+        tls.Tls.close_server(move server)
         err_code = 11u64
     } else {
         let _loaded: () = store_load_from_file(e_main)
@@ -841,7 +841,7 @@ priv fn run_exchange_tls_threads_core(
 /// plus the usual Exchange services and `std.sys.Signals` (all in `std.sys.Host`). Provide
 /// `vein.SseHubThreaded(http.SseHubConfig {})` instead of `http.SseHub.Memory` when SSE routes
 /// are used; a single-reactor hub fails startup for multi-shard SSE.
-pub fn run_exchange_threads(build: (mut Engine) -> (), addr: str, threads: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+pub fn run_exchange_threads(build: (mut Engine) -> (), addr: str, threads: u64) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
     provide { http.WorkerHandler.None } {
         run_exchange_threads_core(build, addr, threads, |_ms: u64, _jobs: JobQueue| -> http.TickAction { http.TickAction.Continue }, false, false)?
     }
@@ -851,21 +851,21 @@ pub fn run_exchange_threads(build: (mut Engine) -> (), addr: str, threads: u64) 
 /// The hook receives the tick time in milliseconds and a `JobQueue` handle over the server's
 /// shared store (so it can drain `Context.enqueue_job` jobs with `JobQueue.pop`). Returning
 /// `http.TickAction.Stop` requests a graceful drain of every shard.
-pub fn run_exchange_threads_with(build: (mut Engine) -> (), addr: str, threads: u64, on_tick: |u64, JobQueue| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+pub fn run_exchange_threads_with(build: (mut Engine) -> (), addr: str, threads: u64, on_tick: |u64, JobQueue| -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
     provide { http.WorkerHandler.None } {
         run_exchange_threads_core(build, addr, threads, on_tick, false, false)?
     }
 }
 
 /// `run_exchange_threads` that also watches SIGINT and SIGTERM and drains every shard on either.
-pub fn run_exchange_threads_on_signals(build: (mut Engine) -> (), addr: str, threads: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+pub fn run_exchange_threads_on_signals(build: (mut Engine) -> (), addr: str, threads: u64) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
     provide { http.WorkerHandler.None } {
         run_exchange_threads_core(build, addr, threads, |_ms: u64, _jobs: JobQueue| -> http.TickAction { http.TickAction.Continue }, true, false)?
     }
 }
 
 /// `run_exchange_threads_on_signals` with a tick hook (see `run_exchange_threads_with`).
-pub fn run_exchange_threads_on_signals_with(build: (mut Engine) -> (), addr: str, threads: u64, on_tick: |u64, JobQueue| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+pub fn run_exchange_threads_on_signals_with(build: (mut Engine) -> (), addr: str, threads: u64, on_tick: |u64, JobQueue| -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { Error } {
     provide { http.WorkerHandler.None } {
         run_exchange_threads_core(build, addr, threads, on_tick, true, false)?
     }
@@ -874,21 +874,21 @@ pub fn run_exchange_threads_on_signals_with(build: (mut Engine) -> (), addr: str
 /// Multi-threaded Exchange server with one bounded `http.WorkerPool` per shard for routes
 /// registered with `Engine.*_worker` / `Engine.worker_route`, dispatched to the ambient
 /// `http.WorkerHandler` layer. The builder must call `set_worker_pool` with a valid config.
-pub fn run_exchange_workers_threads(build: (mut Engine) -> (), addr: str, threads: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+pub fn run_exchange_workers_threads(build: (mut Engine) -> (), addr: str, threads: u64) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
     run_exchange_threads_core(build, addr, threads, |_ms: u64, _jobs: JobQueue| -> http.TickAction { http.TickAction.Continue }, false, true)?
 }
 
 /// `run_exchange_workers_threads` with a tick hook (see `run_exchange_threads_with`).
-pub fn run_exchange_workers_threads_with(build: (mut Engine) -> (), addr: str, threads: u64, on_tick: |u64, JobQueue| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+pub fn run_exchange_workers_threads_with(build: (mut Engine) -> (), addr: str, threads: u64, on_tick: |u64, JobQueue| -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
     run_exchange_threads_core(build, addr, threads, on_tick, false, true)?
 }
 
 /// `run_exchange_workers_threads` that also watches SIGINT/SIGTERM.
-pub fn run_exchange_workers_threads_on_signals(build: (mut Engine) -> (), addr: str, threads: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+pub fn run_exchange_workers_threads_on_signals(build: (mut Engine) -> (), addr: str, threads: u64) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
     run_exchange_threads_core(build, addr, threads, |_ms: u64, _jobs: JobQueue| -> http.TickAction { http.TickAction.Continue }, true, true)?
 }
 
 /// `run_exchange_workers_threads_on_signals` with a tick hook.
-pub fn run_exchange_workers_threads_on_signals_with(build: (mut Engine) -> (), addr: str, threads: u64, on_tick: |u64, JobQueue| -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
+pub fn run_exchange_workers_threads_on_signals_with(build: (mut Engine) -> (), addr: str, threads: u64, on_tick: |u64, JobQueue| -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.WorkerHandler } fails { Error } {
     run_exchange_threads_core(build, addr, threads, on_tick, true, true)?
 }

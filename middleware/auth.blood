@@ -350,7 +350,12 @@ pub fn require_bearer_jwt(mut c: Context) {
         audience: if config.audience.len() > 0u64 { .Some(config.audience.clone()) } else { .None },
         required_typ: if config.required_typ.len() > 0u64 { .Some(config.required_typ.clone()) } else { .None },
     }
-    let verified: jwt.VerifiedClaims = match try jwt.verify_claims(token, vk, policy) {
+    // Handler chains are plain `fn(mut Context)` values and cannot carry ambient services, so
+    // the middleware supplies the pure-Blood crypto backend for JWT verification internally.
+    let verified_res: Result<jwt.VerifiedClaims, jwt.Error> = provide { crypto.Unaudited } {
+        try jwt.verify_claims(token, vk, policy)
+    }
+    let verified: jwt.VerifiedClaims = match verified_res {
         .Ok(v) => v,
         .Err(_) => {
             jwt_reject(mut c, "invalid_token")

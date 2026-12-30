@@ -38,7 +38,7 @@ pub fn stream_lines(mut c: vein.Context) {
     c.stream_write("tls line 2\n")
 }
 
-priv fn load_tls_server(cert_path: str, key_path: str) -> Result<tls.TlsServer, str> needs { std.sys.Fs } {
+priv fn load_tls_server(cert_path: str, key_path: str) -> Result<tls.Server, str> needs { std.sys.Fs, tls.Tls } {
     let cert_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(cert_path)
     let cert: Vec<u8> = match cert_res {
         .Ok(v) => v,
@@ -58,11 +58,12 @@ priv fn load_tls_server(cert_path: str, key_path: str) -> Result<tls.TlsServer, 
     let identities: Vec<tls.ServerIdentity> = []
     identities.push(identity)
     let cfg: tls.ServerConfig = tls.ServerConfig { identities: move identities, fallback: Option.Some(0u64) }
-    let srv_res: Result<tls.TlsServer, tls.ServerConfigError> = try tls.TlsServer.from_config(move cfg)
-    match srv_res {
-        .Ok(srv) => .Ok(srv),
-        .Err(err) => .Err("invalid TLS server config: ${std.text.show(err)}"),
+    let srv_res: Result<tls.Server, str> = try {
+        Result.Ok(tls.Tls.open_server(move cfg)?)
+    } catch {
+        _ => Result.Err("invalid TLS server config")
     }
+    srv_res
 }
 
 pub fn app() -> vein.Engine {
@@ -77,6 +78,7 @@ pub fn main() -> u8 {
     provide {
         std.sys.Host,
         http.SseHub.None,
+        tls.Unaudited,
     } {
         let cert_path: str = std.sys.Env.var("TLS_CERT") ?? "cert.pem"
         let key_path: str = std.sys.Env.var("TLS_KEY") ?? "key.pem"
@@ -96,8 +98,8 @@ pub fn main() -> u8 {
             },
             .None => {},
         }
-        let server_res: Result<tls.TlsServer, str> = load_tls_server(cert_path, key_path)
-        let tls_server: tls.TlsServer = match server_res {
+        let server_res: Result<tls.Server, str> = load_tls_server(cert_path, key_path)
+        let tls_server: tls.Server = match server_res {
             .Ok(srv) => srv,
             .Err(msg) => {
                 std.sys.Stdio.eprintln("vein tls: $msg")

@@ -96,7 +96,7 @@ priv fn mt_http_sse_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bool n
 }
 
 test "mt: shared listener shards share store and threaded SSE fan-out" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
         let port_opt: Option<u16> = live_ephemeral_port()
         let .Some(port) = port_opt else { assert false; return }
         let port_text: str = ""
@@ -150,7 +150,7 @@ pub fn mt_ws_route(mut ws: WsConn) {
     }
 }
 
-priv fn mt_ws_dial(srv: LiveServer, path: str) -> Option<http.WsConn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn mt_ws_dial(srv: LiveServer, path: str) -> Option<http.WsConn> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let headers: Vec<(str, str)> = []
     match vein.ws_dial(srv, path, Option.None, headers) {
         .Ok(ws) => .Some(ws),
@@ -158,7 +158,7 @@ priv fn mt_ws_dial(srv: LiveServer, path: str) -> Option<http.WsConn> needs { st
     }
 }
 
-priv fn mt_ws_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+priv fn mt_ws_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     mt_wait_ready(port)
     let srv: LiveServer = LiveServer { port }
     let ok: bool = true
@@ -205,7 +205,7 @@ priv fn mt_ws_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bool needs {
 }
 
 test "mt: WebSocket Hub rooms and legacy broadcasts span shards" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
         let port_opt: Option<u16> = live_ephemeral_port()
         let .Some(port) = port_opt else { assert false; return }
         let port_text: str = ""
@@ -232,7 +232,7 @@ test "mt: WebSocket Hub rooms and legacy broadcasts span shards" {
         assert client_ok
     }
 }
-priv layer MtWorker(route_id: u32): http.WorkerHandler needs { std.sys.Clock } {
+priv layer MtWorker(route_id: u32): http.WorkerHandler needs { tls.Tls, std.sys.Clock } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == route_id {
             let id: str = req.param(0u64) ?? ""
@@ -267,7 +267,7 @@ priv fn mt_worker_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bool nee
 }
 
 test "mt workers: each shard runs its own WorkerPool and normal routes across shards" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}), MtWorker(0u32) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}), MtWorker(0u32) } {
         let port_opt: Option<u16> = live_ephemeral_port()
         let .Some(port) = port_opt else { assert false; return }
         let port_text: str = ""
@@ -305,7 +305,7 @@ priv fn mt_shutdown_client(port: u16) -> bool needs { std.sys.Net, std.tasks.Tas
 
 @timeout(ms: 10000)
 test "mt: handler-requested shutdown drains every shard and returns from run" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
         let port_opt: Option<u16> = live_ephemeral_port()
         let .Some(port) = port_opt else { assert false; return }
         let port_text: str = ""
@@ -333,7 +333,7 @@ test "mt: handler-requested shutdown drains every shard and returns from run" {
 
 @timeout(ms: 10000)
 test "mt: route conflict is reported from shard compilation" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
         let res: Result<(), Error> = try run_exchange_threads(|mut e: Engine| -> () {
             e.get("/dup", mt_tid)
             e.get("/dup", mt_tid)
@@ -348,7 +348,7 @@ test "mt: route conflict is reported from shard compilation" {
 
 @timeout(ms: 10000)
 test "mt: single-reactor http.SseHub.Memory fails closed with SSE routes on multiple shards" {
-    provide {
+    provide { tls.Unaudited,
         std.sys.Host,
         std.tasks.PoolTasks,
         http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([9u8; 16]), http.SseHubConfig {}),
@@ -366,7 +366,7 @@ test "mt: single-reactor http.SseHub.Memory fails closed with SSE routes on mult
 
 @timeout(ms: 10000)
 test "mt: tick hook fires on supervisor task and Stop drains shards" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
         let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
         let served: Result<(), Error> = try run_exchange_threads_with(|mut e: Engine| -> () {
             e.get("/tid", mt_tid)
@@ -398,7 +398,7 @@ priv fn mt_enqueue_client(port: u16) -> bool needs { std.sys.Net, std.tasks.Task
 
 @timeout(ms: 10000)
 test "mt: tick hook receives the shared JobQueue and drains handler jobs once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, vein.SseHubThreaded(http.SseHubConfig {}) } {
         let port_opt: Option<u16> = live_ephemeral_port()
         let .Some(port) = port_opt else { assert false; return }
         let port_text: str = ""

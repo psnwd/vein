@@ -46,6 +46,16 @@ For `main`, `provide { std.sys.Host }` covers `Net`, `Poll`, `Clock`, `Stdio`, `
 `Random`, `Signals` and friends. Do not add `MemFs()` or another `Fs` alongside `Host`: the
 compiler reports `ambiguous_provider`.
 
+### `missing_provider: layer ... needs tls.Tls` (Blood 0.0.27)
+
+`run_exchange*`, threaded/worker Exchange runners, `run_tls*`, `run_unix*`, `run_h2*`, the
+`live_serve_*` testkit helpers and the `ws_*` client helpers need a `tls.Tls` layer. Provide
+`tls.Unaudited` (pure-Blood TLS, unaudited) or `tls.Disabled` (plaintext-only services) next to
+`std.sys.Host`. TLS server arguments are `tls.Server` handles created with
+`tls.Tls.open_server(tls.ServerConfig { ... })` while that layer is in scope. Application code
+that calls `jwt.sign` / `jwt.verify` directly also needs a `crypto.Crypto` layer such as
+`crypto.Unaudited`; Vein's JWT middleware supplies it internally.
+
 ### `worker_violation: cannot move ... into a fork job`
 
 `fork` jobs run on another worker and cannot move a non-`Copy` or linear value such as `Engine`.
@@ -80,7 +90,8 @@ Binding and validation are separate. Use `c.bind_validated<T>()`, `vein.Validate
 
 SSE and WebSocket need `VeinExchange`. Serve with `vein.run_exchange*` and provide an
 `http.SseHub` layer, for example `http.SseHub.MemoryWithKey(...)` (infallible) or
-`http.SseHub.Memory(http.SseHubConfig {})` (fallible while the layer builds).
+`http.SseHub.Memory(http.SseHubConfig {})` (fallible while the layer builds), plus a `tls.Tls`
+layer (`tls.Unaudited` or `tls.Disabled`).
 
 ### WebSocket handler is never called
 

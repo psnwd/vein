@@ -48,7 +48,7 @@ priv fn transport_pipe_config(e: Engine) -> http.PipeConfig {
 // TLS 1.3 (`BoundServer.run_tls*`)
 // ---------------------------------------------------------------------------
 
-priv fn run_tls_app(move e: Engine, addr: str, move server: tls.TlsServer, use_signals: bool, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+priv fn run_tls_app(move e: Engine, addr: str, move server: tls.Server, use_signals: bool, on_tick: fn(u64) -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     let stop: Shutdown = e.shutdown_handle()
     defer Shutdown.release(move stop)
     let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
@@ -60,7 +60,7 @@ priv fn run_tls_app(move e: Engine, addr: str, move server: tls.TlsServer, use_s
             port = v.1
         },
         .Err(err) => {
-            tls.TlsServer.close(move server)
+            tls.Tls.close_server(move server)
             drop_engine(move e)
             fail err
         },
@@ -69,7 +69,7 @@ priv fn run_tls_app(move e: Engine, addr: str, move server: tls.TlsServer, use_s
     if s_fail is .Some(sf) {
         let s_name: str = sf.name.clone()
         let s_msg: str = sf.message.clone()
-        tls.TlsServer.close(move server)
+        tls.Tls.close_server(move server)
         drop_engine(move e)
         fail Error.SentinelFailed { name: s_name, message: s_msg }
     }
@@ -106,7 +106,7 @@ priv fn run_tls_app(move e: Engine, addr: str, move server: tls.TlsServer, use_s
                 }
             },
             .Err(_) => {
-                tls.TlsServer.close(move server)
+                tls.Tls.close_server(move server)
                 match sig_opt {
                     .Some(signals) => { std.sys.Signals.close(move signals) ?? () },
                     .None => {},
@@ -122,45 +122,45 @@ priv fn run_tls_app(move e: Engine, addr: str, move server: tls.TlsServer, use_s
 }
 
 /// Serves the engine over HTTPS (TLS 1.3 HTTP/1.1) using `pkg/http`'s `BoundServer.run_tls`.
-/// `server` is a configured `tls.TlsServer`; `pkg/tls` is pre-alpha and unaudited. Needs the
+/// `server` is a configured `tls.Server`; `pkg/tls` is pre-alpha and unaudited. Needs the
 /// host services (`std.sys.Host` provides them) and an `http.SseHub`.
 ///
 ///     provide { std.sys.Host, http.SseHub.None } {
 ///         e.run_tls("127.0.0.1:8443", tls_server)?
 ///     }
-pub fn Engine.run_tls(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+pub fn Engine.run_tls(move e: Engine, addr: str, move server: tls.Server) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     run_tls_app(move e, addr, move server, false, transport_default_tick)?
 }
 
 /// Like `Engine.run_tls`, with a tick hook (a plain function pointer; returns
 /// `http.TickAction.Stop` to begin the graceful drain). The `Shutdown` handle and `SIGINT`/
 /// `SIGTERM` (on the `_on_signals` forms) also stop the server.
-pub fn Engine.run_tls_with(move e: Engine, addr: str, move server: tls.TlsServer, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+pub fn Engine.run_tls_with(move e: Engine, addr: str, move server: tls.Server, on_tick: fn(u64) -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     run_tls_app(move e, addr, move server, false, on_tick)?
 }
 
 /// Like `Engine.run_tls`, also watching `SIGINT`/`SIGTERM` to start the graceful drain.
-pub fn Engine.run_tls_on_signals(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+pub fn Engine.run_tls_on_signals(move e: Engine, addr: str, move server: tls.Server) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     run_tls_app(move e, addr, move server, true, transport_default_tick)?
 }
 
 /// `Engine.run_tls_on_signals` with a tick hook.
-pub fn Engine.run_tls_on_signals_with(move e: Engine, addr: str, move server: tls.TlsServer, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+pub fn Engine.run_tls_on_signals_with(move e: Engine, addr: str, move server: tls.Server, on_tick: fn(u64) -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     run_tls_app(move e, addr, move server, true, on_tick)?
 }
 
 /// Top-level form of `Engine.run_tls`.
-pub fn run_tls(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+pub fn run_tls(move e: Engine, addr: str, move server: tls.Server) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     e.run_tls(addr, move server)?
 }
 
 /// Top-level form of `Engine.run_tls_with`.
-pub fn run_tls_with(move e: Engine, addr: str, move server: tls.TlsServer, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+pub fn run_tls_with(move e: Engine, addr: str, move server: tls.Server, on_tick: fn(u64) -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     e.run_tls_with(addr, move server, on_tick)?
 }
 
 /// Top-level form of `Engine.run_tls_on_signals`.
-pub fn run_tls_on_signals(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+pub fn run_tls_on_signals(move e: Engine, addr: str, move server: tls.Server) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     e.run_tls_on_signals(addr, move server)?
 }
 
@@ -168,7 +168,7 @@ pub fn run_tls_on_signals(move e: Engine, addr: str, move server: tls.TlsServer)
 // Unix-domain sockets (`BoundServer.bind_unix` + `run_unix*`)
 // ---------------------------------------------------------------------------
 
-priv fn run_unix_app(move e: Engine, path: str, use_signals: bool, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+priv fn run_unix_app(move e: Engine, path: str, use_signals: bool, on_tick: fn(u64) -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     let stop: Shutdown = e.shutdown_handle()
     defer Shutdown.release(move stop)
     let s_fail: Option<SentinelFailure> = e.check_sentinels()
@@ -228,37 +228,37 @@ priv fn run_unix_app(move e: Engine, path: str, use_signals: bool, on_tick: fn(u
 /// Serves the engine on a Unix-domain stream socket at `path` via `BoundServer.bind_unix` /
 /// `run_unix` (needs `std.sys.Unix`; unavailable or failing on platforms without Unix sockets).
 /// The caller removes any stale socket file at `path` before binding and cleans it up after exit.
-pub fn Engine.run_unix(move e: Engine, path: str) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+pub fn Engine.run_unix(move e: Engine, path: str) needs { tls.Tls, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     run_unix_app(move e, path, false, transport_default_tick)?
 }
 
 /// Like `Engine.run_unix`, with a tick hook (`Stop` starts the graceful drain).
-pub fn Engine.run_unix_with(move e: Engine, path: str, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+pub fn Engine.run_unix_with(move e: Engine, path: str, on_tick: fn(u64) -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     run_unix_app(move e, path, false, on_tick)?
 }
 
 /// Like `Engine.run_unix`, also watching `SIGINT`/`SIGTERM` to start the graceful drain.
-pub fn Engine.run_unix_on_signals(move e: Engine, path: str) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+pub fn Engine.run_unix_on_signals(move e: Engine, path: str) needs { tls.Tls, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     run_unix_app(move e, path, true, transport_default_tick)?
 }
 
 /// `Engine.run_unix_on_signals` with a tick hook.
-pub fn Engine.run_unix_on_signals_with(move e: Engine, path: str, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+pub fn Engine.run_unix_on_signals_with(move e: Engine, path: str, on_tick: fn(u64) -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     run_unix_app(move e, path, true, on_tick)?
 }
 
 /// Top-level form of `Engine.run_unix`.
-pub fn run_unix(move e: Engine, path: str) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+pub fn run_unix(move e: Engine, path: str) needs { tls.Tls, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     e.run_unix(path)?
 }
 
 /// Top-level form of `Engine.run_unix_with`.
-pub fn run_unix_with(move e: Engine, path: str, on_tick: fn(u64) -> http.TickAction) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+pub fn run_unix_with(move e: Engine, path: str, on_tick: fn(u64) -> http.TickAction) needs { tls.Tls, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     e.run_unix_with(path, on_tick)?
 }
 
 /// Top-level form of `Engine.run_unix_on_signals`.
-pub fn run_unix_on_signals(move e: Engine, path: str) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
+pub fn run_unix_on_signals(move e: Engine, path: str) needs { tls.Tls, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals } fails { Error } {
     e.run_unix_on_signals(path)?
 }
 
@@ -328,7 +328,7 @@ priv fn h2_reply_of(res: http.TestRes) -> http.H2Message {
     msg
 }
 
-priv fn h2_read_next(mut sock: http.H2Socket, deadline: u64) -> H2Read needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn h2_read_next(mut sock: http.H2Socket, deadline: u64) -> H2Read needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     try {
         match sock.next(deadline)? {
             .Some(ev) => H2Read.Event { event: ev },
@@ -357,7 +357,7 @@ priv fn h2_read_next(mut sock: http.H2Socket, deadline: u64) -> H2Read needs { s
 /// Reads and answers one available event on `sock` without blocking, flushing a queued reply
 /// with a generous write deadline. Returns `.Keep` when the connection is still usable, `.Close`
 /// on EOF, protocol or transport failure, GOAWAY, or a failed send.
-priv fn h2_pump_conn(mut sock: http.H2Socket, poll_deadline: u64) -> H2Pump needs { http.Exchange, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn h2_pump_conn(mut sock: http.H2Socket, poll_deadline: u64) -> H2Pump needs { tls.Tls, http.Exchange, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     match h2_read_next(mut sock, poll_deadline) {
         .Event { event } => {
             match event {
@@ -412,7 +412,7 @@ priv fn h2_pump_conn(mut sock: http.H2Socket, poll_deadline: u64) -> H2Pump need
 /// Needs `std.tasks.Tasks` (for the loop sleep, e.g. `PoolTasks` / `std.sys.Host`) and an
 /// `http.SseHub` (`http.SseHub.None` when no SSE routes are used). Stops when the surrounding
 /// task scope is cancelled.
-pub fn Engine.run_h2(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.tasks.Tasks } fails { Error } {
+pub fn Engine.run_h2(move e: Engine, addr: str) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.tasks.Tasks } fails { Error } {
     let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
     let bind_any: bool = false
     let port: u16 = 0u16
@@ -516,7 +516,7 @@ pub fn Engine.run_h2(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Pol
 }
 
 /// Top-level form of `Engine.run_h2`.
-pub fn run_h2(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.tasks.Tasks } fails { Error } {
+pub fn run_h2(move e: Engine, addr: str) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.tasks.Tasks } fails { Error } {
     e.run_h2(addr)?
 }
 
@@ -527,8 +527,8 @@ pub fn run_h2(move e: Engine, addr: str) needs { std.sys.Net, std.sys.Poll, std.
 /// established TLS connections are serviced concurrently in a non-blocking poll loop. SSE and
 /// WebSocket upgrades are not supported on this path. Stops when the surrounding task scope is
 /// cancelled. `pkg/tls` is pre-alpha and unaudited.
-pub fn Engine.run_h2_tls(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.tasks.Tasks } fails { Error } {
-    defer tls.TlsServer.close(move server)
+pub fn Engine.run_h2_tls(move e: Engine, addr: str, move server: tls.Server) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    defer tls.Tls.close_server(move server)
     let parsed: Result<(bool, u16), Error> = try parse_addr(addr)
     let bind_any: bool = false
     let port: u16 = 0u16
@@ -631,7 +631,7 @@ pub fn Engine.run_h2_tls(move e: Engine, addr: str, move server: tls.TlsServer) 
 }
 
 /// Top-level form of `Engine.run_h2_tls`.
-pub fn run_h2_tls(move e: Engine, addr: str, move server: tls.TlsServer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.tasks.Tasks } fails { Error } {
+pub fn run_h2_tls(move e: Engine, addr: str, move server: tls.Server) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, http.SseHub, std.sys.Random, std.tasks.Tasks } fails { Error } {
     e.run_h2_tls(addr, move server)?
 }
 

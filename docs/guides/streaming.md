@@ -14,6 +14,7 @@ e.get("/stream", stream_lines)              // chunked Outcome.Pull response
 
 provide {
     std.sys.Host,
+    tls.Unaudited,                                          // or another tls.Tls layer
     std.tasks.PoolTasks,
     http.SseHub.MemoryWithKey(key, http.SseHubConfig {}),   // or http.SseHub.Memory(...)
 } {
@@ -24,8 +25,9 @@ provide {
 
 `run_exchange` needs the caller to provide an `http.SseHub` (`http.SseHub.None` works when no
 SSE routes are used; `MemoryWithKey` is infallible, `Memory` draws a key from `std.sys.Random` -
-part of `std.sys.Host` - and may fail `std.sys.IoError`). It also needs `Net`, `Poll`, `Clock`,
-`Stdio`, `Fs`, `Random`, `TlsRoots` and `Dns` - all provided by `std.sys.Host`. Under the hood
+part of `std.sys.Host` - and may fail `std.sys.IoError`) and a `tls.Tls` layer (provide
+`tls.Unaudited`, or `tls.Disabled` for plaintext-only services). It also needs `Net`, `Poll`,
+`Clock`, `Stdio`, `Fs`, `Random`, `TlsRoots` and `Dns` - all provided by `std.sys.Host`. Under the hood
 `run_exchange` drives `pkg/http`'s poll reactor itself (`Reactor.dispatch_exchange_sockets`,
 `flush`, `take_detached`), wires `http.PipeLane.Live` (with `http.DnsLookup` and the proxy
 default from `default_proxy_pipe_config`, or `Engine.set_pipe_config`) so reverse-proxy routes

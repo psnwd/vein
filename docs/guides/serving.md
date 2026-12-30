@@ -15,6 +15,11 @@ vein.run_on_signals_with(move e, ":8080", tick)   // both
 `SIGINT` + `SIGTERM`.
 `Engine.run_exchange*` has the same four forms (`run_exchange`, `run_exchange_with`,
 `run_exchange_on_signals`, `run_exchange_on_signals_with`) for SSE/WebSocket/streaming servers.
+Exchange, TLS, Unix and HTTP/2 entry points also need a `tls.Tls` layer: provide `tls.Unaudited`
+(unaudited pure-Blood TLS) or `tls.Disabled` for plaintext-only services next to `Host`.
+TLS server arguments are `tls.Server` handles created with
+`tls.Tls.open_server(tls.ServerConfig { ... })` while `tls.Unaudited` (or another `tls.Tls`
+layer) is in scope.
 When providing services for `main`, `std.sys.Host` already bundles `Fs`, `Clock`, `Net`, `Env`,
 `Random` and the other host services: do not also list `std.sys.MemFs()` (or `Fs`) next to it
 (the compiler rejects the duplicate as `ambiguous_provider`). List only services `Host` does not
@@ -133,7 +138,7 @@ store their result before registration, or be called from a tick hook.
 
 ```blood
 let tls_engine = vein.Engine.share(e)
-let tls_server = fork { vein.run_tls(move tls_engine, "127.0.0.1:8443", tls_cfg) }
+let tls_task = fork { vein.run_tls(move tls_engine, "127.0.0.1:8443", tls_server) }
 vein.run_on_signals(move e, "127.0.0.1:8080")?
 ```
 
@@ -159,6 +164,7 @@ API therefore takes a builder closure `(mut Engine) -> ()` instead of an `Engine
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.PoolTasks,
         vein.SseHubThreaded(http.SseHubConfig {}),
     } {
@@ -217,7 +223,7 @@ For TLS 1.3, the matching `vein.run_exchange_tls_threads(build, addr, threads, t
 `_with`, `_on_signals`, `_on_signals_with` and `run_exchange_tls_workers_threads*` entry points
 run `threads` TLS front-proxy shards plus `threads` internal Exchange shards over the same shared
 store, shutdown flag, cron state and partitioned WebSocket Hub. The TLS front shards share one
-configured `tls.TlsServer` (closed when the run exits), accept on one external listener, and
+configured `tls.Server` (closed when the run exits), accept on one external listener, and
 forward decrypted plaintext to a shared internal loopback listener. They need the same services
 as the cleartext threaded entry points plus `std.sys.Random`; provide `std.sys.Host` (which
 includes it). The single-reactor `Engine.run_exchange_tls` / `vein.run_exchange_tls` remain
@@ -345,6 +351,7 @@ e.set_worker_pool(vein.WorkerPoolConfig {
 })
 provide {
     std.sys.Host,
+    tls.Unaudited,
     http.SseHub.Memory(http.SseHubConfig {}),
     std.tasks.PoolTasks,
     ReportsWorker,

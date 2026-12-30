@@ -63,6 +63,7 @@ fn build_app() -> vein.Engine {
 test "live ping and websocket" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.PoolTasks,
         http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([7u8; 16]), http.SseHubConfig {}),
     } {
@@ -80,7 +81,8 @@ test "live ping and websocket" {
 
 - `vein.live_serve(build, body)` serves the buffered `VeinApp` layer (`Engine.run_with`; needs
   `{ std.sys.Host, std.tasks.PoolTasks }`); `vein.live_serve_exchange(build, body)` serves
-  `VeinExchange` (`Engine.run_exchange_with`; also needs an `http.SseHub`).
+  `VeinExchange` (`Engine.run_exchange_with`; also needs an `http.SseHub` and a `tls.Tls` layer
+  such as `tls.Unaudited`). The `ws_*` client helpers also need a `tls.Tls` layer.
   `vein.live_serve_exchange_workers(build, body)` serves `Engine.run_exchange_workers_with` and
   additionally needs an `http.WorkerHandler` layer (worker routes dispatch to it by
   `meta.route_id`; see [Serving](serving.md#worker-routes-os-thread-offload)).

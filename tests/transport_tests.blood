@@ -48,7 +48,7 @@ priv fn tr_status(msg: http.H2Message) -> str {
     out
 }
 
-priv fn tr_wait(mut sock: http.H2Socket, id: u32, deadline: u64) -> Option<http.H2Message> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn tr_wait(mut sock: http.H2Socket, id: u32, deadline: u64) -> Option<http.H2Message> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let found: Option<http.H2Message> = .None
     let done: bool = false
     while !done {
@@ -87,7 +87,7 @@ priv fn tr_wait(mut sock: http.H2Socket, id: u32, deadline: u64) -> Option<http.
     found
 }
 
-priv fn tr_client_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+priv fn tr_client_check(port: u16) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
     let base: str = "http://127.0.0.1:$port"
     let ping_url: http.Url = match try http.parse_url("$base/ping") {
         .Ok(v) => v,
@@ -205,7 +205,7 @@ priv fn tr_client_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, st
 }
 
 test "HTTP/2 h2c server serves routed GET requests" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, http.DnsLookup } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, http.DnsLookup } {
         let ok_opt: Option<bool> = vein.live_serve_h2(tr_build, |srv: vein.LiveServer| -> bool {
             tr_client_check(srv.port)
         })
@@ -216,7 +216,7 @@ test "HTTP/2 h2c server serves routed GET requests" {
     }
 }
 
-priv fn tr_flush(mut sock: http.H2Socket, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn tr_flush(mut sock: http.H2Socket, deadline: u64) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     try {
         sock.flush(deadline)?
         true
@@ -238,7 +238,7 @@ priv fn tr_flush(mut sock: http.H2Socket, deadline: u64) -> bool needs { std.sys
     }
 }
 
-priv fn tr_two_conn_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+priv fn tr_two_conn_check(port: u16) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
     let policy: http.H2Policy = http.H2Policy { allow_http: true, allow_private_ips: true }
     let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 5000u64)
     let url1: http.Url = match try http.parse_url("http://127.0.0.1:$port/users/1") {
@@ -291,7 +291,7 @@ priv fn tr_two_conn_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, 
 }
 
 test "HTTP/2 h2c server handles two concurrent connections" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, http.DnsLookup } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, http.DnsLookup } {
         let ok_opt: Option<bool> = vein.live_serve_h2(tr_build, |srv: vein.LiveServer| -> bool {
             tr_two_conn_check(srv.port)
         })
@@ -320,7 +320,7 @@ priv fn tr_msg_header(msg: http.H2Message, want: str) -> Option<str> {
     .None
 }
 
-priv fn tr_mw_catcher_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+priv fn tr_mw_catcher_check(port: u16) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
     let url: http.Url = match try http.parse_url("http://127.0.0.1:$port/missing") {
         .Ok(v) => v,
         .Err(_) => return false,
@@ -351,7 +351,7 @@ priv fn tr_mw_catcher_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll
 }
 
 test "HTTP/2 h2c server runs middleware and catchers (404 + header)" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, http.DnsLookup } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, http.DnsLookup } {
         let ok_opt: Option<bool> = vein.live_serve_h2(tr_build_full, |srv: vein.LiveServer| -> bool {
             tr_mw_catcher_check(srv.port)
         })
@@ -363,7 +363,7 @@ test "HTTP/2 h2c server runs middleware and catchers (404 + header)" {
 }
 
 test "run_h2 rejects an unparsable address before serving" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
         let e = vein.new()
         let res: Result<(), vein.Error> = try e.run_h2("not-an-addr")
         assert res is .Err(_)
@@ -408,7 +408,7 @@ priv fn tr_root_der() -> Option<Vec<u8>> {
     }
 }
 
-priv fn tr_build_tls() -> Option<tls.TlsServer> {
+priv fn tr_build_tls() -> Option<tls.Server>  needs { tls.Tls } {
     let .Some(root) = tr_root_der() else { return .None }
     let leaf_res: Result<Vec<u8>, tls.CertWriteError> = try tls.cert_leaf_p256(
         "localhost", tr_validity(), root.view_of(), tr_test_key(1u8), tr_test_key(2u8), tr_test_serial(1u8),
@@ -425,14 +425,18 @@ priv fn tr_build_tls() -> Option<tls.TlsServer> {
     )
     let .Ok(identity) = id_res else { return .None }
     let cfg: tls.ServerConfig = tls.ServerConfig { identities: [identity], alpn: ["h2"] }
-    let srv_res: Result<tls.TlsServer, tls.ServerConfigError> = try tls.TlsServer.from_config(move cfg)
+    let srv_res: Result<tls.Server, str> = try {
+        Result.Ok(tls.Tls.open_server(move cfg)?)
+    } catch {
+        _ => Result.Err("tls server config")
+    }
     match srv_res {
         .Ok(srv) => .Some(srv),
         .Err(_) => .None,
     }
 }
 
-priv fn tr_tls_client_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+priv fn tr_tls_client_check(port: u16) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
     let .Some(root) = tr_root_der() else { return false }
     let root_pem: Vec<u8> = tls.cert_pem(root.view_of())
     let roots_res: Result<tls.TrustStore, tls.Error> = try tls.TrustStore.from_pem(root_pem.view_of())
@@ -478,17 +482,19 @@ priv fn tr_tls_client_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll
 }
 
 test "tls h2 test certificate builder works" {
-    match tr_build_tls() {
-        .Some(srv) => {
-            tls.TlsServer.close(move srv)
-            assert true
-        },
-        .None => assert false,
+    provide { tls.Unaudited } {
+        match tr_build_tls() {
+            .Some(srv) => {
+                tls.Tls.close_server(move srv)
+                assert true
+            },
+            .None => assert false,
+        }
     }
 }
 
 test "HTTP/2 over TLS 1.3 with ALPN h2 serves routed requests" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, http.DnsLookup } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, http.DnsLookup } {
         let ok_opt: Option<bool> = vein.live_serve_h2_tls(tr_build, tr_build_tls, |srv: vein.LiveServer| -> bool {
             tr_tls_client_check(srv.port)
         })

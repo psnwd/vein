@@ -330,7 +330,7 @@ priv fn wfe_raw_read_frame(fd: std.os.Fd, mut inbox: std.bytes.Bytes) -> Option<
 }
 
 test "ws cluster: nodes distribute broadcasts, publishes and deduplicate cycles" {
-    provide { std.sys.Host } {
+    provide { tls.Unaudited, std.sys.Host } {
         let hub_a: vein.ws.Hub = vein.ws.Hub.new()
         let hub_b: vein.ws.Hub = vein.ws.Hub.new()
         let cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig { ping_interval_ms: 0u64 }
@@ -465,7 +465,7 @@ priv fn wfe_tls_root_der() -> Option<Vec<u8>> {
     }
 }
 
-priv fn wfe_build_tls_server() -> Option<tls.TlsServer> {
+priv fn wfe_build_tls_server() -> Option<tls.Server>  needs { tls.Tls } {
     let .Some(root) = wfe_tls_root_der() else { return .None }
     let leaf_res: Result<Vec<u8>, tls.CertWriteError> = try tls.cert_leaf_p256(
         "localhost", wfe_tls_validity(), root.view_of(), wfe_tls_key(1u8), wfe_tls_key(2u8), wfe_tls_serial(1u8),
@@ -482,14 +482,18 @@ priv fn wfe_build_tls_server() -> Option<tls.TlsServer> {
     )
     let .Ok(identity) = id_res else { return .None }
     let cfg: tls.ServerConfig = tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] }
-    let srv_res: Result<tls.TlsServer, tls.ServerConfigError> = try tls.TlsServer.from_config(move cfg)
+    let srv_res: Result<tls.Server, str> = try {
+        Result.Ok(tls.Tls.open_server(move cfg)?)
+    } catch {
+        _ => Result.Err("tls server config")
+    }
     match srv_res {
         .Ok(srv) => .Some(srv),
         .Err(_) => .None,
     }
 }
 
-priv fn wfe_build_tls_client() -> Option<tls.Client> {
+priv fn wfe_build_tls_client() -> Option<tls.Client>   {
     let .Some(root) = wfe_tls_root_der() else { return .None }
     let root_pem: Vec<u8> = tls.cert_pem(root.view_of())
     let roots_res: Result<tls.TrustStore, tls.Error> = try tls.TrustStore.from_pem(root_pem.view_of())
@@ -510,7 +514,7 @@ priv fn wfe_tls_done_get(done: std.sync.Shared<std.sync.Mutex<u32>>) -> bool {
     std.sync.Shared.with_mutex<u32, u32>(done, |mut x: u32| -> u32 { x }) != 0u32
 }
 
-priv fn wfe_tls_connect(port: u16) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Clock } {
+priv fn wfe_tls_connect(port: u16) -> Option<tls.io.Stream> needs { tls.Tls, std.sys.Net, std.sys.Clock } {
     let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(vein.ws.SERVER_LOOPBACK), port)
     let fd_opt: Option<std.os.Fd> = try {
         .Some(std.sys.Net.connect(addr, Option.None)?)
@@ -528,8 +532,16 @@ priv fn wfe_tls_connect(port: u16) -> Option<tls.io.Stream> needs { std.sys.Net,
         return .None
     }
     let now: std.time.Timestamp = std.time.Timestamp { ns: 1_800_000_000i64 * 1_000_000_000i64 }
-    let hs: tls.io.Handshake = tls.io.Handshake.from_client_manual(client, move fd, [7u8; 32], now)
+    let hs_res: Result<tls.io.Handshake, tls.Error> = try {
+        Result.Ok(tls.io.Handshake.from_client_manual(client, move fd, [7u8; 32], now)?)
+    } catch {
+        err => Result.Err(err)
+    }
     client.close()
+    let hs: tls.io.Handshake = match hs_res {
+        .Ok(h) => h,
+        .Err(_) => return .None,
+    }
     let stream_opt: Option<tls.io.Stream> = loop (cur: tls.io.Handshake = hs, left: u64 = 3000u64) {
         if left == 0u64 {
             tls.io.Handshake.close(move cur)
@@ -555,7 +567,7 @@ priv fn wfe_tls_connect(port: u16) -> Option<tls.io.Stream> needs { std.sys.Net,
     stream_opt
 }
 
-priv fn wfe_tls_write(move stream: tls.io.Stream, data: [u8]) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Clock } {
+priv fn wfe_tls_write(move stream: tls.io.Stream, data: [u8]) -> (tls.io.Stream, bool) needs { tls.Tls, std.sys.Net, std.sys.Clock } {
     let off: u64 = 0u64
     loop (cur: tls.io.Stream = stream) {
         if off >= data.len { break (cur, true) }
@@ -575,7 +587,7 @@ priv fn wfe_tls_write(move stream: tls.io.Stream, data: [u8]) -> (tls.io.Stream,
     }
 }
 
-priv fn wfe_tls_wait_header(move stream: tls.io.Stream, mut inbox: std.bytes.Bytes) -> (tls.io.Stream, Option<u64>, bool) needs { std.sys.Net, std.sys.Clock } {
+priv fn wfe_tls_wait_header(move stream: tls.io.Stream, mut inbox: std.bytes.Bytes) -> (tls.io.Stream, Option<u64>, bool) needs { tls.Tls, std.sys.Net, std.sys.Clock } {
     loop (cur: tls.io.Stream = stream, left: u64 = 3000u64) {
         let end_opt: Option<u64> = vein.ws.find_header_end(inbox.view_of())
         if end_opt is .Some(end) { break (cur, Option.Some(end), true) }
@@ -593,7 +605,7 @@ priv fn wfe_tls_wait_header(move stream: tls.io.Stream, mut inbox: std.bytes.Byt
     }
 }
 
-priv fn wfe_tls_read_frame(move stream: tls.io.Stream, mut inbox: std.bytes.Bytes) -> (tls.io.Stream, Option<vein.ws.Frame>) needs { std.sys.Net, std.sys.Clock } {
+priv fn wfe_tls_read_frame(move stream: tls.io.Stream, mut inbox: std.bytes.Bytes) -> (tls.io.Stream, Option<vein.ws.Frame>) needs { tls.Tls, std.sys.Net, std.sys.Clock } {
     loop (cur: tls.io.Stream = stream, left: u64 = 3000u64) {
         match vein.ws.parse_frame(inbox.view_of(), .Unmasked, 0u64, .Allow) {
             .Complete { frame, consumed } => {
@@ -618,7 +630,7 @@ priv fn wfe_tls_read_frame(move stream: tls.io.Stream, mut inbox: std.bytes.Byte
     }
 }
 
-priv fn wfe_tls_client_exchange(port: u16, done: std.sync.Shared<std.sync.Mutex<u32>>) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn wfe_tls_client_exchange(port: u16, done: std.sync.Shared<std.sync.Mutex<u32>>) -> bool needs { tls.Tls, std.sys.Net, std.sys.Clock } {
     let stream_opt: Option<tls.io.Stream> = wfe_tls_connect(port)
     let .Some(stream) = stream_opt else { wfe_tls_done_set(done, 1u32); return false }
     let request: str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat\r\n\r\n"
@@ -685,7 +697,7 @@ priv fn wfe_tls_on_ws(mut ws: vein.WsConn) {
 }
 
 test "ws tls: TLS-terminating server upgrades, echoes and closes over TLS 1.3" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
         let .Some(tls_server) = wfe_build_tls_server() else { assert false; return }
         let cfg: vein.ws.WsTlsConfig = vein.ws.WsTlsConfig {
             handshake: vein.ws.HandshakeConfig { subprotocols: ["chat"] },
@@ -776,7 +788,7 @@ priv fn wfe_build_route_hub() -> vein.Engine {
     e
 }
 
-priv fn wfe_wait_members(mut ws: http.WsConn, want: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn wfe_wait_members(mut ws: http.WsConn, want: str) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let tries: u64 = 0u64
     while tries < 100u64 {
         if !vein.ws_send_text(mut ws, "members") { return false }
@@ -789,7 +801,7 @@ priv fn wfe_wait_members(mut ws: http.WsConn, want: str) -> bool needs { std.sys
     false
 }
 
-priv fn wfe_dial_ok(srv: vein.LiveServer, target: str, headers: Vec<(str, str)>) -> Option<http.WsConn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn wfe_dial_ok(srv: vein.LiveServer, target: str, headers: Vec<(str, str)>) -> Option<http.WsConn> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     match vein.ws_dial(srv, target, Option.None, headers) {
         .Ok(conn) => Option.Some(conn),
         .Err(_) => Option.None,
@@ -991,19 +1003,19 @@ priv fn wfe_cluster_reconnect_scenario() -> bool needs { std.sys.Net, std.sys.Po
 }
 
 test "ws cluster: auth token and outbound cap" {
-    provide { std.sys.Host } {
+    provide { tls.Unaudited, std.sys.Host } {
         assert wfe_cluster_auth_cap_scenario()
     }
 }
 
 test "ws cluster: heartbeat timeout retires silent peer" {
-    provide { std.sys.Host } {
+    provide { tls.Unaudited, std.sys.Host } {
         assert wfe_cluster_heartbeat_scenario()
     }
 }
 
 test "ws cluster: auto reconnect reestablishes link" {
-    provide { std.sys.Host } {
+    provide { tls.Unaudited, std.sys.Host } {
         assert wfe_cluster_reconnect_scenario()
     }
 }
@@ -1047,7 +1059,7 @@ test "ws deflate negotiation: validates parameters and negotiates client window 
 }
 
 test "ws route hub: rooms, pub/sub and presence work through WsConn handlers" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
         let ok = vein.live_serve_exchange(wfe_build_route_hub, |srv: vein.LiveServer| -> bool {
             let headers: Vec<(str, str)> = []
             let a_opt: Option<http.WsConn> = wfe_dial_ok(srv, "/ws/lobby", headers)
@@ -1084,7 +1096,7 @@ test "ws route hub: rooms, pub/sub and presence work through WsConn handlers" {
 }
 
 test "ws route hub: header-selected recovery sessions replay missed room frames and honor ack" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
         let ok = vein.live_serve_exchange(wfe_build_route_hub, |srv: vein.LiveServer| -> bool {
             let h1: Vec<(str, str)> = [("X-Session-Id", "route-sess-1")]
             let h2: Vec<(str, str)> = [("X-Session-Id", "route-sess-2")]
@@ -1150,7 +1162,7 @@ priv fn wfe_build_tls_room_route() -> vein.Engine {
 }
 
 test "ws tls route: Engine.run_exchange_tls serves WebSocket upgrades over TLS 1.3" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
         let ok = vein.live_serve_exchange_tls(wfe_build_tls_route, wfe_build_tls_server, |srv: vein.LiveServer| -> bool {
             let stream_opt: Option<tls.io.Stream> = wfe_tls_connect(srv.port)
             let .Some(stream) = stream_opt else { assert false; return false }
@@ -1202,7 +1214,7 @@ test "ws tls route: Engine.run_exchange_tls serves WebSocket upgrades over TLS 1
 }
 
 test "ws tls route: frames sent just before a TLS close reach other sessions" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
         let ok = vein.live_serve_exchange_tls(wfe_build_tls_room_route, wfe_build_tls_server, |srv: vein.LiveServer| -> bool {
             let request: str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
             let obs_stream_opt: Option<tls.io.Stream> = wfe_tls_connect(srv.port)
@@ -1297,7 +1309,7 @@ test "ws tls route: frames sent just before a TLS close reach other sessions" {
 }
 
 test "ws engine: route heartbeat pings and closes unresponsive clients with pong timeout" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
         let ok = vein.live_serve_exchange(wfe_build_heartbeat, |srv: vein.LiveServer| -> bool {
             let fd_opt: Option<std.os.Fd> = wfe_raw_connect(srv.port)
             let .Some(fd) = fd_opt else { return false }
@@ -1332,7 +1344,7 @@ priv fn wfe_ephemeral_port() -> Option<u16> needs { std.sys.Net } {
     p_opt
 }
 
-priv fn wfe_tls_connect_retry(port: u16) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Clock } {
+priv fn wfe_tls_connect_retry(port: u16) -> Option<tls.io.Stream> needs { tls.Tls, std.sys.Net, std.sys.Clock } {
     let attempt: u64 = 0u64
     while attempt < 400u64 {
         match wfe_tls_connect(port) {
@@ -1346,7 +1358,7 @@ priv fn wfe_tls_connect_retry(port: u16) -> Option<tls.io.Stream> needs { std.sy
     Option.None
 }
 
-priv fn wfe_tls_open_room_ws(port: u16) -> Option<(tls.io.Stream, std.bytes.Bytes)> needs { std.sys.Net, std.sys.Clock } {
+priv fn wfe_tls_open_room_ws(port: u16) -> Option<(tls.io.Stream, std.bytes.Bytes)> needs { tls.Tls, std.sys.Net, std.sys.Clock } {
     let stream_opt: Option<tls.io.Stream> = wfe_tls_connect_retry(port)
     let .Some(stream) = stream_opt else { return Option.None }
     let request: str = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
@@ -1381,7 +1393,7 @@ priv fn wfe_tls_open_room_ws(port: u16) -> Option<(tls.io.Stream, std.bytes.Byte
     Option.Some((move s3, move inbox))
 }
 
-priv fn wfe_tls_threads_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn wfe_tls_threads_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bool needs { tls.Tls, std.sys.Net, std.sys.Clock } {
     let a_opt = wfe_tls_open_room_ws(port)
     let .Some(pair_a) = a_opt else { stop_flag.store(1u64, std.sync.Ordering.Release); return false }
     let (a_stream, a_inbox) = pair_a
@@ -1418,10 +1430,10 @@ priv fn wfe_tls_threads_client(port: u16, stop_flag: std.sync.Atomic<u64>) -> bo
 }
 
 test "ws tls threads: sharded TLS front and exchange shards serve WebSocket routes and Hub rooms" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
         let .Some(tls_server) = wfe_build_tls_server() else { assert false; return }
         let .Some(port) = wfe_ephemeral_port() else {
-            tls.TlsServer.close(move tls_server)
+            tls.Tls.close_server(move tls_server)
             assert false
             return
         }

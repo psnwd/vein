@@ -270,7 +270,7 @@ test "jwt bearer middleware verifies signature, claims, and expiry" {
     let e = vein.new()
     e.jwt_hs256(secret, "https://auth.test", "api.test")
     e.get("/me", mx_jwt_claims)
-    provide { std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
+    provide { crypto.Unaudited, std.sys.Stdio.Null, std.sys.MemFs(), std.sys.Clock.Live, vein.VeinApp(move e) } {
         let now_s: i64 = std.time.wall_ns() / 1_000_000_000i64
         let secret_bytes: Vec<u8> = std.bytes.of_str(secret)
         let sk: jwt.SigningKey = jwt.SigningKey.hs256(secret_bytes.view_of())?

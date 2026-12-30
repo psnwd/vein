@@ -67,8 +67,9 @@ e.group("/api") { mut g =>
   or `"immutable"` for `public, max-age=31536000, immutable`); an explicit `cache_control` wins.
   `vein.static_cache_header(options)` returns the effective value. File policy is passed through
   to `http.FileOptions`: `index` (`"index.html"`, empty disables), `cache_control`, `symlinks`
-  (`.Forbid` by default, `.WithinRoot` follows links under the root), `redirect_trailing_slash`,
-  `max_buffered_bytes`, `nosniff` and `sniff_content_type`. `precompressed` and
+  (`.Forbid` by default, `.WithinRoot` follows links under the root), `dotfiles` (`.Forbid` by
+  default, `.WellKnown` allows a leading `/.well-known` segment, `.Allow` allows all dotfiles),
+  `redirect_trailing_slash`, `max_buffered_bytes`, `nosniff` and `sniff_content_type`. `precompressed` and
   `dynamic_compression` are on by default; the fallback, custom 404 and listing are off by
   default, and `static_dir` leaves them off.
 - **Automatic OPTIONS:** `e.auto_options()` answers `OPTIONS` requests for paths with registered

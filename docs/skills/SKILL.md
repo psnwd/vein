@@ -160,11 +160,11 @@ For SSE, WebSockets, chunked responses or real sockets, use the live testkit (`v
 | Plain HTTP | `vein.run(move e, ":8080")` |
 | Drain on SIGINT/SIGTERM | `vein.run_on_signals(move e, ":8080")` |
 | Periodic work / stop hook | `vein.run_with(move e, ":8080", tick_fn)` |
-| SSE + WebSocket | `vein.run_exchange*` with an `http.SseHub` |
+| SSE + WebSocket | `vein.run_exchange*` with an `http.SseHub` and a `tls.Tls` layer (`tls.Unaudited`/`tls.Disabled`) |
 | Graceful stop from a route | `c.request_shutdown()` |
 | External stop | `let stop = e.shutdown_handle(); Shutdown.request(stop)` |
 | Timeouts, conn limits | `e.set_server_config(vein.ServerConfig { ... })` |
-| HTTPS / Unix / HTTP/2 | `e.run_tls`, `e.run_unix`, `e.run_h2`, `e.run_h2_tls` |
+| HTTPS / Unix / HTTP/2 | `e.run_tls`, `e.run_unix`, `e.run_h2`, `e.run_h2_tls` (need `tls.Tls`; TLS takes a `tls.Server` from `tls.Tls.open_server`) |
 | Several listeners, one app | `let e2 = vein.Engine.share(e)` then serve both |
 
 ## Reference files

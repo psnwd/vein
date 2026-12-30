@@ -22,9 +22,10 @@ named in each section.
   `e.static_dir_with(prefix, dir, vein.StaticOptions { directory_listing, listing_sort,
   listing_include_hidden, listing_filter, spa_fallback, not_found, precompressed,
   dynamic_compression, compression_level, compression_min_size, index, cache_control,
-  cache_policy_preset, symlinks, redirect_trailing_slash, max_buffered_bytes, nosniff,
+  cache_policy_preset, symlinks, dotfiles, redirect_trailing_slash, max_buffered_bytes, nosniff,
   sniff_content_type })`; `vein.static_cache_header(options)` returns the effective
-  `Cache-Control` value.
+  `Cache-Control` value. `dotfiles` defaults to `.Forbid` (`.WellKnown` allows a leading
+  `/.well-known`, `.Allow` allows all dotfiles).
 - Automatic `OPTIONS`: `e.auto_options()` / `e.set_auto_options(on)`, `e.auto_options_enabled()`.
 
 ## Context
@@ -227,6 +228,9 @@ blocked worker (timeouts/deadlines are not cancellation); see
 `docs/guides/serving.md#worker-execution-limitations` and
 [`TODO_LATER.md`](../../../../TODO_LATER.md) at the workspace root.
 Transports: `run_tls*`, `run_unix*`, `run_h2`, `run_h2_tls` (plus top-level `vein.` forms).
+Exchange, TLS, Unix and HTTP/2 runners need a `tls.Tls` layer (`tls.Unaudited` or `tls.Disabled`);
+TLS server arguments are `tls.Server` handles from `tls.Tls.open_server(tls.ServerConfig { ... })`.
+The `ws_*` testkit helpers also need `tls.Tls`. In-memory `VeinApp`/`VeinExchange` tests do not.
 Multiple listeners: `vein.Engine.share(e)` clones routes/hooks/config and shares store,
 shutdown, telemetry and cron state; each linear handle needs its own `run*` call or `close`.
 Automatic `OPTIONS`: `e.auto_options()` / `e.set_auto_options(on)`.

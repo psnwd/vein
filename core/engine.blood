@@ -745,6 +745,9 @@ pub struct StaticOptions {
     /// Symlink policy passed to `http.serve_file` (`.Forbid` by default, `.WithinRoot` follows
     /// links that stay inside the root).
     pub symlinks: http.SymlinkPolicy = .Forbid,
+    /// Dot-prefixed path segment policy passed to `http.serve_file` (`.Forbid` by default,
+    /// `.WellKnown` allows a leading `/.well-known` segment, `.Allow` allows all dotfiles).
+    pub dotfiles: http.DotfilePolicy = .Forbid,
     /// Redirect directory requests without a trailing slash.
     pub redirect_trailing_slash: bool = true,
     /// Maximum file size buffered by `http.serve_file` (`0` uses the `pkg/http` default).

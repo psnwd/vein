@@ -287,7 +287,9 @@ loop {
 ## TLS termination
 
 `WsTlsServer` terminates TLS 1.3 for WebSocket engine sessions using `pkg/tls` + `tls.io`
-(`tls.io` is pre-alpha/unaudited, same as Vein's other TLS paths):
+(`tls.io` is pre-alpha/unaudited, same as Vein's other TLS paths). It needs a `tls.Tls` layer
+(for example `provide { tls.Unaudited }`) and a `tls.Server` handle created with
+`tls.Tls.open_server(tls.ServerConfig { ... })`:
 
 ```blood
 let config: vein.ws.WsTlsConfig = vein.ws.WsTlsConfig {
@@ -302,7 +304,7 @@ loop {
 }
 ```
 
-- `bind` / `bind_loopback` take ownership of a configured `tls.TlsServer`; `close` shuts down every
+- `bind` / `bind_loopback` take ownership of a configured `tls.Server`; `close` shuts down every
   TLS stream, listener, poller, identity and hub handle.
 - Handshakes are non-blocking with `handshake_timeout_ms`; connections that time out or fail are
   retired. After TLS is open, the HTTP upgrade handshake, `Hub`/`Connection` lifecycle, heartbeat
@@ -336,7 +338,7 @@ shutdown flag, telemetry, cron state and partitioned WebSocket Hub. If the build
 `Engine.set_websocket_cluster`, the supervisor also owns and polls the cross-process
 `ClusterNode`, so federation works through TLS endpoints without a separate cleartext server. `threads == 0` selects CPU
 parallelism; the `_with` form takes the same `|u64, JobQueue| -> http.TickAction` hook as the
-cleartext threaded entry points. The configured `tls.TlsServer` is shared by the proxy shards and
+cleartext threaded entry points. The configured `tls.Server` is shared by the proxy shards and
 closed when the last shard exits. `Engine.run_exchange_tls` remains available as the
 single-reactor form.
 

@@ -73,7 +73,7 @@ pub fn main() -> u8 {
     // `SseHub.MemoryWithKey` is infallible (a fixed key is fine for an example); in production
     // use `http.SseHub.Memory(http.SseHubConfig {})` and handle its `std.sys.IoError` when the
     // layer is built.
-    provide { std.sys.Host, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([4u8; 16]), http.SseHubConfig {}) } {
+    provide { tls.Unaudited, std.sys.Host, http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([4u8; 16]), http.SseHubConfig {}) } {
         let port: str = std.sys.Env.var("PORT") ?? ":8080"
         let result: Result<(), vein.Error> = try vein.run_exchange_on_signals_with(move e, port, |_ms: u64| -> http.TickAction {
             let n: u64 = ticks.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
