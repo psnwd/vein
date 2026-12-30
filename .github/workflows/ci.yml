@@ -83,13 +83,13 @@ jobs:
                   Dep { name: "vein", source: .Git { url: "file://$GITHUB_WORKSPACE", rev: "$GITHUB_SHA" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
               ]
               grants: [
-                  Grant { via: ["vein", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-                  Grant { via: ["vein", "otel"], caps: [.Clock, .Env, .Random] }
-                  Grant { via: ["vein", "otel.http"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-                  Grant { via: ["vein", "otel.http", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
-                  Grant { via: ["vein", "schedule"], caps: [.Clock] }
-                  Grant { via: ["vein", "tls"], caps: [.Fs] }
-                  Grant { via: ["vein", "tls.io"], caps: [.Fs, .Net] }
+                  Grant { source: .Blood, via: ["vein", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+                  Grant { source: .Blood, via: ["vein", "otel"], caps: [.Clock, .Env, .Random] }
+                  Grant { source: .Blood, via: ["vein", "otel.http"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+                  Grant { source: .Blood, via: ["vein", "otel.http", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
+                  Grant { source: .Blood, via: ["vein", "schedule"], caps: [.Clock] }
+                  Grant { source: .Blood, via: ["vein", "tls"], caps: [.Fs] }
+                  Grant { source: .Blood, via: ["vein", "tls.io"], caps: [.Fs, .Net] }
               ]
           }
           EOF

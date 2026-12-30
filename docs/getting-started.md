@@ -119,11 +119,11 @@ Package {
               caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     grants: [
-        Grant { via: ["vein", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["vein", "otel"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["vein", "schedule"], caps: [.Clock] }
-        Grant { via: ["vein", "tls"], caps: [.Fs] }
-        Grant { via: ["vein", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["vein", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { source: .Blood, via: ["vein", "otel"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { source: .Blood, via: ["vein", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["vein", "tls"], caps: [.Fs] }
+        Grant { source: .Blood, via: ["vein", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
