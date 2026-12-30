@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/psnwd/vein.svg)](https://bloodpkg.org/pkg/psnwd/vein/)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/vein-logo-horizontal-dark.svg">
