@@ -29,7 +29,7 @@ pub enum ServerEvent {
 
 struct ServerConn {
     key: u64,
-    fd_raw: i32,
+    fd: std.os.Fd,
     hub_id: u64 = 0u64,
     handshaken: bool = false,
     handshake_buf: Vec<u8> = [],
@@ -40,26 +40,18 @@ struct ServerConn {
 
 /// Listening WebSocket server. Linear: consume with `Server.close(server)`.
 pub struct Server {
-    listener_raw: i32,
+    listener: std.os.Fd,
     port: u16,
     poller: std.sys.Poller,
     hub: Hub,
-    connections: Map<u64, ServerConn>,
+    connections: std.SlotMap<ServerConn>,
+    conn_keys: Map<u64, std.SlotMap.Key<ServerConn>>,
     next_key: u64,
     config: ServerConfig,
 }
 
 fn server_now_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000u64
-}
-
-fn server_close_raw(move raw: i32) needs { std.sys.Net } {
-    let fd: std.os.Fd = std.os.from_raw(raw)
-    std.sys.Net.close_quiet(move fd)
-}
-
-fn server_listen_socket(listener_raw: i32) -> std.os.Fd {
-    std.os.from_raw(listener_raw)
 }
 
 pub fn Server.bind(addr_bits: u32, port: u16, config: ServerConfig) -> Result<Server, std.sys.IoError> needs { std.sys.Net, std.sys.Poll } {
@@ -83,12 +75,12 @@ pub fn Server.bind(addr_bits: u32, port: u16, config: ServerConfig) -> Result<Se
             return Result.Err(err)
         },
     }
-    let raw: i32 = std.os.into_raw(move lfd)
+    let raw: i32 = lfd.borrow().raw_fd()
     let poll_open: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
     let poller: std.sys.Poller = match poll_open {
         .Ok(p) => p,
         .Err(err) => {
-            server_close_raw(move raw)
+            std.sys.Net.close_quiet(move lfd)
             return Result.Err(err)
         },
     }
@@ -99,16 +91,17 @@ pub fn Server.bind(addr_bits: u32, port: u16, config: ServerConfig) -> Result<Se
                 .Ok(_) => {},
                 .Err(_) => {},
             }
-            server_close_raw(move raw)
+            std.sys.Net.close_quiet(move lfd)
             return Result.Err(err)
         },
     }
     let srv: Server = Server {
-        listener_raw: raw,
+        listener: move lfd,
         port: bound_port,
         poller,
         hub: Hub.new(),
-        connections: Map.new(),
+        connections: std.SlotMap.new<ServerConn>(),
+        conn_keys: Map.new(),
         next_key: 1u64,
         config: config.clone(),
     }
@@ -127,19 +120,30 @@ pub fn Server.hub_handle(s: Server) -> Hub {
     Hub.share(s.hub)
 }
 
+priv fn server_insert_conn(mut s: Server, move sc: ServerConn) {
+    let key: u64 = sc.key
+    let slot_key: std.SlotMap.Key<ServerConn> = std.SlotMap.insert(mut s.connections, move sc)
+    s.conn_keys.insert(key, slot_key)
+}
+
 fn server_remove_conn(mut s: Server, key: u64) -> Option<ServerConn> {
-    s.connections.remove(key)
+    let slot_opt: Option<std.SlotMap.Key<ServerConn>> = s.conn_keys.remove(key)
+    match slot_opt {
+        .Some(slot_key) => std.SlotMap.remove(mut s.connections, slot_key),
+        .None => Option.None,
+    }
 }
 
 fn server_retire(mut s: Server, move sc: ServerConn) needs { std.sys.Net, std.sys.Poll } {
-    match try std.sys.Poll.deregister(mut s.poller, sc.fd_raw) {
+    let hub_id: u64 = sc.hub_id
+    match try std.sys.Poll.deregister(mut s.poller, sc.fd.borrow().raw_fd()) {
         .Ok(_) => {},
         .Err(_) => {},
     }
-    if sc.hub_id > 0u64 {
-        let _ = Hub.remove(s.hub, sc.hub_id)
+    if hub_id > 0u64 {
+        let _ = Hub.remove(s.hub, hub_id)
     }
-    server_close_raw(sc.fd_raw)
+    std.sys.Net.close_quiet(move sc.fd)
 }
 
 fn server_interest(want_write: bool) -> std.sys.Interest {
@@ -149,7 +153,7 @@ fn server_interest(want_write: bool) -> std.sys.Interest {
 fn server_refresh_interest(mut s: Server, mut sc: ServerConn) needs { std.sys.Poll } {
     let want: bool = sc.pending_tx.len() > 0u64
     if want == sc.want_write { return }
-    match try std.sys.Poll.modify(mut s.poller, sc.fd_raw, std.sys.Token { raw: sc.key }, server_interest(want)) {
+    match try std.sys.Poll.modify(mut s.poller, sc.fd.borrow().raw_fd(), std.sys.Token { raw: sc.key }, server_interest(want)) {
         .Ok(_) => { sc.want_write = want },
         .Err(_) => {},
     }
@@ -166,9 +170,7 @@ fn server_flush_conn(mut s: Server, mut sc: ServerConn) -> bool needs { std.sys.
             if batch.len() > 0u64 { sc.pending_tx.push_bytes(batch.view_of()) }
         }
         if sc.pending_tx.len() == 0u64 { break }
-        let fd: std.os.Fd = std.os.from_raw(sc.fd_raw)
-        let send_res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, sc.pending_tx, 0u64)
-        let _ = std.os.into_raw(move fd)
+        let send_res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(sc.fd, sc.pending_tx, 0u64)
         match send_res {
             .Ok(n) => {
                 if n == 0u64 { break }
@@ -199,9 +201,7 @@ fn server_reject_handshake(mut sc: ServerConn, error: HandshakeError, mut events
 fn server_accept(mut s: Server, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
     let _ = now_ms
     loop {
-        let fd: std.os.Fd = server_listen_socket(s.listener_raw)
-        let accept_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(fd)
-        let _ = std.os.into_raw(move fd)
+        let accept_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(s.listener)
         match accept_res {
             .Ok(client_fd) => {
                 if s.connections.len() >= s.config.max_connections {
@@ -217,20 +217,22 @@ fn server_accept(mut s: Server, now_ms: u64) needs { std.sys.Net, std.sys.Poll }
                 }
                 let key: u64 = s.next_key
                 s.next_key += 1u64
-                let raw: i32 = std.os.into_raw(move client_fd)
-                let sc: ServerConn = ServerConn {
-                    key,
-                    fd_raw: raw,
-                    hub_id: 0u64,
-                    handshaken: false,
-                    handshake_buf: [],
-                    pending_tx: std.bytes.Bytes.new(),
-                    want_write: false,
-                    close_after_flush: false,
-                }
+                let raw: i32 = client_fd.borrow().raw_fd()
                 match try std.sys.Poll.register(mut s.poller, raw, std.sys.Token { raw: key }, std.sys.Interest.of(.Readable)) {
-                    .Ok(_) => { s.connections.insert(key, move sc) },
-                    .Err(_) => { server_close_raw(move raw) },
+                    .Ok(_) => {
+                        let sc: ServerConn = ServerConn {
+                            key,
+                            fd: move client_fd,
+                            hub_id: 0u64,
+                            handshaken: false,
+                            handshake_buf: [],
+                            pending_tx: std.bytes.Bytes.new(),
+                            want_write: false,
+                            close_after_flush: false,
+                        }
+                        server_insert_conn(mut s, move sc)
+                    },
+                    .Err(_) => { std.sys.Net.close_quiet(move client_fd) },
                 }
             },
             .Err(err) => {
@@ -298,9 +300,7 @@ fn server_read_conn(mut s: Server, mut sc: ServerConn, now_ms: u64, mut events: 
         let mut_borrow = reads
         let _ = mut_borrow
         let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
-        let fd: std.os.Fd = std.os.from_raw(sc.fd_raw)
-        let recv_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, 65_536u64)
-        let _ = std.os.into_raw(move fd)
+        let recv_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(sc.fd, mut chunk, 65_536u64)
         match recv_res {
             .Ok(0) => {
                 if sc.hub_id > 0u64 && Hub.has_connection(s.hub, sc.hub_id) {
@@ -351,7 +351,7 @@ priv fn server_handle_conn_event(
     mut events: Vec<ServerEvent>,
 ) needs { std.sys.Net, std.sys.Poll } {
     let _ = writable
-    let sc_opt: Option<ServerConn> = s.connections.remove(key)
+    let sc_opt: Option<ServerConn> = server_remove_conn(mut s, key)
     let .Some(sc) = sc_opt else { return }
     if error {
         if sc.handshaken && sc.hub_id > 0u64 && Hub.has_connection(s.hub, sc.hub_id) {
@@ -376,7 +376,7 @@ priv fn server_handle_conn_event(
     }
     let flushed: bool = server_flush_conn(mut s, mut sc)
     if flushed && !sc.close_after_flush {
-        s.connections.insert(key, move sc)
+        server_insert_conn(mut s, move sc)
     } else if flushed && sc.close_after_flush {
         server_retire(mut s, move sc)
     } else {
@@ -385,23 +385,23 @@ priv fn server_handle_conn_event(
 }
 
 fn server_flush_one(mut s: Server, key: u64) needs { std.sys.Net, std.sys.Poll } {
-    let sc_opt: Option<ServerConn> = s.connections.remove(key)
+    let sc_opt: Option<ServerConn> = server_remove_conn(mut s, key)
     let .Some(sc) = sc_opt else { return }
     let alive: bool = server_flush_conn(mut s, mut sc)
     if alive {
-        s.connections.insert(key, move sc)
+        server_insert_conn(mut s, move sc)
     } else {
         server_retire(mut s, move sc)
     }
 }
 
 fn server_mark_closed_by_hub(mut s: Server, hub_id: u64) {
-    let keys: Vec<u64> = s.connections.keys()
+    let keys: Vec<u64> = s.conn_keys.keys()
     for key in keys {
-        let sc_opt: Option<ServerConn> = s.connections.remove(key)
+        let sc_opt: Option<ServerConn> = server_remove_conn(mut s, key)
         let .Some(sc) = sc_opt else { continue }
         if sc.hub_id == hub_id { sc.close_after_flush = true }
-        s.connections.insert(key, move sc)
+        server_insert_conn(mut s, move sc)
     }
 }
 
@@ -432,7 +432,7 @@ pub fn Server.poll(mut s: Server, timeout_ms: u64) -> Vec<ServerEvent> needs { s
         }
         events.push(ServerEvent.Conn { id, event: move cev })
     }
-    let keys: Vec<u64> = s.connections.keys()
+    let keys: Vec<u64> = s.conn_keys.keys()
     for key in keys {
         server_flush_one(mut s, key)
     }
@@ -473,19 +473,12 @@ pub fn Server.leave_room(mut s: Server, id: u64, room: str) -> bool {
 
 /// Closes every connection, the listener and the poller, and releases the server's hub handle.
 pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
-    let keys: Vec<u64> = s.connections.keys()
-    let conns: Map<u64, ServerConn> = s.connections
-    let mut_conns = conns
-    for key in keys {
-        match mut_conns.remove(key) {
-            .Some(sc) => {
-                if sc.hub_id > 0u64 { let _ = Hub.remove(s.hub, sc.hub_id) }
-                server_close_raw(sc.fd_raw)
-            },
-            .None => {},
-        }
+    let conns: Vec<ServerConn> = std.SlotMap.into_values(move s.connections)
+    for sc in move conns {
+        if sc.hub_id > 0u64 { let _ = Hub.remove(s.hub, sc.hub_id) }
+        std.sys.Net.close_quiet(move sc.fd)
     }
-    match try std.sys.Poll.deregister(mut s.poller, s.listener_raw) {
+    match try std.sys.Poll.deregister(mut s.poller, s.listener.borrow().raw_fd()) {
         .Ok(_) => {},
         .Err(_) => {},
     }
@@ -493,6 +486,6 @@ pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
         .Ok(_) => {},
         .Err(_) => {},
     }
-    server_close_raw(s.listener_raw)
+    std.sys.Net.close_quiet(move s.listener)
     Hub.release(s.hub)
 }

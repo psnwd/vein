@@ -100,7 +100,7 @@ pub struct WsConn {
 /// and request snapshot stay in the layer behind [[WsControl]].
 pub struct WsJob {
     pub key: u64,
-    pub fd_raw: i32,
+    pub fd: std.os.Fd,
     pub buffered: std.bytes.Bytes,
     pub max_message: u64 = 1_048_576u64,
     pub deflate: bool = false,

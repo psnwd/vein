@@ -13,10 +13,23 @@ version heading before tagging a release.
 
 ### Added
 
-- **Blood 0.0.28 support**: toolchain, CI setup and lockfiles updated to Blood `0.0.28`.
-  Documentation notes the new cross-platform `tls.awslc` / `crypto.awslc` native backends
-  alongside `tls.Unaudited` / `crypto.Unaudited`; OTLP exports inherit Blood's default
-  `OTel-OTLP-Exporter-blood/0.0.28` `User-Agent`.
+- **Blood 0.0.30 support**: toolchain, CI setup and lockfiles updated to Blood `0.0.30`
+  (including the `0.0.29` API migration). Documentation notes the cross-platform
+  `tls.awslc` / `crypto.awslc` native backends alongside `tls.Unaudited` / `crypto.Unaudited`;
+  OTLP exports inherit Blood's default `OTel-OTLP-Exporter-blood/0.0.30` `User-Agent`.
+
+### Changed
+
+- **Blood 0.0.29 runtime migration**: Vein internals now use owned `std.os.Fd` /
+  `std.os.BorrowedFd` descriptors and `std.SlotMap` backing for live WebSocket sessions,
+  WebSocket cluster peers and standalone WebSocket server connections instead of raw
+  descriptor integers and `std.os.from_raw` (applications need no `std.os.Libc` / `ffi`
+  capability). `http.SocketTransport` borrows its listener, WebSocket upgrades decline
+  detached custom-transport connections through `http.DetachedConn.into_fd`'s `Result`, and
+  the removed `http.FetchError.UnsupportedAddress` match arms are gone.
+- JWT bearer middleware now uses Blood's `jwt.Validation.AudiencePolicy`: a configured
+  `audience` requires that audience claim (`Contains`), while an empty `audience` keeps the
+  previous permissive behavior (`Any`) instead of rejecting tokens that carry an `aud` claim.
 
 ## [0.2.3] - 2026-12-30
 

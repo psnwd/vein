@@ -231,7 +231,7 @@ Transports: `run_tls*`, `run_unix*`, `run_h2`, `run_h2_tls` (plus top-level `vei
 Exchange, TLS, Unix and HTTP/2 runners need a `tls.Tls` layer (`tls.Unaudited` or `tls.Disabled`);
 TLS server arguments are `tls.Server` handles from `tls.Tls.open_server(tls.ServerConfig { ... })`.
 The `ws_*` testkit helpers also need `tls.Tls`. In-memory `VeinApp`/`VeinExchange` tests do not.
-On Blood 0.0.28 the native cross-platform backends are `tls.awslc.Live` (with `tls.awslc.Sys`)
+On Blood 0.0.30 the native cross-platform backends are `tls.awslc.Live` (with `tls.awslc.Sys`)
 and `crypto.awslc.Live` (with `crypto.awslc.Sys`).
 Multiple listeners: `vein.Engine.share(e)` clones routes/hooks/config and shares store,
 shutdown, telemetry and cron state; each linear handle needs its own `run*` call or `close`.

@@ -61,7 +61,6 @@ priv fn tr_wait(mut sock: http.H2Socket, id: u32, deadline: u64) -> Option<http.
             | http.FetchError.BadRedirect { .. }
             | http.FetchError.NoAddress { .. }
             | http.FetchError.BadAddress { .. }
-            | http.FetchError.UnsupportedAddress { .. }
             | http.FetchError.PrivateAddress { .. }
             | http.FetchError.Timeout { .. }
             | http.FetchError.Cancelled { .. }
@@ -114,7 +113,6 @@ priv fn tr_client_check(port: u16) -> bool needs { tls.Tls, std.sys.Net, std.sys
             | http.FetchError.BadRedirect { .. }
             | http.FetchError.NoAddress { .. }
             | http.FetchError.BadAddress { .. }
-            | http.FetchError.UnsupportedAddress { .. }
             | http.FetchError.PrivateAddress { .. }
             | http.FetchError.Timeout { .. }
             | http.FetchError.Cancelled { .. }
@@ -149,7 +147,6 @@ priv fn tr_client_check(port: u16) -> bool needs { tls.Tls, std.sys.Net, std.sys
             | http.FetchError.BadRedirect { .. }
             | http.FetchError.NoAddress { .. }
             | http.FetchError.BadAddress { .. }
-            | http.FetchError.UnsupportedAddress { .. }
             | http.FetchError.PrivateAddress { .. }
             | http.FetchError.Timeout { .. }
             | http.FetchError.Cancelled { .. }
@@ -187,7 +184,6 @@ priv fn tr_client_check(port: u16) -> bool needs { tls.Tls, std.sys.Net, std.sys
             | http.FetchError.BadRedirect { .. }
             | http.FetchError.NoAddress { .. }
             | http.FetchError.BadAddress { .. }
-            | http.FetchError.UnsupportedAddress { .. }
             | http.FetchError.PrivateAddress { .. }
             | http.FetchError.Timeout { .. }
             | http.FetchError.Cancelled { .. }
@@ -226,7 +222,6 @@ priv fn tr_flush(mut sock: http.H2Socket, deadline: u64) -> bool needs { tls.Tls
             | http.FetchError.BadRedirect { .. }
             | http.FetchError.NoAddress { .. }
             | http.FetchError.BadAddress { .. }
-            | http.FetchError.UnsupportedAddress { .. }
             | http.FetchError.PrivateAddress { .. }
             | http.FetchError.Timeout { .. }
             | http.FetchError.Cancelled { .. }
@@ -464,7 +459,6 @@ priv fn tr_tls_client_check(port: u16) -> bool needs { tls.Tls, std.sys.Net, std
             | http.FetchError.BadRedirect { .. }
             | http.FetchError.NoAddress { .. }
             | http.FetchError.BadAddress { .. }
-            | http.FetchError.UnsupportedAddress { .. }
             | http.FetchError.PrivateAddress { .. }
             | http.FetchError.Timeout { .. }
             | http.FetchError.Cancelled { .. }

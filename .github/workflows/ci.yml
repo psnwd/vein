@@ -24,9 +24,9 @@ jobs:
         with:
           fetch-depth: 0
       - name: Set up Blood
-        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+        uses: anomalyco/blood/.github/actions/setup-blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 # v0.0.30
         with:
-          version: "0.0.28"
+          version: "0.0.30"
       - name: Fetch locked packages
         run: blood pkg fetch
       - name: Check embedded browser assets are current
@@ -69,9 +69,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Set up Blood
-        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+        uses: anomalyco/blood/.github/actions/setup-blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 # v0.0.30
         with:
-          version: "0.0.28"
+          version: "0.0.30"
       - name: Add Vein to a fresh package and check it
         run: |
           set -euo pipefail

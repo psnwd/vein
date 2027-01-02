@@ -1,7 +1,7 @@
 /// The `vein` workspace: the framework package at this root plus the runnable `examples`
 /// member. Kept here so a checkout of the `vein` repository alone can run `blood test`.
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: [".", "examples"]
     grants: [
         Grant { via: ["otel.http", "log"], caps: [.Clock, .Env, .Fs, .Stdio], source: .Blood }

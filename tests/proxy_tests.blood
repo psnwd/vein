@@ -172,16 +172,17 @@ test "proxy: buffered VeinApp layer answers 501 and pipe config accessors work" 
 // Live end-to-end splice over loopback: vein Exchange + PipeLane.Live -> raw upstream HTTP server
 // ---------------------------------------------------------------------------
 
-priv fn px_upstream_once(raw_fd: i32) -> bool needs { std.sys.Net } {
-    let listener: std.os.Fd = std.os.from_raw(raw_fd)
-    defer std.sys.Net.close_quiet(move listener)
+priv fn px_upstream_once(listener: std.os.BorrowedFd) -> bool needs { std.sys.Net } {
     let conn_opt: Option<std.os.Fd> = try {
-        .Some(std.sys.Net.accept(listener)?)
+        .Some(std.sys.Net.accept_nonblocking_borrowed(listener)?)
     } catch {
         std.sys.IoError { .. } => .None,
     }
     let .Some(conn) = conn_opt else { return false }
     defer std.sys.Net.close_quiet(move conn)
+    // `accept_nonblocking_borrowed` returns a non-blocking socket; this blocking test helper
+    // wants the blocking behavior of `Net.accept` for its simple request loop.
+    std.sys.Net.set_nonblocking(conn, false) ?? ()
     let got: std.bytes.Bytes = std.bytes.Bytes.new()
     let hdr_end: u64 = 0u64
     let clen: u64 = 0u64
@@ -324,7 +325,8 @@ test "proxy: live Exchange with PipeLane.Live splices an upstream response" {
             assert false
             return
         }
-        let up_raw: i32 = std.os.into_raw(move up_l)
+        defer std.sys.Net.close_quiet(move up_l)
+        let up_borrow: std.os.BorrowedFd = up_l.borrow()
 
         let v_l: std.os.Fd = http.listen_on(http.LOOPBACK, 0u16)?
         defer std.sys.Net.close_quiet(move v_l)
@@ -342,7 +344,7 @@ test "proxy: live Exchange with PipeLane.Live splices an upstream response" {
         let pipe_cfg: http.PipeConfig = default_proxy_pipe_config()
 
         let ok: bool = scope {
-            let t_up = fork { px_upstream_once(up_raw) }
+            let t_up = fork { px_upstream_once(up_borrow) }
             let t_cli = fork { px_client_roundtrip(vein_port) }
             let srv_ok: bool = true
             provide { tls.Unaudited, VeinExchange(move e), http.WorkerLane.None, http.PipeLane.Live(pipe_cfg) } {

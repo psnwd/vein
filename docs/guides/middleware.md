@@ -58,7 +58,7 @@
   `Vary: Accept-Encoding`; `HEAD`, `204`/`304`, `c.file`, and chunked streams are left alone.
 - `e.compress()` / `e.compress_with(level, min_size)`: response compression negotiated over
   brotli, zstd, gzip and deflate (zlib) using the client's `Accept-Encoding` q-values (ties
-  prefer brotli, then zstd, then gzip, then deflate). Brotli is available through Blood 0.0.28's
+  prefer brotli, then zstd, then gzip, then deflate). Brotli is available through Blood 0.0.30's
   `pkg/brotli`. Like `gzip`, it skips small bodies, non-compressible types, `HEAD`,
   `204`/`304`, already encoded bodies and `c.file`, but it also compresses queued
   `c.stream_write` chunks into one encoded body. Lazily produced `stream_from` routes and
@@ -173,6 +173,8 @@
   Verifies signature, algorithm allowlist, `exp`, optional `iss`/`aud`/`typ`, and leeway; sets
   `"user"` (the `sub`), `"jwt.sub"`, `"jwt.iss"`, `"jwt.aud"`, `"jwt.jti"`, and
   `"auth_method": "bearer"`. Failures answer `401` with a `WWW-Authenticate: Bearer ...` challenge.
+  A configured `audience` requires the token's `aud` claim to contain it; when `audience` is
+  empty, any (or absent) `aud` claim is accepted.
   JWT verification uses the wall-clock time sampled when the request started (`c.now_unix()`).
   Verified claims are memoized per engine in a bounded cache keyed by token and namespaced by the
   verifying config (secret, algorithm, issuer, audience, leeway, typ), so repeated requests skip
@@ -180,7 +182,7 @@
   stored `fn(mut Context)` handlers cannot carry `needs`, the middleware runs JWT verification
   with the pure-Blood `crypto.Unaudited` layer internally; provide a `crypto.Crypto` layer in
   `main` for application code that signs or verifies JWTs directly (`crypto.awslc.Live` with
-  `crypto.awslc.Sys` is the native AWS-LC option in Blood 0.0.28).
+  `crypto.awslc.Sys` is the native AWS-LC option in Blood 0.0.30).
 - `e.csrf()` / `e.csrf_with(CsrfConfig { ... })`: double-submit-cookie CSRF protection. Safe
   methods (`GET`/`HEAD`/`OPTIONS`/`TRACE`) ensure a token cookie (readable by JavaScript,
   `SameSite=Lax`) and expose it through `c.csrf_token()`. Unsafe methods must echo the cookie in

@@ -148,11 +148,12 @@ priv fn effective_threads(threads: u64) -> u64 needs { std.tasks.Tasks } {
 /// shared listener non-blockingly, flushes cron/SSE/WebSocket work, and drains when the shared
 /// shutdown flag is requested. Does not invoke the user tick hook (the supervisor does that).
 priv fn exchange_shard_serve(
-    lraw: i32,
+    listener: std.os.BorrowedFd,
     options: http.ServeOptions,
     has_sse: bool,
     stop: Shutdown,
 ) -> u64 needs { http.Exchange, http.SseHub, http.WorkerLane, http.PipeLane, WsControl, CronControl, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lraw: i32 = listener.raw_fd()
     let router_res: Result<http.Router, http.RouteConflict> = try http.compile_exchange()
     let router: http.Router = match router_res {
         .Ok(r) => r,
@@ -163,7 +164,7 @@ priv fn exchange_shard_serve(
         let session: http.ExchangeSession = http.ExchangeSession.new()
         defer session.close()
         let r: http.Reactor = http.Reactor.open(options.config, lraw, max_conns)?
-        let transport: http.SocketTransport = http.SocketTransport { listener: lraw }
+        let transport: http.SocketTransport = http.SocketTransport { listener: listener }
         let rid: u64 = r.id()
         defer r.close_sockets(transport)
         defer r.release_pipe_lane()
@@ -182,7 +183,8 @@ priv fn exchange_shard_serve(
             let date_cache: http.DateCache = http.DateCache.new()
             let ws_poll: std.sys.Poller = std.sys.Poll.open()?
             defer close_poller_quiet(mut ws_poll)
-            let ws_live: Map<u64, WsLive> = Map.new()
+            let ws_live: WsLiveTable = new_ws_live_table()
+            defer ws_live_table_dispose(move ws_live)
             let ws_events: Vec<std.sys.PollEvent> = []
             let ws_hub: vein.ws.Hub = WsControl.hub_handle()
             defer vein.ws.Hub.release(move ws_hub)
@@ -194,7 +196,7 @@ priv fn exchange_shard_serve(
             while true {
                 let before_ms: u64 = std.sys.Clock.now() / 1_000_000u64
                 let cron_next: Option<u64> = CronControl.next_ms()
-                let wait_cap: Option<u64> = exchange_shutdown_wait_cap(stopping, r.is_draining(), ws_live.len(), Option.None, before_ms, 0u64, cron_next)
+                let wait_cap: Option<u64> = exchange_shutdown_wait_cap(stopping, r.is_draining(), ws_live_table_len(ws_live), Option.None, before_ms, 0u64, cron_next)
                 r.wait_until(before_ms, wait_cap)?
                 let cur: http.Now = date_cache.now()
                 if !r.is_draining() {
@@ -213,7 +215,7 @@ priv fn exchange_shard_serve(
                     r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
                     ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
                 }
-                if r.is_drained() && ws_live.len() == 0u64 { break }
+                if r.is_drained() && ws_live_table_len(ws_live) == 0u64 { break }
             }
             Result.Ok(MT_SHARD_OK)
         }
@@ -230,7 +232,7 @@ priv fn exchange_shard_serve(
 priv fn exchange_shard_run_plain(
     build: (mut Engine) -> (),
     move shared: EngineShared,
-    lraw: i32,
+    listener: std.os.BorrowedFd,
     options: http.ServeOptions,
     pipe_cfg: http.PipeConfig,
     has_sse: bool,
@@ -239,7 +241,7 @@ priv fn exchange_shard_run_plain(
     build(mut seed)
     let stop: Shutdown = Engine.shutdown_handle(seed)
     let code: u64 = provide { VeinExchange(move seed), http.WorkerLane.None, http.DnsLookup, http.PipeLane.Live(pipe_cfg) } {
-        exchange_shard_serve(lraw, options, has_sse, stop)
+        exchange_shard_serve(listener, options, has_sse, stop)
     }
     if code != MT_SHARD_OK {
         Shutdown.request(stop)
@@ -253,7 +255,7 @@ priv fn exchange_shard_run_plain(
 priv fn exchange_shard_run_workers(
     build: (mut Engine) -> (),
     move shared: EngineShared,
-    lraw: i32,
+    listener: std.os.BorrowedFd,
     options: http.ServeOptions,
     pipe_cfg: http.PipeConfig,
     has_sse: bool,
@@ -281,7 +283,7 @@ priv fn exchange_shard_run_workers(
     let code: u64 = scope {
         let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
         let served: u64 = provide { VeinExchange(move seed), http.WorkerLane.FromPool(pool), http.DnsLookup, http.PipeLane.Live(pipe_cfg) } {
-            exchange_shard_serve(lraw, options, has_sse, stop)
+            exchange_shard_serve(listener, options, has_sse, stop)
         }
         pool.close()
         let _joined: () = pool_task.join_ok()
@@ -402,7 +404,7 @@ priv fn mt_serve_bound(
         .Ok(fd) => fd,
         .Err(code) => return code,
     }
-    let lraw: i32 = listener.borrow().raw_fd()
+    let listener_borrow: std.os.BorrowedFd = listener.borrow()
     let sig_opt: Option<std.sys.SignalWatcher> = if watch_signals {
         open_stop_signals()
     } else {
@@ -443,9 +445,9 @@ priv fn mt_serve_bound(
             let handle: std.tasks.Task<u64, std.tasks.NoError> = fork {
                 let shard_shared: EngineShared = EngineShared.share(shared)
                 let code: u64 = if use_workers {
-                    exchange_shard_run_workers(build, move shard_shared, lraw, run_options, pipe_cfg, has_sse)
+                    exchange_shard_run_workers(build, move shard_shared, listener_borrow, run_options, pipe_cfg, has_sse)
                 } else {
-                    exchange_shard_run_plain(build, move shard_shared, lraw, run_options, pipe_cfg, has_sse)
+                    exchange_shard_run_plain(build, move shard_shared, listener_borrow, run_options, pipe_cfg, has_sse)
                 }
                 let _ = done.fetch_add(1u64, std.sync.Ordering.AcqRel)
                 code
@@ -635,8 +637,8 @@ priv fn mt_tls_serve_bound(
             return code
         },
     }
-    let int_raw: i32 = internal_listener.borrow().raw_fd()
-    let ext_raw: i32 = external_listener.borrow().raw_fd()
+    let int_borrow: std.os.BorrowedFd = internal_listener.borrow()
+    let ext_borrow: std.os.BorrowedFd = external_listener.borrow()
     let sig_opt: Option<std.sys.SignalWatcher> = if watch_signals {
         open_stop_signals()
     } else {
@@ -675,9 +677,9 @@ priv fn mt_tls_serve_bound(
             let handle: std.tasks.Task<u64, std.tasks.NoError> = fork {
                 let shard_shared: EngineShared = EngineShared.share(shared)
                 let code: u64 = if use_workers {
-                    exchange_shard_run_workers(build, move shard_shared, int_raw, run_options, pipe_cfg, has_sse)
+                    exchange_shard_run_workers(build, move shard_shared, int_borrow, run_options, pipe_cfg, has_sse)
                 } else {
-                    exchange_shard_run_plain(build, move shard_shared, int_raw, run_options, pipe_cfg, has_sse)
+                    exchange_shard_run_plain(build, move shard_shared, int_borrow, run_options, pipe_cfg, has_sse)
                 }
                 let _ = done.fetch_add(1u64, std.sync.Ordering.AcqRel)
                 code
@@ -689,7 +691,7 @@ priv fn mt_tls_serve_bound(
                 let pserver: std.sync.Shared<std.sync.Mutex<tls.Server>> = std.sync.Shared.share<std.sync.Mutex<tls.Server>>(server_shared)
                 let pstop: Shutdown = Shutdown { flag: std.sync.Shared.share<std.sync.Mutex<ShutdownFlag>>(shared.shutdown) }
                 let perr: Shutdown = Shutdown { flag: std.sync.Shared.share<std.sync.Mutex<ShutdownFlag>>(shared.shutdown) }
-                let code: u64 = tls_proxy_shard_serve(ext_raw, backend_port, move pserver, move pstop, run_options)
+                let code: u64 = tls_proxy_shard_serve(ext_borrow, backend_port, move pserver, move pstop, run_options)
                 if code != MT_SHARD_OK { Shutdown.request(perr) }
                 Shutdown.release(move perr)
                 let _ = done.fetch_add(1u64, std.sync.Ordering.AcqRel)

@@ -7,7 +7,7 @@ namespace vein
 
 priv struct WsLive {
     priv key: u64,
-    priv fd_raw: i32,
+    priv fd: std.os.Fd,
     priv conn: vein.ws.Connection,
     /// Mirror `vein.ws.Hub` connection id for route Hub features (`0` in legacy driver tests).
     priv hub_id: u64 = 0u64,
@@ -18,6 +18,46 @@ priv struct WsLive {
     priv ending: bool,
 }
 
+/// Live WebSocket sessions keyed by their session id. `std.Map` cannot hold the linear
+/// `std.os.Fd` inside `WsLive`, so slots live in a `std.SlotMap` and the key index stores only
+/// the copyable slot keys.
+priv struct WsLiveTable {
+    priv slots: std.SlotMap<WsLive>,
+    priv index: Map<u64, std.SlotMap.Key<WsLive>>,
+}
+
+priv fn new_ws_live_table() -> WsLiveTable {
+    WsLiveTable { slots: std.SlotMap.new<WsLive>(), index: Map.new<u64, std.SlotMap.Key<WsLive>>() }
+}
+
+priv fn ws_live_table_len(t: WsLiveTable) -> u64 { t.slots.len() }
+
+priv fn ws_live_table_keys(t: WsLiveTable) -> Vec<u64> { t.index.keys() }
+
+priv fn ws_live_table_insert(mut t: WsLiveTable, key: u64, move live: WsLive) {
+    let slot_key: std.SlotMap.Key<WsLive> = std.SlotMap.insert(mut t.slots, move live)
+    t.index.insert(key, slot_key)
+}
+
+priv fn ws_live_table_remove(mut t: WsLiveTable, key: u64) -> Option<WsLive> {
+    let slot_opt: Option<std.SlotMap.Key<WsLive>> = t.index.remove(key)
+    match slot_opt {
+        .Some(slot_key) => std.SlotMap.remove(mut t.slots, slot_key),
+        .None => Option.None,
+    }
+}
+
+/// Consumes a live-session table, closing any sockets still present (for example on an error
+/// exit before a graceful retire pass ran).
+priv fn ws_live_table_dispose(move t: WsLiveTable) needs { std.sys.Net } {
+    let WsLiveTable { slots, .. } = move t
+    let values: Vec<WsLive> = std.SlotMap.into_values(move slots)
+    for live in move values {
+        let WsLive { fd, .. } = move live
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
 /// Closes `p` ignoring errors (used by `defer` on loop exit).
 priv fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
     std.sys.Poll.close(mut p) ?? ()
@@ -25,12 +65,13 @@ priv fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
 
 /// Prepares a freshly upgraded socket for non-blocking driving.
 priv fn ws_live_start(move job: WsJob) -> Option<WsLive> needs { std.sys.Net } {
-    let fd: std.os.Fd = std.os.from_raw(job.fd_raw)
-    let res: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
-    let _ = std.os.into_raw(move fd)
-    match res {
+    let fd: std.os.Fd = move job.fd
+    match try std.sys.Net.set_nonblocking(fd, true) {
         .Ok(_) => {},
-        .Err(_) => return .None,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        },
     }
     let cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig {
         expect_masked: true,
@@ -49,7 +90,7 @@ priv fn ws_live_start(move job: WsJob) -> Option<WsLive> needs { std.sys.Net } {
     let conn: vein.ws.Connection = vein.ws.Connection.new(job.key, cfg, job.created_ms)
     .Some(WsLive {
         key: job.key,
-        fd_raw: job.fd_raw,
+        fd: fd,
         conn: conn,
         hub_id: job.hub_id,
         pending_rx: move job.buffered,
@@ -143,10 +184,8 @@ priv fn ws_live_flush_raw(mut live: WsLive) -> bool needs { std.sys.Net } {
             live.tx_off = 0u64
             return true
         }
-        let fd: std.os.Fd = std.os.from_raw(live.fd_raw)
         let off: u64 = live.tx_off
-        let res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, live.tx, off)
-        let _ = std.os.into_raw(move fd)
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(live.fd, live.tx, off)
         match res {
             .Ok(n) => {
                 if n == 0u64 { break }
@@ -171,7 +210,7 @@ priv fn ws_live_refresh_interest(mut live: WsLive, mut ws_poll: std.sys.Poller) 
     } else {
         std.sys.Interest.of(.Readable)
     }
-    let res: Result<(), std.sys.IoError> = try std.sys.Poll.modify(mut ws_poll, live.fd_raw, std.sys.Token { raw: live.key }, interest)
+    let res: Result<(), std.sys.IoError> = try std.sys.Poll.modify(mut ws_poll, live.fd.borrow().raw_fd(), std.sys.Token { raw: live.key }, interest)
     match res {
         .Ok(_) => { live.wants_write = want },
         .Err(_) => {},
@@ -279,9 +318,7 @@ priv fn ws_live_read(mut live: WsLive) -> bool needs { std.sys.Net, WsControl } 
     let eof: bool = false
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
-        let fd: std.os.Fd = std.os.from_raw(live.fd_raw)
-        let res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut rx, 65_536u64)
-        let _ = std.os.into_raw(move fd)
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(live.fd, mut rx, 65_536u64)
         match res {
             .Ok(0) => {
                 eof = true
@@ -304,7 +341,7 @@ priv fn ws_live_read(mut live: WsLive) -> bool needs { std.sys.Net, WsControl } 
 
 /// Sends one queued broadcast as a text frame to every live session subscribed to its topic
 /// (`Context.ws_broadcast` / `WsConn.broadcast`), queueing it through the engine connection.
-priv fn ws_deliver_broadcasts(mut r: http.Reactor, mut ws_poll: std.sys.Poller, mut ws_live: Map<u64, WsLive>, hub: vein.ws.Hub, now_ms: u64) needs { WsControl, std.sys.Net, std.sys.Poll } {
+priv fn ws_deliver_broadcasts(mut r: http.Reactor, mut ws_poll: std.sys.Poller, mut ws_live: WsLiveTable, hub: vein.ws.Hub, now_ms: u64) needs { WsControl, std.sys.Net, std.sys.Poll } {
     let outbox: Vec<WsBroadcast> = WsControl.take_broadcasts()
     if outbox.len() == 0u64 { return }
     for b in outbox {
@@ -317,11 +354,11 @@ priv fn ws_deliver_broadcasts(mut r: http.Reactor, mut ws_poll: std.sys.Poller, 
         if subs.len() == 0u64 { continue }
         for i in 0..subs.len() {
             let key: u64 = subs[i]
-            let live_opt: Option<WsLive> = ws_live.remove(key)
+            let live_opt: Option<WsLive> = ws_live_table_remove(mut ws_live, key)
             let .Some(live) = live_opt else { continue }
             if live.hub_id != 0u64 {
                 // Hub-backed session: the mirror publish above already queued the frame.
-                ws_live.insert(key, move live)
+                ws_live_table_insert(mut ws_live, key, move live)
                 continue
             }
             if !live.ending {
@@ -337,7 +374,7 @@ priv fn ws_deliver_broadcasts(mut r: http.Reactor, mut ws_poll: std.sys.Poller, 
                     continue
                 }
             }
-            ws_live.insert(key, move live)
+            ws_live_table_insert(mut ws_live, key, move live)
         }
     }
 }
@@ -346,14 +383,14 @@ priv fn ws_deliver_broadcasts(mut r: http.Reactor, mut ws_poll: std.sys.Poller, 
 priv fn ws_tick_sessions(
     mut r: http.Reactor,
     mut ws_poll: std.sys.Poller,
-    mut ws_live: Map<u64, WsLive>,
+    mut ws_live: WsLiveTable,
     hub: vein.ws.Hub,
     now_ms: u64,
 ) needs { WsControl, std.sys.Net, std.sys.Poll } {
-    if ws_live.len() == 0u64 { return }
-    let keys: Vec<u64> = ws_live.keys()
+    if ws_live_table_len(ws_live) == 0u64 { return }
+    let keys: Vec<u64> = ws_live_table_keys(ws_live)
     for key in keys {
-        let live_opt: Option<WsLive> = ws_live.remove(key)
+        let live_opt: Option<WsLive> = ws_live_table_remove(mut ws_live, key)
         let .Some(live) = live_opt else { continue }
         if !live.ending {
             let events: Vec<vein.ws.ConnEvent> = vein.ws.Connection.tick(mut live.conn, now_ms)
@@ -364,7 +401,7 @@ priv fn ws_tick_sessions(
         if !flushed || (live.ending && live.tx_off >= live.tx.len()) {
             ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
         } else {
-            ws_live.insert(key, move live)
+            ws_live_table_insert(mut ws_live, key, move live)
         }
     }
 }
@@ -374,40 +411,36 @@ priv fn ws_tick_sessions(
 priv fn ws_flush_live_sessions(
     mut r: http.Reactor,
     mut ws_poll: std.sys.Poller,
-    mut ws_live: Map<u64, WsLive>,
+    mut ws_live: WsLiveTable,
     hub: vein.ws.Hub,
 ) needs { WsControl, std.sys.Net, std.sys.Poll } {
-    if ws_live.len() == 0u64 { return }
-    let keys: Vec<u64> = ws_live.keys()
+    if ws_live_table_len(ws_live) == 0u64 { return }
+    let keys: Vec<u64> = ws_live_table_keys(ws_live)
     for key in keys {
-        let live_opt: Option<WsLive> = ws_live.remove(key)
+        let live_opt: Option<WsLive> = ws_live_table_remove(mut ws_live, key)
         let .Some(live) = live_opt else { continue }
         let flushed: bool = ws_live_flush_hub(mut live, hub)
         ws_live_refresh_interest(mut live, mut ws_poll)
         if !flushed || (live.ending && live.tx_off >= live.tx.len()) {
             ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
         } else {
-            ws_live.insert(key, move live)
+            ws_live_table_insert(mut ws_live, key, move live)
         }
     }
 }
 
 /// Registers a route WebSocket fd in the exchange reactor poller under its wake token so an
 /// incoming frame wakes the reactor immediately (instead of waiting for the timer turn).
-priv fn ws_reactor_watch(mut r: http.Reactor, raw_fd: i32) needs { std.sys.Poll } {
-    let tmp: std.os.Fd = std.os.from_raw(raw_fd)
-    match try r.watch_signal_fd(tmp.borrow()) {
+priv fn ws_reactor_watch(mut r: http.Reactor, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    match try r.watch_signal_fd(fd) {
         .Ok(_) => {},
         .Err(_) => {},
     }
-    let _ = std.os.into_raw(move tmp)
 }
 
 /// Removes a route WebSocket fd from the exchange reactor poller before the socket is closed.
-priv fn ws_reactor_unwatch(mut r: http.Reactor, raw_fd: i32) needs { std.sys.Poll } {
-    let tmp: std.os.Fd = std.os.from_raw(raw_fd)
-    r.unwatch_signal_fd(tmp.borrow())
-    let _ = std.os.into_raw(move tmp)
+priv fn ws_reactor_unwatch(mut r: http.Reactor, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    r.unwatch_signal_fd(fd)
 }
 
 /// Hub-aware poll-event handler for route sessions.
@@ -436,7 +469,7 @@ priv fn ws_live_handle_event_hub(
 /// Hub-aware retire: also removes the mirror Hub connection (rooms/topics/presence/recovery).
 priv fn ws_live_retire_hub(mut r: http.Reactor, move live: WsLive, mut ws_poll: std.sys.Poller, hub: vein.ws.Hub) needs { std.sys.Poll, std.sys.Net, WsControl } {
     if live.hub_id > 0u64 { let _ = vein.ws.Hub.remove(hub, live.hub_id) }
-    ws_reactor_unwatch(mut r, live.fd_raw)
+    ws_reactor_unwatch(mut r, live.fd.borrow())
     ws_live_retire(move live, mut ws_poll)
 }
 
@@ -464,11 +497,10 @@ priv fn ws_live_handle_event(
 
 /// Deregisters, closes the socket, and drops the layer-side session state for `live`.
 priv fn ws_live_retire(move live: WsLive, mut ws_poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, WsControl } {
-    match try std.sys.Poll.deregister(mut ws_poll, live.fd_raw) {
+    match try std.sys.Poll.deregister(mut ws_poll, live.fd.borrow().raw_fd()) {
         .Ok(_) => {},
         .Err(_) => {},
     }
-    let fd: std.os.Fd = std.os.from_raw(live.fd_raw)
-    std.sys.Net.close_quiet(move fd)
+    std.sys.Net.close_quiet(move live.fd)
     WsControl.finish(live.key)
 }

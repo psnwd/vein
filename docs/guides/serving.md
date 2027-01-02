@@ -17,7 +17,7 @@ vein.run_on_signals_with(move e, ":8080", tick)   // both
 `run_exchange_on_signals`, `run_exchange_on_signals_with`) for SSE/WebSocket/streaming servers.
 Exchange, TLS, Unix and HTTP/2 entry points also need a `tls.Tls` layer: provide `tls.Unaudited`
 (unaudited pure-Blood TLS), `tls.awslc.Live` with `tls.awslc.Sys` for the native AWS-LC backend
-(Blood 0.0.28), or `tls.Disabled` for plaintext-only services next to `Host`.
+(Blood 0.0.30), or `tls.Disabled` for plaintext-only services next to `Host`.
 TLS server arguments are `tls.Server` handles created with
 `tls.Tls.open_server(tls.ServerConfig { ... })` while `tls.Unaudited` (or another `tls.Tls`
 layer) is in scope.

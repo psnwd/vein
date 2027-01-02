@@ -38,8 +38,13 @@ pub service WsControl {
 }
 
 /// Releases the mutex-guarded exchange state when the `VeinExchange` layer is dropped.
-priv fn drop_exchange_state(move m: std.sync.Mutex<ExchangeState>) {
-    let _ = std.sync.Mutex.into_inner(move m)
+priv fn drop_exchange_state(move m: std.sync.Mutex<ExchangeState>) needs { std.sys.Net } {
+    let st: ExchangeState = std.sync.Mutex.into_inner(move m)
+    let ExchangeState { ws_ready, .. } = move st
+    for job in move ws_ready {
+        let WsJob { fd, .. } = move job
+        std.sys.Net.close_quiet(move fd)
+    }
 }
 
 /// Runs the once-per-server startup lifecycle unless this Engine is a multi-thread shard handle
@@ -495,9 +500,13 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
             return .None
         }
         // Hand the socket to the poll loop: it drives the frames non-blockingly and calls back
-        // through `WsControl.invoke` for handler events.
-        let (fd, buffered): (std.os.Fd, std.bytes.Bytes) = http.DetachedConn.into_fd(move detached)
-        let fd_raw: i32 = std.os.into_raw(move fd)
+        // through `WsControl.invoke` for handler events. Custom transports cannot be driven by
+        // the socket poller, so decline the detached connection back to the dispatcher.
+        let pair: (std.os.Fd, std.bytes.Bytes) = match http.DetachedConn.into_fd(move detached) {
+            .Ok(p) => move p,
+            .Err(back) => return .Some(move back),
+        }
+        let (fd, buffered): (std.os.Fd, std.bytes.Bytes) = move pair
         let max_message: u64 = info.max_message
         let deflate: bool = info.deflate
         let hub_cfg: vein.ws.ConnectionConfig = vein.ws.ConnectionConfig {
@@ -523,7 +532,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
         info.hub_id = hub_id
         let job: WsJob = WsJob {
             key: fid,
-            fd_raw,
+            fd: move fd,
             buffered: move buffered,
             max_message,
             deflate,
@@ -540,7 +549,7 @@ pub layer VeinExchange(move engine: Engine): http.Exchange, WsControl, CronContr
         }
         std.sync.Mutex.with<ExchangeState, ()>(state, |mut st: ExchangeState| -> () {
             st.ws_jobs.insert(fid, info.clone())
-            st.ws_ready.push(job.clone())
+            st.ws_ready.push(move job)
         })
         .None
     }
@@ -805,7 +814,7 @@ priv fn exchange_take_detached(mut r: http.Reactor) needs { http.Exchange, std.s
 priv fn ws_start_jobs(
     mut r: http.Reactor,
     mut ws_poll: std.sys.Poller,
-    mut ws_live: Map<u64, WsLive>,
+    mut ws_live: WsLiveTable,
     hub: vein.ws.Hub,
     draining: bool,
 ) needs { std.sys.Net, std.sys.Poll, WsControl } {
@@ -817,12 +826,12 @@ priv fn ws_start_jobs(
             WsControl.finish(key)
             continue
         }
-        let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut ws_poll, live.fd_raw, std.sys.Token { raw: key }, std.sys.Interest.of(.Readable))
+        let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut ws_poll, live.fd.borrow().raw_fd(), std.sys.Token { raw: key }, std.sys.Interest.of(.Readable))
         if !(reg is .Ok(_)) {
             ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
             continue
         }
-        ws_reactor_watch(mut r, live.fd_raw)
+        ws_reactor_watch(mut r, live.fd.borrow())
         let open_inv: WsInvoke = if draining {
             WsInvoke { bytes: ws_close_frame_bytes(1001u16, "going away"), close_requested: true }
         } else {
@@ -839,7 +848,7 @@ priv fn ws_start_jobs(
             ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
             continue
         }
-        ws_live.insert(key, move live)
+        ws_live_table_insert(mut ws_live, key, move live)
     }
 }
 
@@ -848,13 +857,13 @@ priv fn ws_start_jobs(
 priv fn ws_live_shutdown(
     mut r: http.Reactor,
     mut ws_poll: std.sys.Poller,
-    mut ws_live: Map<u64, WsLive>,
+    mut ws_live: WsLiveTable,
     hub: vein.ws.Hub,
 ) needs { std.sys.Net, std.sys.Poll, WsControl } {
-    let keys: Vec<u64> = ws_live.keys()
+    let keys: Vec<u64> = ws_live_table_keys(ws_live)
     for i in 0..keys.len() {
         let key: u64 = keys[i]
-        let live_opt: Option<WsLive> = ws_live.remove(key)
+        let live_opt: Option<WsLive> = ws_live_table_remove(mut ws_live, key)
         let .Some(live) = live_opt else { continue }
         ws_live_begin_close(mut live, 1001u16, "going away")
         let flushed: bool = ws_live_flush_hub(mut live, hub)
@@ -862,7 +871,7 @@ priv fn ws_live_shutdown(
         if !flushed || ws_live_flushed(live) {
             ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
         } else {
-            ws_live.insert(key, move live)
+            ws_live_table_insert(mut ws_live, key, move live)
         }
     }
 }
@@ -871,13 +880,13 @@ priv fn ws_live_shutdown(
 priv fn ws_live_retire_all(
     mut r: http.Reactor,
     mut ws_poll: std.sys.Poller,
-    mut ws_live: Map<u64, WsLive>,
+    mut ws_live: WsLiveTable,
     hub: vein.ws.Hub,
 ) needs { std.sys.Net, std.sys.Poll, WsControl } {
-    let keys: Vec<u64> = ws_live.keys()
+    let keys: Vec<u64> = ws_live_table_keys(ws_live)
     for i in 0..keys.len() {
         let key: u64 = keys[i]
-        let live_opt: Option<WsLive> = ws_live.remove(key)
+        let live_opt: Option<WsLive> = ws_live_table_remove(mut ws_live, key)
         let .Some(live) = live_opt else { continue }
         ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
     }
@@ -887,11 +896,11 @@ priv fn ws_live_retire_all(
 priv fn ws_drive_sockets(
     mut r: http.Reactor,
     mut ws_poll: std.sys.Poller,
-    mut ws_live: Map<u64, WsLive>,
+    mut ws_live: WsLiveTable,
     mut ws_events: Vec<std.sys.PollEvent>,
     hub: vein.ws.Hub,
 ) needs { std.sys.Net, std.sys.Poll, WsControl } {
-    if ws_live.len() == 0u64 { return }
+    if ws_live_table_len(ws_live) == 0u64 { return }
     match try std.sys.Poll.wait(mut ws_poll, mut ws_events, Option.Some(0u64)) {
         .Ok(_) => {},
         .Err(_) => {},
@@ -900,11 +909,11 @@ priv fn ws_drive_sockets(
     for i in 0..ws_events.len() {
         let ev: std.sys.PollEvent = ws_events[i]
         let key: u64 = ev.token.raw
-        let live_opt: Option<WsLive> = ws_live.remove(key)
+        let live_opt: Option<WsLive> = ws_live_table_remove(mut ws_live, key)
         let .Some(live) = live_opt else { continue }
         let alive: bool = ws_live_handle_event_hub(mut live, mut ws_poll, hub, ev.readable, ev.writable, ev.hangup, ev.error)
         if alive {
-            ws_live.insert(key, move live)
+            ws_live_table_insert(mut ws_live, key, move live)
         } else {
             ws_live_retire_hub(mut r, move live, mut ws_poll, hub)
         }
@@ -948,7 +957,7 @@ priv fn exchange_turn(
     session: http.ExchangeSession,
     cur: http.Now,
     mut ws_poll: std.sys.Poller,
-    mut ws_live: Map<u64, WsLive>,
+    mut ws_live: WsLiveTable,
     mut ws_events: Vec<std.sys.PollEvent>,
     hub: vein.ws.Hub,
     draining: bool,
@@ -1005,7 +1014,7 @@ priv fn serve_exchange_poll(
     defer session.close()
     std.sys.Net.set_nonblocking(listener, true)?
     let r: http.Reactor = http.Reactor.open(options.config, lraw, max_conns)?
-    let transport: http.SocketTransport = http.SocketTransport { listener: lraw }
+    let transport: http.SocketTransport = http.SocketTransport { listener: listener.borrow() }
     let rid: u64 = r.id()
     defer r.close_sockets(transport)
     defer r.release_pipe_lane()
@@ -1025,7 +1034,8 @@ priv fn serve_exchange_poll(
     // Non-blocking WebSocket sessions: our own poller, driven every turn (never blocks).
     let ws_poll: std.sys.Poller = std.sys.Poll.open()?
     defer close_poller_quiet(mut ws_poll)
-    let ws_live: Map<u64, WsLive> = Map.new()
+    let ws_live: WsLiveTable = new_ws_live_table()
+    defer ws_live_table_dispose(move ws_live)
     let ws_events: Vec<std.sys.PollEvent> = []
     let ws_hub: vein.ws.Hub = WsControl.hub_handle()
     defer vein.ws.Hub.release(move ws_hub)
@@ -1036,7 +1046,7 @@ priv fn serve_exchange_poll(
     while true {
         let before_ms: u64 = std.sys.Clock.now() / 1_000_000u64
         let cron_next: Option<u64> = CronControl.next_ms()
-        let wait_cap: Option<u64> = exchange_shutdown_wait_cap(stopping, r.is_draining(), ws_live.len(), eff_tick, before_ms, next_tick_ms, cron_next)
+        let wait_cap: Option<u64> = exchange_shutdown_wait_cap(stopping, r.is_draining(), ws_live_table_len(ws_live), eff_tick, before_ms, next_tick_ms, cron_next)
         r.wait_until(before_ms, wait_cap)?
         let cur: http.Now = date_cache.now()
         if !r.is_draining() {
@@ -1069,7 +1079,7 @@ priv fn serve_exchange_poll(
             r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
             ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
         }
-        if r.is_drained() && ws_live.len() == 0u64 { break }
+        if r.is_drained() && ws_live_table_len(ws_live) == 0u64 { break }
     }
 }
 
@@ -1089,7 +1099,7 @@ priv fn serve_exchange_poll_signals(
     defer session.close()
     std.sys.Net.set_nonblocking(listener, true)?
     let r: http.Reactor = http.Reactor.open(options.config, lraw, max_conns)?
-    let transport: http.SocketTransport = http.SocketTransport { listener: lraw }
+    let transport: http.SocketTransport = http.SocketTransport { listener: listener.borrow() }
     let rid: u64 = r.id()
     defer r.close_sockets(transport)
     defer r.release_pipe_lane()
@@ -1122,7 +1132,8 @@ priv fn serve_exchange_poll_signals(
     let date_cache: http.DateCache = http.DateCache.new()
     let ws_poll: std.sys.Poller = std.sys.Poll.open()?
     defer close_poller_quiet(mut ws_poll)
-    let ws_live: Map<u64, WsLive> = Map.new()
+    let ws_live: WsLiveTable = new_ws_live_table()
+    defer ws_live_table_dispose(move ws_live)
     let ws_events: Vec<std.sys.PollEvent> = []
     let ws_hub: vein.ws.Hub = WsControl.hub_handle()
     defer vein.ws.Hub.release(move ws_hub)
@@ -1133,7 +1144,7 @@ priv fn serve_exchange_poll_signals(
     while true {
         let before_ms: u64 = std.sys.Clock.now() / 1_000_000u64
         let cron_next: Option<u64> = CronControl.next_ms()
-        let wait_cap: Option<u64> = exchange_shutdown_wait_cap(stopping, r.is_draining(), ws_live.len(), eff_tick, before_ms, next_tick_ms, cron_next)
+        let wait_cap: Option<u64> = exchange_shutdown_wait_cap(stopping, r.is_draining(), ws_live_table_len(ws_live), eff_tick, before_ms, next_tick_ms, cron_next)
         r.wait_until(before_ms, wait_cap)?
         let cur: http.Now = date_cache.now()
         if !r.is_draining() {
@@ -1182,7 +1193,7 @@ priv fn serve_exchange_poll_signals(
             r.begin_drain_sockets(transport, cur.ms, options.drain_ms)
             ws_until_ms = sat_add_ms(cur.ms, options.drain_ms)
         }
-        if r.is_drained() && ws_live.len() == 0u64 { break }
+        if r.is_drained() && ws_live_table_len(ws_live) == 0u64 { break }
     }
 }
 

@@ -42,7 +42,7 @@ priv enum TlsStepResult {
 
 /// TLS-terminating WebSocket server. Linear: consume with `WsTlsServer.close(server)`.
 pub struct WsTlsServer {
-    listener_raw: i32,
+    listener: std.os.Fd,
     port: u16,
     poller: std.sys.Poller,
     hub: Hub,
@@ -57,11 +57,6 @@ pub struct WsTlsServer {
 
 fn tls_server_now_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000u64
-}
-
-fn tls_server_close_raw(move raw: i32) needs { std.sys.Net } {
-    let fd: std.os.Fd = std.os.from_raw(raw)
-    std.sys.Net.close_quiet(move fd)
 }
 
 fn tls_server_seed(key: u64, now_ms: u64) -> [u8; 32] needs { std.sys.Random } {
@@ -112,12 +107,12 @@ pub fn WsTlsServer.bind(addr_bits: u32, port: u16, config: WsTlsConfig, move tls
             return Result.Err(err)
         },
     }
-    let raw: i32 = std.os.into_raw(move lfd)
+    let raw: i32 = lfd.borrow().raw_fd()
     let poll_open: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
     let poller: std.sys.Poller = match poll_open {
         .Ok(p) => p,
         .Err(err) => {
-            tls_server_close_raw(move raw)
+            std.sys.Net.close_quiet(move lfd)
             tls.Tls.close_server(move tls_server)
             return Result.Err(err)
         },
@@ -129,13 +124,13 @@ pub fn WsTlsServer.bind(addr_bits: u32, port: u16, config: WsTlsConfig, move tls
                 .Ok(_) => {},
                 .Err(_) => {},
             }
-            tls_server_close_raw(move raw)
+            std.sys.Net.close_quiet(move lfd)
             tls.Tls.close_server(move tls_server)
             return Result.Err(err)
         },
     }
     let srv: WsTlsServer = WsTlsServer {
-        listener_raw: raw,
+        listener: move lfd,
         port: bound_port,
         poller: poller,
         hub: Hub.new(),
@@ -513,9 +508,7 @@ priv fn tls_server_step(
 
 fn tls_server_accept(mut s: WsTlsServer, now_ms: u64) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random } {
     loop {
-        let lfd: std.os.Fd = std.os.from_raw(s.listener_raw)
-        let accept_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(lfd)
-        let _ = std.os.into_raw(move lfd)
+        let accept_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(s.listener)
         match accept_res {
             .Ok(client_fd) => {
                 if s.by_key.len() >= s.config.max_connections {
@@ -682,7 +675,7 @@ pub fn WsTlsServer.close(move s: WsTlsServer) needs { tls.Tls, std.sys.Net, std.
     for peer in move s.peers {
         tls_drop_peer(move peer)
     }
-    match try std.sys.Poll.deregister(mut s.poller, s.listener_raw) {
+    match try std.sys.Poll.deregister(mut s.poller, s.listener.borrow().raw_fd()) {
         .Ok(_) => {},
         .Err(_) => {},
     }
@@ -690,7 +683,7 @@ pub fn WsTlsServer.close(move s: WsTlsServer) needs { tls.Tls, std.sys.Net, std.
         .Ok(_) => {},
         .Err(_) => {},
     }
-    tls_server_close_raw(s.listener_raw)
+    std.sys.Net.close_quiet(move s.listener)
     Hub.release(s.hub)
     tls.Tls.close_server(move s.tls_server)
 }

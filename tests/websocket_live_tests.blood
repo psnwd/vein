@@ -438,17 +438,16 @@ priv fn wlt_nb_pump(mut live: WsLive, mut ws_poll: std.sys.Poller) -> bool needs
 
 test "websocket: non-blocking driver echoes, answers pings, reassembles fragments and closes" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, WltControlLive() } {
+        let ws_poll: std.sys.Poller = std.sys.Poll.open()?
+        defer close_poller_quiet(mut ws_poll)
         let pair: Result<(std.os.Fd, std.os.Fd), std.sys.IoError> = try wlt_pair()
         let .Ok(fds) = pair else { assert false; return }
         let (srv_fd, cli_fd): (std.os.Fd, std.os.Fd) = fds
         defer std.sys.Net.close_quiet(move cli_fd)
-        let fd_raw: i32 = std.os.into_raw(move srv_fd)
-        let ws_poll: std.sys.Poller = std.sys.Poll.open()?
-        defer close_poller_quiet(mut ws_poll)
-        let job: WsJob = WsJob { key: 7u64, fd_raw, buffered: std.bytes.Bytes.new(), max_message: 1024u64 }
+        let job: WsJob = WsJob { key: 7u64, fd: move srv_fd, buffered: std.bytes.Bytes.new(), max_message: 1024u64 }
         let start_opt: Option<WsLive> = ws_live_start(move job)
         let .Some(live) = start_opt else { assert false; return }
-        let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut ws_poll, live.fd_raw, std.sys.Token { raw: 7u64 }, std.sys.Interest.of(.Readable))
+        let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut ws_poll, live.fd.borrow().raw_fd(), std.sys.Token { raw: 7u64 }, std.sys.Interest.of(.Readable))
         assert reg is .Ok(_)
         // Open event
         let open_inv: WsInvoke = WsControl.invoke(7u64, 0u8, [])
@@ -500,17 +499,16 @@ test "websocket: non-blocking driver echoes, answers pings, reassembles fragment
 
 test "websocket: non-blocking driver delivers Close event for a client-initiated close" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, WltControlLive() } {
+        let ws_poll: std.sys.Poller = std.sys.Poll.open()?
+        defer close_poller_quiet(mut ws_poll)
         let pair: Result<(std.os.Fd, std.os.Fd), std.sys.IoError> = try wlt_pair()
         let .Ok(fds) = pair else { assert false; return }
         let (srv_fd, cli_fd): (std.os.Fd, std.os.Fd) = fds
         defer std.sys.Net.close_quiet(move cli_fd)
-        let fd_raw: i32 = std.os.into_raw(move srv_fd)
-        let ws_poll: std.sys.Poller = std.sys.Poll.open()?
-        defer close_poller_quiet(mut ws_poll)
-        let job: WsJob = WsJob { key: 99u64, fd_raw, buffered: std.bytes.Bytes.new(), max_message: 1024u64 }
+        let job: WsJob = WsJob { key: 99u64, fd: move srv_fd, buffered: std.bytes.Bytes.new(), max_message: 1024u64 }
         let start_opt: Option<WsLive> = ws_live_start(move job)
         let .Some(live) = start_opt else { assert false; return }
-        let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut ws_poll, live.fd_raw, std.sys.Token { raw: 99u64 }, std.sys.Interest.of(.Readable))
+        let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut ws_poll, live.fd.borrow().raw_fd(), std.sys.Token { raw: 99u64 }, std.sys.Interest.of(.Readable))
         assert reg is .Ok(_)
         let payload: [u8] = b"\x03\xe9going away"
         assert wlt_send_masked(cli_fd, 0x8u8, payload)

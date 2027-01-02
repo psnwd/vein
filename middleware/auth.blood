@@ -347,7 +347,11 @@ pub fn require_bearer_jwt(mut c: Context) {
         now,
         leeway: config.leeway_secs,
         issuer: if config.issuer.len() > 0u64 { .Some(config.issuer.clone()) } else { .None },
-        audience: if config.audience.len() > 0u64 { .Some(config.audience.clone()) } else { .None },
+        audience: if config.audience.len() > 0u64 {
+            jwt.Validation.AudiencePolicy.Contains(config.audience.clone())
+        } else {
+            jwt.Validation.AudiencePolicy.Any
+        },
         required_typ: if config.required_typ.len() > 0u64 { .Some(config.required_typ.clone()) } else { .None },
     }
     // Handler chains are plain `fn(mut Context)` values and cannot carry ambient services, so

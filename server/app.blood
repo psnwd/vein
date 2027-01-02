@@ -436,7 +436,7 @@ priv fn serve_app_poll(
     let max_conns: u64 = if options.max_conns == 0u64 { 1024u64 } else { options.max_conns }
     std.sys.Net.set_nonblocking(listener, true)?
     let r: http.Reactor = http.Reactor.open(options.config, lraw, max_conns)?
-    let t: http.SocketTransport = http.SocketTransport { listener: lraw }
+    let t: http.SocketTransport = http.SocketTransport { listener: listener.borrow() }
     defer r.close_sockets(t)
     let date_cache: http.DateCache = http.DateCache.new()
     let eff_tick: Option<u64> = normalize_tick_ms(options.tick_ms)
@@ -478,7 +478,7 @@ priv fn serve_app_poll_signals(
     let max_conns: u64 = if options.max_conns == 0u64 { 1024u64 } else { options.max_conns }
     std.sys.Net.set_nonblocking(listener, true)?
     let r: http.Reactor = http.Reactor.open(options.config, lraw, max_conns)?
-    let t: http.SocketTransport = http.SocketTransport { listener: lraw }
+    let t: http.SocketTransport = http.SocketTransport { listener: listener.borrow() }
     defer r.close_sockets(t)
     let watched: bool = false
     match std.sys.Signals.poll_fd(signals) {
